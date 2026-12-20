@@ -136,7 +136,7 @@ function prefetch(top) {
   })
 }
 async function refresh() {
-  if(!valid() || now()-lastUser>90000) return
+  if(!valid() || now()-lastUser>45000) return
   // Local decodes need not wait for Gecko or the current network response.
   if(scrolling) {
     for(const top of surface.wanted(true)) {

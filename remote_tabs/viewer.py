@@ -57,6 +57,11 @@ class Bridge:
         self.owner = None
         self.session.close()
 
+    def release(self, owner):
+        with self.lock:
+            if owner == self.owner:
+                self.close()
+
     def expire(self, idle):
         if self.owner and time.monotonic() - self.last > idle and self.lock.acquire(False):
             try:
@@ -108,8 +113,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        if status != 204:
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if body:
             self.wfile.write(body)
@@ -128,7 +136,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         host = self.headers.get("Host", "")
         if (
-            self.path != "/call"
+            self.path not in ("/call", "/close")
             or host not in self.server.hosts
             or self.headers.get("Origin") != "http://" + host
             or self.headers.get("Content-Type") != "application/json"
@@ -141,10 +149,13 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < n <= MAX_COMMAND:
                 raise ValueError()
             d = json.loads(self.rfile.read(n))
-            q = command(d)
             owner = d["view"]
             if not isinstance(owner, str) or not re.fullmatch(r"[a-z0-9-]{16,64}", owner):
                 raise ValueError()
+            if self.path == "/close":
+                self.server.bridge.release(owner)
+                return self.reply(status=204)
+            q = command(d)
         except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
             self.close_connection = True
             return self.reply(failure("request"))

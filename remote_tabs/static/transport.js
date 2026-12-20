@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 const view = crypto.randomUUID()
 const decoder = new TextDecoder()
+window.addEventListener('pagehide',e=>{
+  if(!e.persisted) {
+    navigator.sendBeacon('/close',new Blob([JSON.stringify({view})],{type:'application/json'}))
+  }
+})
 const delay = () => new Promise(resolve=>setTimeout(resolve,60))
 export async function exchange(q, lag, valid) {
   const started=performance.now()

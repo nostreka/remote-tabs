@@ -30,6 +30,9 @@ class Gecko:
             raise BrowserError("changed")
         return json.loads(reply)
 
+    def active(self, visible):
+        self.b.chrome("w.gBrowser.selectedBrowser.docShellIsActive = arguments[0]", visible)
+
     def image(self, rev, top=0, height=HEIGHT, *, viewport=True):
         result = self.b.chrome(
             SNAPSHOT, rev, str(self.raw), WIDTH, height, top, DPR, viewport, async_=True

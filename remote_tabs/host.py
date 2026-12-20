@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import select
 import sys
 import time
 
@@ -12,11 +13,23 @@ from .tab import Tab
 
 
 def serve(tab, source, sink):
-    while line := source.readline(MAX_COMMAND + 1):
+    # The channel is lockstep. While a visible viewer polls, Firefox stays
+    # active. Silence means the viewer is hidden, idle, or disconnected.
+    channel = select.poll()
+    channel.register(source, select.POLLIN)
+    while True:
+        inactive = tab.rev and not channel.poll(8000)
+        if inactive:
+            tab.gecko.active(False)
+        line = source.readline(MAX_COMMAND + 1)
         if len(line) > MAX_COMMAND or not line.endswith(b"\n"):
             return
         start = time.monotonic()
         try:
+            if inactive:
+                tab.gecko.active(True)
+                tab.state["paint"] = -1
+                tab.band = None
             q = command(json.loads(line))
             meta, pixels = tab.request(q)
         except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
