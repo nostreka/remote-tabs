@@ -228,8 +228,19 @@ class Interaction(unittest.TestCase):
         self.assertEqual(used, ids)
         self.assertTrue(base[:ROW] == self.tab.raw[-ROW:])
         self.assertEqual(len(base), len(self.tab.raw))
-        self.send("strip", y=800)
+        self.browser.content("""
+            const dot=document.createElement('div')
+            dot.style='position:absolute;top:950px;left:540px;width:50px;height:40px;background:orange;z-index:5'
+            document.body.appendChild(dot)
+        """)
+        patch = self.send("strip", y=800, strip=second["strip"])
+        self.assertEqual(patch["base"], second["strip"])
+        self.assertGreater(len(self.data), 0)
+        self.assertLess(len(self.data), 4000)
         self.assertIsNone(self.tab.reference({"strips": ids}, 799.5)[0])
+        replacement = self.send("strip", y=800, strip=second["strip"])
+        self.assertIsNone(replacement["base"])
+        self.assertEqual(replacement["patches"][0][3:], [2560, 1600])
 
     def test_document_between_navigations(self):
         """One early inspection before the parser creates the root must not poison later syncs."""

@@ -76,8 +76,12 @@ def command(d):
         return dict(q, text=text)
     if op in ("point", "drag", "range", "wheel", "hover", "sync", "strip"):
         q.update(y=number("y", 34_000_000, fraction=op != "strip"))
-    if op == "strip" and q["y"] % HEIGHT:
-        raise ValueError()
+    if op == "strip":
+        if q["y"] % HEIGHT:
+            raise ValueError()
+        if "strip" in d:
+            q["strip"] = number("strip", positive=True)
+        return q
     if op in ("point", "drag", "range", "wheel", "hover"):
         q.update(x=number("x", WIDTH - 1), v=number("v", HEIGHT - 1))
     if op in ("point", "wheel", "edit", "paste", "key"):

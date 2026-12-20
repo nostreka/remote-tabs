@@ -129,13 +129,13 @@ export class Surface {
   async recall(top) {
     const saved=this.archive.get(top)
     if(!saved || this.strips.has(top)) return false
-    const img=await createImageBitmap(saved.blob)
+    const images=await Promise.all(saved.parts.map(p=>createImageBitmap(p.blob)))
     try{
       if(this.archive.get(top)!==saved || !this.priority().includes(top)) return true
-      this.remember(top,saved.id,img,saved.boxes,saved.blob)
+      this.remember(top,saved.id,images,saved.boxes,saved.parts)
       if(saved.stale) this.invalidate(top)
       return true
-    }finally{img.close()}
+    }finally{for(const image of images) image.close()}
   }
   invalidate(top,frame=Infinity) {
     for(const cache of [this.strips,this.archive]) {
@@ -143,13 +143,23 @@ export class Surface {
       if(strip && strip.id<frame) strip.stale=true
     }
   }
-  remember(top,id,img,boxes,blob) {
-    if(blob) {
+  stripBase(top) {
+    // Limit the number of decodes after a long scroll back to an old strip.
+    const saved=this.archive.get(top)
+    if(saved && saved.id===this.strips.get(top)?.id && saved.parts.length<=12) return saved.id
+  }
+  remember(top,id,images,boxes,parts,base) {
+    const previous=this.strips.get(top)
+    if(previous?.id>=id || (base && previous?.id!==base)) return
+    const saved=this.archive.get(top)
+    const layers=base?(saved?.id===base?[...saved.parts,...parts]:null):parts
+    if(layers) {
       this.archive.delete(top)
-      this.archive.set(top,{blob,boxes,id})
+      const size=layers.reduce((sum,p)=>sum+p.blob.size,0)
+      this.archive.set(top,{parts:layers,boxes,id,size})
       let bytes=0, count=0
       for(const [key,entry] of [...this.archive].reverse()) {
-        bytes+=entry.blob.size
+        bytes+=entry.size
         if(bytes>24*1024*1024 || ++count>20) this.archive.delete(key)
       }
     }else if(this.archive.has(top)) {
@@ -157,13 +167,16 @@ export class Surface {
       // until a newer complete strip arrives.
       this.archive.get(top).stale=true
     }
-    const c=canvas(W,img.height/D)
-    c.style.top=css(top)
-    c.getContext('2d',{alpha:false}).drawImage(img,0,0)
-    const previous=this.strips.get(top)
-    if(previous) dispose(previous.canvas)
+    let c=previous?.canvas
+    if(!base && c?.height!==images[0].height) {
+      if(c) dispose(c)
+      c=canvas(W,images[0].height/D)
+      c.style.top=css(top)
+      $('strips').append(c)
+    }
+    const group=c.getContext('2d',{alpha:false})
+    images.forEach((img,i)=>group.drawImage(img,parts?.[i].x||0,parts?.[i].y||0))
     this.strips.set(top,{id,canvas:c,boxes})
-    $('strips').append(c)
     if(this.strips.size>5){
       const y=this.y+(this.direction>0?H*.65:-H*.65)
       const near=this.priority()
@@ -172,9 +185,9 @@ export class Surface {
       this.strips.delete(far)
     }
   }
-  draw(q,r,images,blob) {
+  draw(q,r,images,parts) {
     if(r.top!==undefined) {
-      if(r.rev===this.rev) this.remember(r.top,r.strip,images[0],r.boxes,blob)
+      if(r.rev===this.rev) this.remember(r.top,r.strip,images,r.boxes,parts,r.base)
       return true
     }
     if(!r.frame || r.frame<=this.frame && !r.reset) return true
@@ -200,7 +213,7 @@ export class Surface {
     live.style.top=css(r.y)
     live.hidden=false
     for (const top of r.stale||[]) this.invalidate(top,r.frame)
-    if(r.strip) this.remember(0,r.strip,live,r.boxes,blob)
+    if(r.strip) this.remember(0,r.strip,[live],r.boxes,parts)
     this.updatePins(r,images)
     live.style.clipPath=Math.abs(this.y-r.y)>.5?this.movingClip:'none'
     return true

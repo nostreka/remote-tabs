@@ -190,9 +190,20 @@ class Tab:
         if h <= 0:
             return {"refused": "range"}, b""
         raw = self.gecko.image(self.rev, top, h, viewport=False)
-        patches, data = self.encode.patches(raw)
+        # A late image or banner invalidates the region, but often changes
+        # only a small fraction of its pixels. Use the exact acknowledged
+        # strip as a base, including its length on a growing or shrinking page.
+        source = q.get("strip")
+        cached = self.strips.get(source)
+        base = None
+        if cached and cached[0] == top:
+            candidate = self.encode.unpack(cached[1], 0, len(raw) + 1)
+            if len(candidate) == len(raw):
+                base = candidate
+        patches, data = self.encode.patches(raw, base)
         return dict(
             strip=self.remember(top, raw),
+            base=source if base is not None else None,
             rev=self.rev,
             top=top,
             boxes=meta["boxes"],
