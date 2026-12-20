@@ -129,3 +129,29 @@ class Interaction(unittest.TestCase):
         self.assertIn(800, self.send("sync", force=True)["stale"])
         self.send("strip", y=800)
         self.assertNotIn(800, self.send("sync", force=True)["stale"])
+
+    def test_paste(self):
+        """Pasting must fire one trusted paste and insertFromPaste in the bound field, including emoji."""
+        field = self.click("#query")["focus"]
+        self.browser.content("""
+          const el=document.activeElement
+          this.pastes=[]
+          for (const name of ['paste','beforeinput','input']) {
+            el.addEventListener(name,e=>this.pastes.push([e.type,e.inputType||'',e.isTrusted]))
+          }
+        """)
+        text = "Zielona przełęcz 🚠"
+        reply = self.send("paste", id=field["id"], value="", text=text, start=0, end=0)
+        self.assertEqual(reply["value"], text)
+        self.assertEqual(
+            self.send("paste", id=field["id"], value="", text=text, start=0, end=0)["refused"],
+            "focus",
+        )
+        self.assertEqual(
+            self.browser.content("return this.pastes"),
+            [
+                ["paste", "", True],
+                ["beforeinput", "insertFromPaste", True],
+                ["input", "insertFromPaste", True],
+            ],
+        )

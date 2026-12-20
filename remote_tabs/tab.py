@@ -176,7 +176,7 @@ class Tab:
                         return {"refused": "moved"}, b""
                     q = dict(q, y=pos["y"])
             result = self.gecko.run(**q)
-        if "refused" in result or op in ("hover", "leave", "edit") or result.get("focus"):
+        if "refused" in result or op in ("hover", "leave", "edit", "paste") or result.get("focus"):
             return dict(rev=self.rev, **result), b""
         meta, data = self.viewport(q)
         if not meta.get("reset"):

@@ -47,6 +47,8 @@ export class Surface {
     this.scene=null
     this.height=H
     this.direction=1
+    this.speed=0
+    this.when=0
     this.last=0
     live.hidden=true
     $('hint').hidden=true
@@ -79,7 +81,10 @@ export class Surface {
   }
   moved() {
     const y=this.y
+    const t=performance.now(),dt=t-this.when
     this.direction=y<this.last?-1:1
+    this.speed=dt>120?0:.65*this.speed+.35*Math.abs(y-this.last)/Math.max(dt,4)
+    this.when=t
     this.last=y
     const auto=y===this.expected
     this.expected=null
@@ -101,11 +106,15 @@ export class Surface {
     const first=Math.floor(this.y/H)*H
     return {frame:this.frame, strips:[first,first+H].map(top=>this.strips.get(top)?.id).filter(Boolean)}
   }
-  wanted() {
+  priority() {
     if (!this.scene || this.scene.locked) return []
     const first=Math.floor(this.y/H)*H
-    const order=this.direction>0?[0,1,2,-1]:[0,1,-1,-2]
-    const near=order.map(n=>first+n*H).filter(top=>top>=0 && top<this.height)
+    const fast=this.speed>1.3 && performance.now()-this.when<180
+    const order=this.direction>0?(fast?[0,1,2,3,-1]:[0,1,2,-1]):(fast?[0,1,-1,-2,-3]:[0,1,-1,-2])
+    return order.map(n=>first+n*H).filter(top=>top>=0 && top<this.height)
+  }
+  wanted() {
+    const near=this.priority()
     return [...near.filter(top=>!this.strips.has(top)), ...near.filter(top=>this.strips.get(top)?.stale)]
   }
   remember(top,id,img,boxes) {
@@ -117,8 +126,9 @@ export class Surface {
     this.strips.set(top,{id,canvas:c,boxes})
     $('strips').append(c)
     if(this.strips.size>5){
-      const y=this.y
-      const far=[...this.strips.keys()].sort((a,b)=>Math.abs(b-y)-Math.abs(a-y))[0]
+      const y=this.y+(this.direction>0?H*.65:-H*.65)
+      const near=this.priority()
+      const far=[...this.strips.keys()].filter(top=>!near.includes(top)).sort((a,b)=>Math.abs(b-y)-Math.abs(a-y))[0]
       dispose(this.strips.get(far).canvas)
       this.strips.delete(far)
     }
@@ -144,6 +154,7 @@ export class Surface {
     this.rev=r.rev
     this.scene=r
     this.resize(r.height,r.locked)
+    live.dataset.frame=r.frame
     live.style.top=css(r.y)
     live.hidden=false
     for (const top of r.stale||[]) {

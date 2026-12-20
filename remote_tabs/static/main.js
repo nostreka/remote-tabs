@@ -22,6 +22,7 @@ const editor=new Editor(surface,enqueue,report)
 const id=$('url'), hint=$('hint')
 const now=()=>performance.now()
 const queue=[]
+const inflight=new Set()
 let epoch=0, working=false, loading=false, background=false
 let sceneURL='', nextPage, pointer=null, exact=null, down=null, selection=''
 let timer, due=Infinity, lastUser=now(), scrollStamp=0, scrolling=false
@@ -127,12 +128,22 @@ async function refresh() {
   const y=surface.y,t=now()
   let q
   const settled=scrolling && t-quiet>=52
-  const needed=surface.wanted().find(top=>(failedStrips.get(top)||0)<t)
+  // Overlap the two network legs of consecutive strips while scrolling.
+  // Gecko still processes one request at a time. Never queue the whole page.
+  const needed=surface.wanted().filter(top=>!inflight.has(top) && (failedStrips.get(top)||0)<t)
+  const slots=(scrolling||$('delay').checked?2:1)-inflight.size
   if(settled || (!scrolling && needFrame && t>=needFrame)) {
     q={op:'sync',scroll:settled,force:!!needFrame}
     needFrame=0
-  }else if(needed!==undefined) {
-    q={op:'strip',y:needed}
+  }else if(needed.length && slots>0) {
+    for(const top of needed.slice(0,slots)) {
+      inflight.add(top)
+      perform({op:'strip',rev:surface.rev,y:top},false).finally(()=>{
+        inflight.delete(top)
+        schedule()
+      })
+    }
+    return
   }else if(!scrolling && t>=checkAt) {
     q={op:'sync'}
   }else{
@@ -182,7 +193,7 @@ async function perform(q,foreground) {
     }
     if(!r.reset && r.rev!==surface.rev) return
     if(q.op==='strip' && !r.reset) {
-      if(Math.abs(q.y-surface.y)<H*3) surface.draw(q,r,images)
+      if(Math.abs(q.y-surface.y)<H*4) surface.draw(q,r,images)
       return
     }
     if(r.frame && (r.reset || r.frame>surface.frame)) {
@@ -208,7 +219,10 @@ async function perform(q,foreground) {
       }
       editor.position()
       frameErrors=0
-      if(!scrolling) highlight()
+      if(!scrolling) {
+        highlight()
+        if(q.scroll && pointer) hoverSoon(35)
+      }
     }
     if(q.op==='point') {
       if(r.focus && (!editor.el || editor.el.remoteId===q.id)) {
@@ -218,8 +232,9 @@ async function perform(q,foreground) {
       if(!r.frame) askFrame(60)
     }else if(q.op==='key' && r.focus && q.key==='Tab') {
       editor.open(r.focus)
-    }else if(q.op==='edit') {
-      askFrame(85)
+    }else if(q.op==='edit' || q.op==='paste') {
+      if(q.op==='paste') editor.pasted(q,r)
+      askFrame(q.op==='paste'?0:85)
     }else if(q.op==='drag') {
       selection=r.selection||''
       report(selection?'Zaznaczono tekst · ⌘C lub Ctrl+C':'')
@@ -248,9 +263,9 @@ async function perform(q,foreground) {
       if(++frameErrors>4) stop(errors[reason]||errors.render)
       else {checkAt=now()+360;scrolling=false}
     }else {
-      if(['point','edit','key'].includes(q.op)) {
+      if(['point','edit','paste','key'].includes(q.op)) {
         editor.close()
-        queue.splice(0,queue.length,...queue.filter(a=>a.op!=='edit' && a.op!=='key'))
+        queue.splice(0,queue.length,...queue.filter(a=>!['edit','paste','key'].includes(a.op)))
       }
       exact=null
       report(errors[reason]||errors.render,true)

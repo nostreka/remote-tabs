@@ -67,6 +67,8 @@ def preferences(base, port):
         "browser.download.folderList": 2,
         "browser.download.dir": str(base / "downloads"),
         "browser.download.useDownloadDir": False,
+        # Decode images far enough ahead for the two adjacent document strips.
+        "dom.lazy-loading.margin.bottom": HEIGHT * 2,
         "layout.css.devPixelsPerPx": str(float(DPR)),
         "general.smoothScroll": False,
     }

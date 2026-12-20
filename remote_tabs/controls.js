@@ -131,6 +131,26 @@ function edit(q) {
   return true
 }
 
+function paste(q) {
+  const focus = field(false)
+  if (focus?.id !== q.id || focus.value !== q.value ||
+      q.value.length - (q.end - q.start) + q.text.length > focus.limit)
+    return {refused: 'focus'}
+  const {el} = store.editing
+  const data = Cc['@mozilla.org/widget/transferable;1'].createInstance(Ci.nsITransferable)
+  data.init(null)
+  data.addDataFlavor('text/plain')
+  const text = Cc['@mozilla.org/supports-string;1'].createInstance(Ci.nsISupportsString)
+  text.data = q.text
+  data.setTransferData('text/plain', text)
+  el.setSelectionRange(q.start, q.end)
+  // Target this editor directly. The host's system clipboard is never read or changed.
+  el.editor.pasteTransferable(data)
+  const result = field(false)
+  if (result?.id !== q.id) return {refused: 'focus'}
+  return {pasted: true, value: result.value, start: result.start, end: result.end}
+}
+
 function mouse(type, x, y, buttons = 0, count = 1) {
   window.synthesizeMouseEvent(type, x, y, {
     identifier: utils.DEFAULT_MOUSE_POINTER_ID, button: 0, buttons, clickCount: count,
@@ -156,6 +176,7 @@ function hit(x, v) {
 const settled = () => new Promise(resolve => window.requestAnimationFrame(() => resolve()))
 async function interact(q) {
   if (q.rev !== revision()) return {refused: 'changed'}
+  if (q.op === 'paste') return paste(q)
   if (q.op === 'edit') return edit(q) ? {edited: true} : {refused: 'focus'}
   if (q.op === 'focus') return {focus: field(q.bind)}
   if (q.op === 'leave') {

@@ -44,9 +44,12 @@ export class Editor {
           this.report('W tym polu zmieści się jeszcze '+available+' znaków.',true)
           return
         }
-        el.setRangeText(insert,el.selectionStart,el.selectionEnd,'end')
+        const value=el.value, start=el.selectionStart, end=el.selectionEnd
+        el.setRangeText(insert,start,end,'end')
         el.dirty=true
-        if(el.confirmed) this.commit()
+        const action={op:'paste',id:el.remoteId,value,start,end,text:insert}
+        if(el.confirmed) this.send(action)
+        else (el.pastes??=[]).push(action)
       }
       el.onkeydown=e=>{
         if(e.isComposing || e.altKey) return
@@ -73,6 +76,7 @@ export class Editor {
     const start=prior?.replaceAll ? 0 : f.start
     const end=prior?.replaceAll ? f.value.length : f.end
     const typed=early?prior.value:''
+    const pastes=early?(prior.pastes||[]):[]
     el.value=f.value
     el.setSelectionRange(start,end)
     if(early){
@@ -80,9 +84,34 @@ export class Editor {
       if(el.value.length>el.maxLength){
         el.value=f.value
         this.report('Wpisany tekst przekracza limit pola.',true)
-      } else this.commit()
+      } else {
+        let remote=f.value
+        // A paste may beat the focus acknowledgement. Translate provisional
+        // offsets into the original selection, preserving the native paste event.
+        const prefix=f.value.slice(0,start),suffix=f.value.slice(end)
+        for(const paste of pastes){
+          const original=paste===pastes[0] && !paste.value
+          const value=original?f.value:prefix+paste.value+suffix
+          const from=original?start:start+paste.start
+          const to=original?end:start+paste.end
+          if(remote!==value) this.send({op:'edit',id:f.id,value,start:from,end:to})
+          this.send({...paste,id:f.id,value,start:from,end:to})
+          remote=value.slice(0,from)+paste.text+value.slice(to)
+        }
+        if(remote!==el.value) this.commit()
+        el.pastes=[]
+      }
     }
     if(reuse && prior.pending) this.key(prior.pending)
+  }
+  pasted(q,r) {
+    // A site may cancel a paste or transform its text. Respect its editor result.
+    const expected=q.value.slice(0,q.start)+q.text+q.value.slice(q.end)
+    if(this.el?.remoteId===q.id && this.el.value===expected && r.value!==expected){
+      this.el.value=r.value
+      this.el.setSelectionRange(r.start,r.end)
+      this.report('Strona zmieniła wklejony tekst.')
+    }
   }
   position() {
     if(!this.el) return

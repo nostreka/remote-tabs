@@ -59,6 +59,7 @@ def command(d):
         "drag",
         "key",
         "edit",
+        "paste",
         "wheel",
     ):
         raise ValueError()
@@ -71,7 +72,7 @@ def command(d):
         raise ValueError()
     if op in ("point", "drag", "wheel", "hover"):
         q.update(x=number("x", WIDTH - 1), v=number("v", HEIGHT - 1))
-    if op in ("point", "wheel", "edit", "key"):
+    if op in ("point", "wheel", "edit", "paste", "key"):
         q.update(id=number("id", positive=True))
     if op == "drag":
         q.update(endX=number("endX", WIDTH - 1), endY=number("endY", HEIGHT - 1))
@@ -88,7 +89,7 @@ def command(d):
         q.update(frame=number("frame"), strips=ids)
     if op == "sync":
         q.update(scroll=d.get("scroll") is True, force=d.get("force") is True)
-    if op == "edit":
+    if op in ("edit", "paste"):
         value = d["value"]
         if not isinstance(value, str):
             raise ValueError()
@@ -98,6 +99,11 @@ def command(d):
         q.update(value=value, start=number("start", n), end=number("end", n))
         if q["start"] > q["end"]:
             raise ValueError()
+        if op == "paste":
+            text = d["text"]
+            if not isinstance(text, str) or not text or len(text.encode("utf-16-le")) > 32000:
+                raise ValueError()
+            q["text"] = text
     if op == "key":
         if d["key"] not in KEYS:
             raise ValueError()
