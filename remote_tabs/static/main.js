@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import {$,view,place,Surface,H} from './surface.js'
 import {Editor} from './editor.js'
+import {Finder,paintSelection,previewSelection} from './text.js'
 import {exchange} from './transport.js'
 
 const sites={
@@ -19,6 +20,7 @@ const errors={
 }
 const surface=new Surface()
 const editor=new Editor(surface,enqueue,report)
+const finder=new Finder(surface,enqueue,report,activity)
 const id=$('url'), hint=$('hint')
 const now=()=>performance.now()
 const queue=[]
@@ -27,20 +29,25 @@ let epoch=0, working=false, loading=false, background=false
 let sceneURL='', nextPage, pointer=null, exact=null, down=null, selection=''
 let timer, due=Infinity, lastUser=now(), scrollStamp=0, scrolling=false
 let needFrame=0, checkAt=0, idle=0, hoverTimer, hovering=false, move=0
-let notice='', warning=false, noticeEnd=0, quiet=0, failedStrips=new Map()
-let lastWheel=null, frameErrors=0, clearNotice
+let notice='', warning=false, quiet=0, failedStrips=new Map()
+let lastWheel=null, frameErrors=0, clearNotice, selectionId=0
+
+function clearSelection() {
+  selectionId++
+  selection=''
+  paintSelection()
+}
 
 function report(text='',warn=false,duration=3200) {
   notice=text
   warning=warn
-  noticeEnd=now()+duration
   clearTimeout(clearNotice)
   if(text) clearNotice=setTimeout(()=>{notice='';status()},duration)
   status()
 }
 function status() {
   const link=exact?.url
-  const show=notice && now()<noticeEnd && (warning || !link)
+  const show=notice && (warning || !link)
   $('status').textContent=show?notice:link||''
   $('status').classList.toggle('warn',!!(show && warning))
 }
@@ -61,6 +68,9 @@ function stop(message) {
   queue.length=0
   surface.clear()
   editor.close()
+  finder.reset()
+  clearSelection()
+  $('lookup').disabled=true
   loading=false
   $('back').disabled=$('forward').disabled=$('reload').disabled=true
   pointer=exact=down=null
@@ -80,7 +90,9 @@ function navigate(q) {
   pointer=exact=down=null
   move++
   loading=true
-  selection=''
+  finder.reset()
+  $('lookup').disabled=true
+  clearSelection()
   hint.hidden=true
   failedStrips.clear()
   activity()
@@ -189,7 +201,9 @@ async function perform(q,foreground) {
       needFrame=0
       idle=0
       editor.close()
-      selection=''
+      finder.reset()
+      clearSelection()
+      $('lookup').disabled=false
       move++
       pointer=down=exact=null
       hint.hidden=true
@@ -215,7 +229,10 @@ async function perform(q,foreground) {
       return
     }
     if(r.frame && (r.reset || r.frame>surface.frame)) {
+      const resize=r.height!==surface.height
       if(!surface.draw(q,r,images,strip)) {askFrame();return}
+      if(resize && !r.reset) finder.reflow()
+      if(!down && selection) paintSelection()
       if(r.reset || (q.stamp===scrollStamp && (!scrolling || q.scroll || foreground))) {
         scrolling=false
         if(Math.abs(r.y-surface.y)>.5 || r.reset) surface.jump(r.y)
@@ -253,9 +270,11 @@ async function perform(q,foreground) {
     }else if(q.op==='edit' || q.op==='paste') {
       if(q.op==='paste') editor.pasted(q,r)
       askFrame(q.op==='paste'?0:85)
-    }else if(q.op==='drag') {
+    }else if(q.op==='drag' && q.selectionId===selectionId) {
       selection=r.selection||''
+      paintSelection(r.rects,q.y)
       report(selection?'Zaznaczono tekst · ⌘C lub Ctrl+C':'')
+      askFrame()
     }else if(q.op==='wheel' && !queue.some(it=>it.op==='wheel')) lastWheel=null
     if(r.frame || q.op==='sync'){
       idle=r.unchanged || !images.length ? Math.min(idle+1,5):0
@@ -302,7 +321,7 @@ function aim() {
   if(exact.blocked || !exact.active) return null
   if(exact.id===predicted?.id) return predicted
   const [x,y,w,h]=exact.box||[pointer.x-3,pointer.v-3,6,6]
-  return {x,y,w,h,id:exact.id,field:exact.field}
+  return {x,y,w,h,id:exact.id,field:exact.field,multi:exact.multi}
 }
 function highlight() {
   const b=aim()
@@ -349,6 +368,8 @@ view.addEventListener('pointermove',e=>{
     down.drag=true
     hint.hidden=true
     view.style.cursor='text'
+    const start=down
+    if(!start.target?.field) previewSelection(surface,start,pointer,()=>start===down && start.y===surface.y && valid())
   }
 })
 view.addEventListener('pointerleave',()=>{
@@ -368,7 +389,7 @@ view.addEventListener('pointerdown',e=>{
   activity()
   e.preventDefault()
   editor.close()
-  selection=''
+  clearSelection()
   view.focus({preventScroll:true})
   view.setPointerCapture(e.pointerId)
   track(e)
@@ -377,12 +398,12 @@ view.addEventListener('pointerdown',e=>{
   move++
   hint.classList.add('down')
 })
-view.addEventListener('pointercancel',()=>{down=null;hint.classList.remove('down')})
+view.addEventListener('pointercancel',()=>{down=null;clearSelection();hint.classList.remove('down')})
 function activate(start,end) {
-  if(Math.abs(start.y-surface.y)>.5) return
+  if(Math.abs(start.y-surface.y)>.5) {paintSelection();return}
   const {x,v,y,id,target}=start
   if(start.drag) {
-    enqueue({op:'drag',x,v,y,endX:end.x,endY:end.v})
+    enqueue({op:'drag',x,v,y,endX:end.x,endY:end.v,selectionId})
   }else if(id) {
     if(target?.field) editor.start(target)
     enqueue({op:'point',x,v,y,id})
@@ -439,8 +460,9 @@ view.addEventListener('scroll',()=>{
 },{passive:true})
 view.addEventListener('keydown',e=>{
   activity()
-  if(e.target===view && e.key==='Escape'){
-    selection=''
+  if(e.target===view && e.key==='Escape' && finder.box.hidden){
+    clearSelection()
+    if(valid()) enqueue({op:'escape'})
     hint.hidden=true
   }
 })

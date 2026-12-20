@@ -170,12 +170,17 @@ function hit(x, v) {
   const url = link && typeof link.href === 'string' && link.href.startsWith('https://') ?
     link.href.slice(0, 2048) : ''
   return {id: identity(owner), box: box ? rect(box) : null, field: editable(owner),
-    active: !!target, url, cursor: getComputedStyle(el).cursor}
+    multi: owner.localName === 'textarea', active: !!target, url, cursor: getComputedStyle(el).cursor}
 }
 
 const settled = () => new Promise(resolve => window.requestAnimationFrame(() => resolve()))
 async function interact(q) {
   if (q.rev !== revision()) return {refused: 'changed'}
+  if (q.op === 'find') return find(q.text)
+  if (q.op === 'escape') {
+    window.getSelection()?.removeAllRanges()
+    return {cleared:true}
+  }
   if (q.op === 'paste') return paste(q)
   if (q.op === 'edit') return edit(q) ? {edited: true} : {refused: 'focus'}
   if (q.op === 'focus') return {focus: field(q.bind)}
@@ -193,6 +198,7 @@ async function interact(q) {
   }
   if (Math.abs(scrollY-q.y) > 0.25) return {refused: 'moved'}
   const {x,v} = q
+  if (q.op === 'drag' || q.op === 'range') return selection(q)
   if (q.op === 'wheel') {
     const node = scroller(at(x, v))
     if (!node || identity(node) !== q.id) return {refused: 'moved'}
@@ -209,22 +215,8 @@ async function interact(q) {
   const current = hit(x,v)
   if (current.blocked) return {refused: 'protected'}
   if (q.op === 'point' && (!q.id || current.id !== q.id)) return {refused: 'moved'}
-  if (q.op === 'drag' && (current.active || protectedField(at(q.endX, q.endY))))
-    return {refused: 'moved'}
-  let endX = x, endY = v
   mouse('mousedown', x, v, 1)
-  try {
-    if (q.op === 'drag') {
-      store.pointer = {x:q.endX, v:q.endY}
-      endX = q.endX
-      endY = q.endY
-      mouse('mousemove', (x+endX)/2, (v+endY)/2, 1)
-      mouse('mousemove', endX, endY, 1)
-    }
-  } finally {
-    mouse('mouseup', endX, endY)
-  }
-  if (q.op === 'drag') return {selection: String(window.getSelection()).slice(0,32000)}
+  mouse('mouseup', x, v)
   return {focus: field(true)}
 }
 

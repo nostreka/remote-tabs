@@ -22,6 +22,7 @@
         <input id="url" aria-label="Adres strony HTTPS" placeholder="Wpisz adres strony" spellcheck="false" autocapitalize="off" autocomplete="off">
         <button title="Otwórz" aria-label="Otwórz"><svg viewBox="0 0 24 24"><path d="M5 12h14m-7-7 7 7-7 7"/></svg></button>
       </form>
+      <button id="lookup" aria-label="Znajdź na stronie" aria-expanded="false" aria-controls="find" title="Znajdź na stronie (⌘F lub Ctrl+F)" disabled><svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg></button>
       <div id="shortcuts" aria-label="Skróty">
         <button id="wiki">Wikipedia</button>
         <button id="onet">Onet</button>
@@ -37,10 +38,19 @@
         <div id="paper">
           <div id="strips"></div>
           <canvas id="live" width="2560" height="1600" hidden></canvas>
+          <svg id="marks" aria-hidden="true"><path id="matches"/><path id="found"/></svg>
           <div id="pins"></div>
+          <svg id="range" aria-hidden="true"><path id="drag"/></svg>
           <div id="hint" hidden></div>
         </div>
       </div>
+      <section id="find" aria-label="Wyszukiwanie w treści strony" hidden>
+        <input id="query" aria-label="Znajdź w treści" placeholder="Znajdź w treści" maxlength="256" autocomplete="off" spellcheck="false">
+        <output id="count" for="query"></output>
+        <button id="prev" title="Poprzedni (Shift+Enter)" aria-label="Poprzedni wynik" disabled><svg viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></svg></button>
+        <button id="next" title="Następny (Enter)" aria-label="Następny wynik" disabled><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></button>
+        <button id="dismiss" title="Zamknij (Esc)" aria-label="Zamknij wyszukiwanie"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></svg></button>
+      </section>
       <div id="splash"><span id="message">Łączę z Firefoksem…</span><button id="retry" hidden>Spróbuj ponownie</button></div>
       <div id="progress" hidden></div>
       <div id="scrollbar" hidden></div>

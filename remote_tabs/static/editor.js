@@ -13,7 +13,7 @@ export class Editor {
   }
   start(target) {
     this.close()
-    this.open({id:target.id,box:[target.x,target.y,target.w,target.h]},true)
+    this.open({id:target.id,multi:target.multi,box:[target.x,target.y,target.w,target.h]},true)
   }
   open(f,optimistic=false) {
     const prior=this.el

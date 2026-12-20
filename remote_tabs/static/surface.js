@@ -266,7 +266,7 @@ export class Surface {
         const z=panel?(panel[4]===null?4:3):local?2:1
         if(z<priority || (best && priority===z && best.w*best.h<=w*h)) continue
         priority=z
-        best={id,x:l,y:b,w,h,field:!!flag,pinned:!!panel,top:flag,max:entry[6]}
+        best={id,x:l,y:b,w,h,field:!!flag,multi:flag===2,pinned:!!panel,top:flag,max:entry[6]}
       }
     }
     consider(scroll?scrolls:boxes,this.scene.y,true)

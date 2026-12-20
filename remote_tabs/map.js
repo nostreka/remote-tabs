@@ -91,7 +91,8 @@ function map(q) {
             right-l<6 || bottom-t<6 ||
             !(match(l+2,t+2) || match(right-2,t+2) || match(l+2,bottom-2) || match(right-2,bottom-2))) continue
       }
-      entries.push([id, l, t-delta, right-l, bottom-t, +editable(target), panel])
+      const kind = editable(target) ? (target.localName === 'textarea' ? 2 : 1) : 0
+      entries.push([id, l, t-delta, right-l, bottom-t, kind, panel])
     }
   }
 

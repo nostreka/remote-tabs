@@ -196,10 +196,29 @@ class Interaction(unittest.TestCase):
         scene = self.send("sync", force=True)
         self.assertFalse(any(p[:4] == [0, 0, 1280, 800] for p in scene["panels"]))
         box = next(b for b in scene["boxes"] if b[5] and b[2] == 460)
+        self.assertEqual(box[5], 2)
         self.assertGreaterEqual(box[6], 0)
         reply = self.send("point", x=465, v=465, id=box[0])
         self.assertEqual(reply["focus"]["id"], box[0])
         self.assertTrue(reply["focus"]["multi"])
+
+    def test_find_and_select(self):
+        """Find should return document coordinates after scrolling and a reverse drag must copy just the matched word."""
+        matches = self.send("find", text="błatnia")["matches"]
+        self.assertEqual(len(matches), 20)
+        x, y, w, h = matches[7][0]
+        top = int(y - 310)
+        self.send("sync", y=top, scroll=True)
+        self.assertEqual(matches, self.send("find", text="Błatnia")["matches"])
+        v = int(y - top + h / 2)
+        drag = dict(x=int(x + w), v=v, y=top, endX=round(x), endY=v)
+        preview = self.send("range", **drag)
+        self.assertTrue(preview["rects"])
+        self.assertNotIn("selection", preview)
+        self.assertEqual(self.send("drag", **drag)["selection"], "Błatnia")
+        self.assertEqual(self.browser.content("return window.wrappedJSObject.test.selected"), 0)
+        self.send("escape")
+        self.assertEqual(self.browser.content("return window.getSelection().toString()"), "")
 
     def test_strip_reference(self):
         """A half-pixel scroll must reconstruct the same rows the viewer joins across two cached strips."""

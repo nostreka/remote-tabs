@@ -57,6 +57,9 @@ def command(d):
         "leave",
         "point",
         "drag",
+        "range",
+        "find",
+        "escape",
         "key",
         "edit",
         "paste",
@@ -66,19 +69,24 @@ def command(d):
     q = dict(op=op, rev=number("rev", positive=True))
     if op in NAVIGATION or op == "leave":
         return q
-    if op in ("point", "drag", "wheel", "hover", "sync", "strip"):
+    if op == "find":
+        text = d["text"]
+        if not isinstance(text, str) or not text or len(text.encode("utf-16-le")) > 512:
+            raise ValueError()
+        return dict(q, text=text)
+    if op in ("point", "drag", "range", "wheel", "hover", "sync", "strip"):
         q.update(y=number("y", 34_000_000, fraction=op != "strip"))
     if op == "strip" and q["y"] % HEIGHT:
         raise ValueError()
-    if op in ("point", "drag", "wheel", "hover"):
+    if op in ("point", "drag", "range", "wheel", "hover"):
         q.update(x=number("x", WIDTH - 1), v=number("v", HEIGHT - 1))
     if op in ("point", "wheel", "edit", "paste", "key"):
         q.update(id=number("id", positive=True))
-    if op == "drag":
+    if op in ("drag", "range"):
         q.update(endX=number("endX", WIDTH - 1), endY=number("endY", HEIGHT - 1))
     if op == "wheel":
         q.update(top=number("top", 34_000_000, fraction=True))
-    if op in ("sync", "point", "drag", "wheel", "key"):
+    if op in ("sync", "point", "wheel", "key", "escape"):
         ids = d.get("strips", [])
         if (
             type(ids) is not list

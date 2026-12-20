@@ -8,7 +8,7 @@ from .browser import BrowserError
 from .protocol import DPR, HEIGHT, KEYS, WIDTH
 
 HERE = Path(__file__).parent
-CONTROLS = "\n".join((HERE / f).read_text() for f in ("map.js", "controls.js"))
+CONTROLS = "\n".join((HERE / f).read_text() for f in ("map.js", "text.js", "controls.js"))
 # Only an explicit cache miss can install the script and run the operation.
 # An interrupted navigation can yield null after dispatching a click.
 CALL = """if (!this.remoteTabs || this.state?.doc !== document) return false;

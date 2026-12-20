@@ -237,8 +237,15 @@ class Tab:
                 return dict(unchanged=True, rev=self.rev), b""
             return self.viewport(q)
 
+        if op in ("range", "find"):
+            return dict(rev=self.rev, **self.gecko.run(**q)), b""
+
         self.band = None
-        if op == "key":
+        if op == "escape":
+            result = self.gecko.run(op, rev=self.rev)
+            if result.get("cleared"):
+                self.gecko.key("Escape")
+        elif op == "key":
             focus = self.gecko.run("focus", rev=self.rev).get("focus")
             if not focus or focus["id"] != q["id"]:
                 return {"refused": "focus"}, b""
@@ -256,7 +263,11 @@ class Tab:
                         return {"refused": "moved"}, b""
                     q = dict(q, y=pos["y"])
             result = self.gecko.run(**q)
-        if "refused" in result or op in ("hover", "leave", "edit", "paste") or result.get("focus"):
+        if (
+            "refused" in result
+            or op in ("hover", "leave", "edit", "paste", "drag")
+            or result.get("focus")
+        ):
             return dict(rev=self.rev, **result), b""
         meta, data = self.viewport(q)
         if not meta.get("reset"):
