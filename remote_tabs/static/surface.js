@@ -5,7 +5,7 @@ export const $ = id => document.getElementById(id)
 export const view = $('view')
 export const W = 1280, H = 800, D = 2
 const paper = $('paper'), live = $('live')
-const ctx = live.getContext('2d', {alpha:false})
+const ctx = live.getContext('2d',{alpha:false})
 const css = n => n+'px'
 const clamp = (n,l,h) => Math.min(h,Math.max(l,n))
 const align = n => Math.round(n*D)/D
@@ -32,6 +32,7 @@ export class Surface {
     this.scale=1
     this.strips=new Map()
     this.pins=new Map()
+    this.archive=new Map()
     this.clear()
     this.fit()
     new ResizeObserver(()=>this.fit()).observe($('stage'))
@@ -39,6 +40,7 @@ export class Surface {
   clear() {
     for(const entry of this.strips.values()) dispose(entry.canvas)
     this.strips.clear()
+    this.archive.clear()
     for(const pin of this.pins.values()) dispose(pin.image)
     this.pins.clear()
     $('pins').replaceChildren()
@@ -104,20 +106,57 @@ export class Surface {
   }
   get references() {
     const first=Math.floor(this.y/H)*H
-    return {frame:this.frame, strips:[first,first+H].map(top=>this.strips.get(top)?.id).filter(Boolean)}
+    const tops=this.y===first?[first]:[first,first+H]
+    return {frame:this.frame, strips:tops.map(top=>this.strips.get(top)?.id).filter(Boolean)}
   }
   priority() {
     if (!this.scene || this.scene.locked) return []
     const first=Math.floor(this.y/H)*H
-    const fast=this.speed>1.3 && performance.now()-this.when<180
+    const fast=this.speed>2 && performance.now()-this.when<180
     const order=this.direction>0?(fast?[0,1,2,3,-1]:[0,1,2,-1]):(fast?[0,1,-1,-2,-3]:[0,1,-1,-2])
     return order.map(n=>first+n*H).filter(top=>top>=0 && top<this.height)
   }
-  wanted() {
+  wanted(scrolling) {
     const near=this.priority()
-    return [...near.filter(top=>!this.strips.has(top)), ...near.filter(top=>this.strips.get(top)?.stale)]
+    const gaps=near.filter(top=>!this.strips.has(top))
+    if(scrolling || gaps.length) return gaps
+    // Keep serving older pixels while the gesture is in progress. New
+    // images in lazy-loaded cards must not outrank missing page regions.
+    return near.filter(top=>this.strips.get(top)?.stale)
   }
-  remember(top,id,img,boxes) {
+  // Keep the last few full PNGs even after releasing their Retina canvases.
+  // A direction change can then reuse pixels without another round trip.
+  async recall(top) {
+    const saved=this.archive.get(top)
+    if(!saved || this.strips.has(top)) return false
+    const img=await createImageBitmap(saved.blob)
+    try{
+      if(this.archive.get(top)!==saved || !this.priority().includes(top)) return true
+      this.remember(top,saved.id,img,saved.boxes,saved.blob)
+      if(saved.stale) this.invalidate(top)
+      return true
+    }finally{img.close()}
+  }
+  invalidate(top,frame=Infinity) {
+    for(const cache of [this.strips,this.archive]) {
+      const strip=cache.get(top)
+      if(strip && strip.id<frame) strip.stale=true
+    }
+  }
+  remember(top,id,img,boxes,blob) {
+    if(blob) {
+      this.archive.delete(top)
+      this.archive.set(top,{blob,boxes,id})
+      let bytes=0, count=0
+      for(const [key,entry] of [...this.archive].reverse()) {
+        bytes+=entry.blob.size
+        if(bytes>24*1024*1024 || ++count>20) this.archive.delete(key)
+      }
+    }else if(this.archive.has(top)) {
+      // A patched viewport supersedes this PNG. Keep it as a preview
+      // until a newer complete strip arrives.
+      this.archive.get(top).stale=true
+    }
     const c=canvas(W,img.height/D)
     c.style.top=css(top)
     c.getContext('2d',{alpha:false}).drawImage(img,0,0)
@@ -133,9 +172,9 @@ export class Surface {
       this.strips.delete(far)
     }
   }
-  draw(q,r,images) {
+  draw(q,r,images,blob) {
     if(r.top!==undefined) {
-      if(r.rev===this.rev) this.remember(r.top,r.strip,images[0],r.boxes)
+      if(r.rev===this.rev) this.remember(r.top,r.strip,images[0],r.boxes,blob)
       return true
     }
     if(!r.frame || r.frame<=this.frame && !r.reset) return true
@@ -144,7 +183,10 @@ export class Surface {
     if(Array.isArray(r.base)) {
       const tiles=r.base.map(id=>[...this.strips].find(([,tile])=>tile.id===id))
       if(tiles.some(tile=>!tile)) return false
-      for(const [top,tile] of tiles) ctx.drawImage(tile.canvas,0,(top-r.y)*D)
+      for(const [top,tile] of tiles) {
+        const y=(top-r.y)*D
+        if(y<H*D) ctx.drawImage(tile.canvas,0,y)
+      }
     }
     for(let i=0;i<images.length;i++) {
       const [x,y]=r.patches[i]
@@ -157,11 +199,8 @@ export class Surface {
     live.dataset.frame=r.frame
     live.style.top=css(r.y)
     live.hidden=false
-    for (const top of r.stale||[]) {
-      const strip=this.strips.get(top)
-      if(strip) strip.stale=true
-    }
-    if(r.strip) this.remember(0,r.strip,live,r.boxes)
+    for (const top of r.stale||[]) this.invalidate(top,r.frame)
+    if(r.strip) this.remember(0,r.strip,live,r.boxes,blob)
     this.updatePins(r,images)
     live.style.clipPath=Math.abs(this.y-r.y)>.5?this.movingClip:'none'
     return true

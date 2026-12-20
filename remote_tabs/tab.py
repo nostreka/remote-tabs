@@ -12,6 +12,7 @@ from .pixels import Encoder
 from .protocol import DPR, HEIGHT, NAVIGATION, WIDTH, address
 
 ROW = WIDTH * DPR * 4
+MAX_STRIP_BYTES = 24 * 1024 * 1024
 
 
 @functools.cache
@@ -51,8 +52,10 @@ class Tab:
     def remember(self, y, raw):
         self.serial += 1
         self.strips = {k: v for k, v in self.strips.items() if v[0] != y}
-        self.strips[self.serial] = (y, raw)
-        if len(self.strips) > 5:
+        self.strips[self.serial] = (y, self.encode.pack(raw))
+        while (
+            len(self.strips) > 20 or sum(len(v[1]) for v in self.strips.values()) > MAX_STRIP_BYTES
+        ):
             del self.strips[next(iter(self.strips))]
         return self.serial
 
@@ -69,9 +72,9 @@ class Tab:
             return None, None
         pos = round((y - first) * DPR) * ROW
         n = HEIGHT * DPR * ROW
-        data = self.strips[ids[0]][1][pos : pos + n]
+        data = self.encode.unpack(self.strips[ids[0]][1], pos, n)
         if len(data) < n and len(ids) > 1 and self.strips[ids[1]][0] == first + HEIGHT:
-            data += self.strips[ids[1]][1][: n - len(data)]
+            data += self.encode.unpack(self.strips[ids[1]][1], 0, n - len(data))
         return (data, ids) if len(data) == n else (None, None)
 
     def animation_band(self, q, meta):
@@ -98,7 +101,7 @@ class Tab:
                     "pointer",
                 )
             )
-            or meta["stale"]
+            or any(abs(top - meta["y"]) < HEIGHT for top in meta["stale"])
         ):
             return None
         top, h = self.band

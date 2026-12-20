@@ -123,26 +123,34 @@ function askFrame(ms=0) {
   needFrame=now()+ms
   schedule(ms)
 }
+function prefetch(top) {
+  inflight.add(top)
+  perform({op:'strip',rev:surface.rev,y:top},false).finally(()=>{
+    inflight.delete(top)
+    schedule()
+  })
+}
 async function refresh() {
-  if(!valid() || background || working || now()-lastUser>90000) return
+  if(!valid() || now()-lastUser>90000) return
+  // Local decodes need not wait for Gecko or the current network response.
+  if(scrolling) {
+    for(const top of surface.wanted(true)) {
+      if(surface.archive.has(top) && !inflight.has(top)) prefetch(top)
+    }
+  }
+  if(background || working) return
   const y=surface.y,t=now()
   let q
   const settled=scrolling && t-quiet>=52
-  // Overlap the two network legs of consecutive strips while scrolling.
-  // Gecko still processes one request at a time. Never queue the whole page.
-  const needed=surface.wanted().filter(top=>!inflight.has(top) && (failedStrips.get(top)||0)<t)
-  const slots=(scrolling||$('delay').checked?2:1)-inflight.size
+  // Overlap network waits, with one extra request during a fast fling.
+  // The host still processes only one capture at a time.
+  const needed=surface.wanted(scrolling).filter(top=>!inflight.has(top) && (failedStrips.get(top)||0)<t)
+  const slots=(scrolling && surface.speed>3?3:scrolling||$('delay').checked?2:1)-inflight.size
   if(settled || (!scrolling && needFrame && t>=needFrame)) {
     q={op:'sync',scroll:settled,force:!!needFrame}
     needFrame=0
   }else if(needed.length && slots>0) {
-    for(const top of needed.slice(0,slots)) {
-      inflight.add(top)
-      perform({op:'strip',rev:surface.rev,y:top},false).finally(()=>{
-        inflight.delete(top)
-        schedule()
-      })
-    }
+    for(const top of needed.slice(0,slots)) prefetch(top)
     return
   }else if(!scrolling && t>=checkAt) {
     q={op:'sync'}
@@ -164,9 +172,10 @@ async function perform(q,foreground) {
   const current=()=>gen===epoch
   let response
   try {
+    if(q.op==='strip' && await surface.recall(q.y)) return
     response=await exchange(q,$('delay').checked,current)
     if(!response) return
-    const {r,images,ms,bytes}=response
+    const {r,images,strip,ms,bytes}=response
     if(r.reset) {
       queue.length=0
       loading=scrolling=false
@@ -193,11 +202,11 @@ async function perform(q,foreground) {
     }
     if(!r.reset && r.rev!==surface.rev) return
     if(q.op==='strip' && !r.reset) {
-      if(Math.abs(q.y-surface.y)<H*4) surface.draw(q,r,images)
+      if(Math.abs(q.y-surface.y)<H*4) surface.draw(q,r,images,strip)
       return
     }
     if(r.frame && (r.reset || r.frame>surface.frame)) {
-      if(!surface.draw(q,r,images)) {askFrame();return}
+      if(!surface.draw(q,r,images,strip)) {askFrame();return}
       if(r.reset || (q.stamp===scrollStamp && (!scrolling || q.scroll || foreground))) {
         scrolling=false
         if(Math.abs(r.y-surface.y)>.5 || r.reset) surface.jump(r.y)

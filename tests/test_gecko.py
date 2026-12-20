@@ -7,7 +7,7 @@ import unittest
 
 from remote_tabs.browser import firefox
 from remote_tabs.protocol import command
-from remote_tabs.tab import Tab
+from remote_tabs.tab import ROW, Tab
 
 
 class Interaction(unittest.TestCase):
@@ -196,3 +196,14 @@ class Interaction(unittest.TestCase):
         reply = self.send("point", x=465, v=465, id=box[0])
         self.assertEqual(reply["focus"]["id"], box[0])
         self.assertTrue(reply["focus"]["multi"])
+
+    def test_strip_reference(self):
+        """A half-pixel scroll must reconstruct the same rows the viewer joins across two cached strips."""
+        second = self.send("strip", y=800)
+        ids = [self.first["strip"], second["strip"]]
+        base, used = self.tab.reference({"strips": ids}, 799.5)
+        self.assertEqual(used, ids)
+        self.assertTrue(base[:ROW] == self.tab.raw[-ROW:])
+        self.assertEqual(len(base), len(self.tab.raw))
+        self.send("strip", y=800)
+        self.assertIsNone(self.tab.reference({"strips": ids}, 799.5)[0])

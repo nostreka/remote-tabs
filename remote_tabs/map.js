@@ -153,7 +153,7 @@ function map(q) {
   if ((!screen || state.y===0) && anchors.size) {
     store.strips.delete(origin)
     store.strips.set(origin,Array.from(anchors.values()))
-    if (store.strips.size>5) store.strips.delete(store.strips.keys().next().value)
+    if (store.strips.size>20) store.strips.delete(store.strips.keys().next().value)
   }
   return {...state, boxes, panels: screen ? panels : [], scrolls: screen ? scrolls : []}
 }

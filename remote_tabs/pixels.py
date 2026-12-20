@@ -2,6 +2,7 @@
 """Lossless patches. The browser's PNG decoder handles the final upload."""
 
 import ctypes as c
+import mmap
 import struct
 import zlib
 from pathlib import Path
@@ -42,6 +43,11 @@ def group(rects):
     return groups
 
 
+def workspace(size):
+    # Reuse scratch space across captures. Untouched capacity costs no RAM.
+    return (c.c_char * size).from_buffer(mmap.mmap(-1, size))
+
+
 class Encoder:
     def __init__(self, width, height):
         self.lib = c.CDLL(str(Path(__file__).with_name("libpixels.so")))
@@ -65,11 +71,29 @@ class Encoder:
             c.c_size_t,
         ]
         self.lib.encode.restype = c.c_size_t
+        self.lz4 = c.CDLL("liblz4.so.1")
+        block_args = [c.c_char_p, c.c_void_p, c.c_int, c.c_int]
+        self.lz4.LZ4_compress_fast.argtypes = [*block_args, c.c_int]
+        self.lz4.LZ4_decompress_safe.argtypes = block_args
         self.width = width
         self.height = height
         self.rects = (Rect * (((width + 127) // 128) * ((height + 127) // 128)))()
-        self.rows = c.create_string_buffer((width * 4 + 1) * height)
-        self.output = c.create_string_buffer(len(self.rows) + len(self.rows) // 100 + 4096)
+        self.rows = workspace((width * 4 + 1) * height)
+        self.output = workspace(len(self.rows) + len(self.rows) // 100 + 4096)
+
+    def pack(self, raw):
+        # The network PNG is optimized for bandwidth. Here we want a fast,
+        # bounded, private reference cache, using the same two work buffers.
+        n = self.lz4.LZ4_compress_fast(raw, self.output, len(raw), len(self.output), 3)
+        if n <= 0:
+            raise RuntimeError("could not cache strip")
+        return self.output[:n]
+
+    def unpack(self, block, offset, count):
+        n = self.lz4.LZ4_decompress_safe(block, self.rows, len(block), len(self.rows))
+        if n <= 0:
+            raise RuntimeError("invalid strip")
+        return self.rows[offset : min(n, offset + count)]
 
     def patches(self, data, base=None, *, offset=0):
         h, rest = divmod(len(data), self.width * 4)
@@ -97,10 +121,14 @@ class Encoder:
             )
             if not n:
                 raise RuntimeError("image encoding failed")
+            # End the PNG stream with the zlib checksum in its own IDAT.
+            # With a single IDAT, the Gecko 162 decoder on macOS can return
+            # a white final row on otherwise lossless Retina-sized bitmaps.
             png = (
                 b"\x89PNG\r\n\x1a\n"
                 + chunk(b"IHDR", struct.pack("!IIBBBBB", r.w, r.h, 8, 6 if mask else 2, 0, 0, 0))
-                + chunk(b"IDAT", self.output[:n])
+                + chunk(b"IDAT", self.output[: n - 4])
+                + chunk(b"IDAT", self.output[n - 4 : n])
                 + chunk(b"IEND", b"")
             )
             offsets.append([r.x, r.y + offset, len(png), r.w, r.h])

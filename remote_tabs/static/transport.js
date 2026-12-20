@@ -17,10 +17,11 @@ export async function exchange(q, lag, valid) {
   const size=new DataView(raw).getUint32(0)
   const r=JSON.parse(decoder.decode(new Uint8Array(raw,4,size)))
   if(r.refused) throw Error(r.refused)
-  let pos=4+size
+  let pos=4+size, strip
   const parts=(r.patches||[]).map(([,,n])=>{
     const blob=new Blob([new Uint8Array(raw,pos,n)],{type:'image/png'})
     pos+=n
+    if(r.strip && !r.base && r.patches.length===1) strip=blob
     return createImageBitmap(blob)
   })
   const images=await Promise.all(parts)
@@ -28,5 +29,5 @@ export async function exchange(q, lag, valid) {
     for(const img of images) img.close()
     return
   }
-  return {r,images,bytes:raw.byteLength,ms:performance.now()-started}
+  return {r,images,strip,bytes:raw.byteLength,ms:performance.now()-started}
 }
