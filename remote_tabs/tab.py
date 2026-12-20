@@ -40,7 +40,16 @@ class Tab:
         self.partial = False
 
     def inspect(self, op="state", **args):
-        state = self.gecko.run(op, **args)
+        # A redirect can briefly leave Marionette between two documents.
+        # Only inspection may be retried, never a click or an edit.
+        for attempt in range(5):
+            try:
+                state = self.gecko.run(op, **args)
+                break
+            except BrowserError as exc:
+                if exc.args[0] != "changed" or attempt == 4:
+                    raise
+                time.sleep(0.025 * (attempt + 1))
         if state["url"].startswith("data:") and state["url"].split("#", 1)[0] == sample():
             state["url"] = ""
         else:
@@ -115,20 +124,20 @@ class Tab:
         for attempt in range(2):
             meta = self.inspect("map")
             rev, y = meta["rev"], meta["y"]
-            if rev != self.rev or reset:
-                reset = True
-                self.clear()
-            band = self.animation_band(q, meta) if not attempt else None
+            reset = reset or rev != self.rev
+            band = self.animation_band(q, meta) if not (attempt or reset) else None
             top, h = band or (0, HEIGHT)
             try:
                 raw = self.gecko.image(rev, top, h)
             except BrowserError as exc:
-                if exc.args[0] == "changed" and not attempt:
+                if exc.args[0] in ("changed", "capture") and not attempt:
                     continue
                 raise
             after = self.inspect()
             if after["rev"] != rev or after["y"] != y:
                 continue
+            if reset:
+                self.clear()
             base, source = self.reference(q, y)
             self.partial = bool(band)
             if band:
@@ -194,9 +203,12 @@ class Tab:
     def request(self, q):
         op = q["op"]
         if op not in ("go", "sample") and q["rev"] != self.rev:
+            # A reset may have been lost during a redirect. A stale sync can
+            # recover the view, but may never scroll or replay an interaction.
+            if op == "sync":
+                return self.viewport(q, reset=True)
             return {"refused": "stale"}, b""
         if op in NAVIGATION:
-            self.clear()
             try:
                 self.b.navigate(
                     "go" if op == "sample" else op, sample() if op == "sample" else q.get("url")
@@ -217,7 +229,10 @@ class Tab:
                 not q["force"]
                 and not self.partial
                 and q["frame"] == self.frame
-                and all(self.state[k] == s[k] for k in ("paint", "height", "locked", "y", "url"))
+                and all(
+                    self.state[k] == s[k]
+                    for k in ("paint", "height", "locked", "y", "url", "loading")
+                )
             ):
                 return dict(unchanged=True, rev=self.rev), b""
             return self.viewport(q)

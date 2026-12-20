@@ -28,12 +28,14 @@ let sceneURL='', nextPage, pointer=null, exact=null, down=null, selection=''
 let timer, due=Infinity, lastUser=now(), scrollStamp=0, scrolling=false
 let needFrame=0, checkAt=0, idle=0, hoverTimer, hovering=false, move=0
 let notice='', warning=false, noticeEnd=0, quiet=0, failedStrips=new Map()
-let lastWheel=null, frameErrors=0
+let lastWheel=null, frameErrors=0, clearNotice
 
 function report(text='',warn=false,duration=3200) {
   notice=text
   warning=warn
   noticeEnd=now()+duration
+  clearTimeout(clearNotice)
+  if(text) clearNotice=setTimeout(()=>{notice='';status()},duration)
   status()
 }
 function status() {
@@ -60,6 +62,9 @@ function stop(message) {
   surface.clear()
   editor.close()
   loading=false
+  $('back').disabled=$('forward').disabled=$('reload').disabled=true
+  pointer=exact=down=null
+  report('')
   delete document.body.dataset.ready
   $('splash').hidden=false
   $('progress').hidden=true
@@ -138,10 +143,10 @@ async function refresh() {
       if(surface.archive.has(top) && !inflight.has(top)) prefetch(top)
     }
   }
-  if(background || working) return
   const y=surface.y,t=now()
   let q
   const settled=scrolling && t-quiet>=52
+  if(working || (background && (!scrolling || settled))) return
   // Overlap network waits, with one extra request during a fast fling.
   // The host still processes only one capture at a time.
   const needed=surface.wanted(scrolling).filter(top=>!inflight.has(top) && (failedStrips.get(top)||0)<t)
@@ -177,8 +182,12 @@ async function perform(q,foreground) {
     if(!response) return
     const {r,images,strip,ms,bytes}=response
     if(r.reset) {
+      if(!loading && r.frame<=surface.frame) return
+      epoch++
       queue.length=0
       loading=scrolling=false
+      needFrame=0
+      idle=0
       editor.close()
       selection=''
       move++
@@ -250,7 +259,7 @@ async function perform(q,foreground) {
     }else if(q.op==='wheel' && !queue.some(it=>it.op==='wheel')) lastWheel=null
     if(r.frame || q.op==='sync'){
       idle=r.unchanged || !images.length ? Math.min(idle+1,5):0
-      const wait=[160,300,650,1300,2600,4200][idle]
+      const wait=surface.scene?.loading?95:[160,300,650,1300,2600,4200][idle]
       checkAt=now()+Math.max(wait,now()-lastUser>4500?1400:0)
     }
     if(q.op==='point' || q.op==='key') {

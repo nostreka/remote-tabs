@@ -94,13 +94,11 @@ class Browser:
             raise BrowserError("unexpected driver")
         res = self.driver(
             "WebDriver:NewSession",
-            capabilities={
-                "alwaysMatch": {
-                    "pageLoadStrategy": "eager",
-                    "unhandledPromptBehavior": "dismiss",
-                }
-            },
+            pageLoadStrategy="eager",
+            unhandledPromptBehavior="dismiss",
         )
+        if res["capabilities"]["pageLoadStrategy"] != "eager":
+            raise BrowserError("unexpected page load strategy")
         self.version = res["capabilities"]["browserVersion"]
         self.driver("Marionette:AcceptConnections", value=False)
         self.driver("WebDriver:SetTimeouts", pageLoad=20000, script=10000)
@@ -152,7 +150,7 @@ class Browser:
             self.context = name
 
     def _execute(self, script, args, async_):
-        return self.driver(
+        result = self.driver(
             "WebDriver:ExecuteAsyncScript" if async_ else "WebDriver:ExecuteScript",
             script=script,
             args=args,
@@ -160,7 +158,10 @@ class Browser:
             newSandbox=False,
             filename="remote-tabs.js",
             line=1,
-        )["value"]
+        )
+        if result is None:
+            raise BrowserError("changed")
+        return result["value"]
 
     def content(self, script, *args, async_=False):
         self.switch("content")

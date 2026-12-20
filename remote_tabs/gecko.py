@@ -9,8 +9,10 @@ from .protocol import DPR, HEIGHT, KEYS, WIDTH
 
 HERE = Path(__file__).parent
 CONTROLS = "\n".join((HERE / f).read_text() for f in ("map.js", "controls.js"))
-CALL = """if (this.remoteTabs) return Promise.resolve(this.remoteTabs(arguments[0]))
-    .then(result => JSON.stringify(result)); return null;"""
+# Only an explicit cache miss can install the script and run the operation.
+# An interrupted navigation can yield null after dispatching a click.
+CALL = """if (!this.remoteTabs || this.state?.doc !== document) return false;
+    return Promise.resolve(this.remoteTabs(arguments[0])).then(result => JSON.stringify(result));"""
 SNAPSHOT = (HERE / "capture.js").read_text()
 
 
@@ -22,8 +24,10 @@ class Gecko:
     def run(self, op, **params):
         args = dict(op=op, **params)
         reply = self.b.content(CALL, args)
-        if reply is None:
+        if reply is False:
             reply = self.b.content(CONTROLS, args)
+        if not reply or reply == "null":
+            raise BrowserError("changed")
         return json.loads(reply)
 
     def image(self, rev, top=0, height=HEIGHT, *, viewport=True):

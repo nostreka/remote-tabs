@@ -5,9 +5,9 @@ import os
 import time
 import unittest
 
-from remote_tabs.browser import firefox
+from remote_tabs.browser import BrowserError, firefox
 from remote_tabs.protocol import command
-from remote_tabs.tab import ROW, Tab
+from remote_tabs.tab import ROW, Tab, sample
 
 
 class Interaction(unittest.TestCase):
@@ -122,6 +122,10 @@ class Interaction(unittest.TestCase):
         self.send("sample")
         self.assertEqual(self.send("point", **q)["refused"], "stale")
         self.assertEqual(self.browser.content("return window.wrappedJSObject.test.clicks"), 0)
+        recovered = self.send("sync", rev=q["rev"], y=500, scroll=True)
+        self.assertTrue(recovered["reset"])
+        self.assertIsNone(recovered["base"])
+        self.assertEqual(recovered["y"], 0)
 
     def test_prefetch_after_reflow(self):
         """A banner inserted above a prefetched region must invalidate that strip before scrolling."""
@@ -207,3 +211,14 @@ class Interaction(unittest.TestCase):
         self.assertEqual(len(base), len(self.tab.raw))
         self.send("strip", y=800)
         self.assertIsNone(self.tab.reference({"strips": ids}, 799.5)[0])
+
+    def test_document_between_navigations(self):
+        """One early inspection before the parser creates the root must not poison later syncs."""
+        self.browser.navigate("go", sample())
+        self.browser.content("this.tag=document.documentElement; this.tag.remove()")
+        try:
+            with self.assertRaisesRegex(BrowserError, "changed"):
+                self.send("sync")
+        finally:
+            self.browser.content("document.appendChild(this.tag)")
+        self.assertTrue(self.send("sync")["reset"])

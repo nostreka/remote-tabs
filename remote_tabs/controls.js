@@ -2,7 +2,7 @@
 // Installed in a per-document Marionette system sandbox. No page script is evaluated.
 const [request] = arguments
 const utils = window.windowUtils
-const root = document.scrollingElement || document.documentElement
+let root = document.scrollingElement || document.documentElement
 const revision = () => window.windowGlobalChild.innerWindowId
 const round = v => Math.round(v * devicePixelRatio) / devicePixelRatio
 const parent = el => el.assignedSlot || el.parentElement || el.getRootNode()?.host
@@ -82,7 +82,7 @@ function status() {
   const locked = overflow === 'hidden' || overflow === 'clip' ||
     (overflow === 'visible' && document.body && getComputedStyle(document.body).overflowY === 'hidden')
   return {rev: revision(), url: location.href, height, y: scrollY, locked: !!locked,
-    paint: utils.paintCount, pending: utils.isMozAfterPaintPending}
+    paint: utils.paintCount, loading: document.readyState !== 'complete'}
 }
 
 function field(bind) {
@@ -229,6 +229,9 @@ async function interact(q) {
 }
 
 function run(q) {
+  // A new document can be observed before its parser creates the root.
+  root = document.scrollingElement || document.documentElement
+  if (!root || (!document.body && document.readyState === 'loading')) return null
   if (q.op === 'state') return status()
   if (q.op === 'map') return map(q)
   return interact(q)
