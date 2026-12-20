@@ -3,6 +3,7 @@
 
 import base64
 import functools
+import time
 from pathlib import Path
 
 from .browser import BrowserError
@@ -33,6 +34,9 @@ class Tab:
         self.raw = None
         self.state = {}
         self.strips = {}
+        self.band = None
+        self.full_at = 0.0
+        self.partial = False
 
     def inspect(self, op="state", **args):
         state = self.gecko.run(op, **args)
@@ -70,6 +74,40 @@ class Tab:
             data += self.strips[ids[1]][1][: n - len(data)]
         return (data, ids) if len(data) == n else (None, None)
 
+    def animation_band(self, q, meta):
+        # A ticker/caret often changes just a few scanlines. Limit speculative
+        # reads to background polls with the same geometry and a recent full view.
+        if (
+            not self.band
+            or q["op"] != "sync"
+            or q["force"]
+            or q["scroll"]
+            or q["frame"] != self.frame
+            or time.monotonic() - self.full_at > 0.7
+            or any(
+                self.state.get(k) != meta.get(k)
+                for k in (
+                    "rev",
+                    "y",
+                    "url",
+                    "height",
+                    "locked",
+                    "panels",
+                    "scrolls",
+                    "field",
+                    "pointer",
+                )
+            )
+            or meta["stale"]
+        ):
+            return None
+        top, h = self.band
+
+        def outside(boxes):
+            return [b for b in boxes if b[2] < top or b[2] + b[4] > top + h]
+
+        return self.band if outside(self.state["boxes"]) == outside(meta["boxes"]) else None
+
     def viewport(self, q, *, reset=False):
         for attempt in range(2):
             meta = self.inspect("map")
@@ -77,8 +115,10 @@ class Tab:
             if rev != self.rev or reset:
                 reset = True
                 self.clear()
+            band = self.animation_band(q, meta) if not attempt else None
+            top, h = band or (0, HEIGHT)
             try:
-                raw = self.gecko.image(rev)
+                raw = self.gecko.image(rev, top, h)
             except BrowserError as exc:
                 if exc.args[0] == "changed" and not attempt:
                     continue
@@ -87,7 +127,27 @@ class Tab:
             if after["rev"] != rev or after["y"] != y:
                 continue
             base, source = self.reference(q, y)
-            patches, data = self.encode.patches(raw, base)
+            self.partial = bool(band)
+            if band:
+                a = top * DPR * ROW
+                b = a + len(raw)
+                patches, data = self.encode.patches(raw, base[a:b], offset=top * DPR)
+                if patches:
+                    raw = b"".join((memoryview(base)[:a], raw, memoryview(base)[b:]))
+                else:
+                    # A different part of the page may have woken the poller.
+                    # Check the whole viewport on the next poll before idling.
+                    raw = base
+                    self.band = None
+            else:
+                patches, data = self.encode.patches(raw, base)
+                self.full_at = time.monotonic()
+                self.band = None
+                if patches and source == "frame":
+                    first = max(0, min(p[1] for p in patches) // DPR - 12)
+                    end = min(HEIGHT, (max(p[1] + p[4] for p in patches) + DPR - 1) // DPR + 12)
+                    if end - first <= 128:
+                        self.band = (first, end - first)
             self.serial += 1
             self.rev, self.frame, self.raw = rev, self.serial, raw
             route_changed = self.state.get("url") != meta["url"]
@@ -117,7 +177,7 @@ class Tab:
         h = min(HEIGHT, meta["height"] - top)
         if h <= 0:
             return {"refused": "range"}, b""
-        raw = self.gecko.image(self.rev, top, h)
+        raw = self.gecko.image(self.rev, top, h, viewport=False)
         patches, data = self.encode.patches(raw)
         return dict(
             strip=self.remember(top, raw),
@@ -152,12 +212,14 @@ class Tab:
                 self.gecko.run("scroll", rev=self.rev, y=q["y"])
             elif (
                 not q["force"]
+                and not self.partial
                 and q["frame"] == self.frame
                 and all(self.state[k] == s[k] for k in ("paint", "height", "locked", "y", "url"))
             ):
                 return dict(unchanged=True, rev=self.rev), b""
             return self.viewport(q)
 
+        self.band = None
         if op == "key":
             focus = self.gecko.run("focus", rev=self.rev).get("focus")
             if not focus or focus["id"] != q["id"]:

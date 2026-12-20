@@ -30,6 +30,11 @@ def preferences(base, port):
         "browser.tabs.warnOnClose": False,
         "browser.privatebrowsing.autostart": True,
         "browser.cache.disk.enable": False,
+        # No spare tabs. Bound decoded assets and keep one previous document.
+        "dom.ipc.processPrelaunch.enabled": False,
+        "browser.sessionhistory.max_total_viewers": 1,
+        "browser.cache.memory.capacity": 16384,
+        "image.mem.surfacecache.max_size_kb": 96000,
         "app.update.disabledForTesting": True,
         "datareporting.policy.dataSubmissionEnabled": False,
         "network.proxy.type": 1,
@@ -68,7 +73,7 @@ def preferences(base, port):
         "browser.download.dir": str(base / "downloads"),
         "browser.download.useDownloadDir": False,
         # Decode images far enough ahead for the two adjacent document strips.
-        "dom.lazy-loading.margin.bottom": HEIGHT * 2,
+        "dom.lazy-loading.margin.bottom": str(float(HEIGHT * 2)),
         "layout.css.devPixelsPerPx": str(float(DPR)),
         "general.smoothScroll": False,
     }

@@ -105,11 +105,12 @@ class Interaction(unittest.TestCase):
     def test_static(self):
         """An idle tab must skip all snapshot and encoding work after its last paint."""
         self.browser.content("document.getElementById('nested').style.scrollbarWidth='none'")
-        time.sleep(0.25)
         self.send("sync", force=True)
-        for _ in range(8):
+        until = time.monotonic() + 2
+        while True:
+            time.sleep(0.04)
             r = self.send("sync")
-            if r.get("unchanged"):
+            if r.get("unchanged") or time.monotonic() >= until:
                 break
         self.assertTrue(r.get("unchanged"))
         self.assertEqual(self.data, b"")
@@ -155,3 +156,26 @@ class Interaction(unittest.TestCase):
                 ["input", "insertFromPaste", True],
             ],
         )
+
+    def test_tick_does_not_hide_an_unrelated_paint(self):
+        """A narrow animation must not leave the rest of the viewport stale after it stops."""
+        self.browser.content("document.getElementById('nested').style.scrollbarWidth='none'")
+        self.send("sync", force=True)
+        self.browser.content("document.querySelector('#tick').textContent='9'")
+        self.send("sync", force=True)
+        self.assertIsNotNone(self.tab.band)
+        self.browser.content(
+            """
+          document.querySelector('#tick').textContent='8'
+          document.querySelector('#feed').style.background='coral'
+          const done=arguments[arguments.length-1]
+          requestAnimationFrame(()=>requestAnimationFrame(()=>done(true)))
+          """,
+            async_=True,
+        )
+        self.send("sync")
+        self.assertTrue(self.tab.partial)
+        self.tab.full_at -= 1
+        self.send("sync")
+        self.assertFalse(self.tab.partial)
+        self.assertTrue(self.tab.raw == self.tab.gecko.image(self.rev))

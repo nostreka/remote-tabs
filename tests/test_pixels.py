@@ -31,9 +31,28 @@ class ImageTransport(unittest.TestCase):
             patches, packet = encoder.patches(data, raw)
             if step == 4:
                 self.assertEqual((patches, packet), ([], b""))
-            for x, y, n in patches:
-                target.paste(Image.open(io.BytesIO(packet[:n])), (x, y))
+            for x, y, n, _, _ in patches:
+                part = Image.open(io.BytesIO(packet[:n]))
+                target.paste(part, (x, y), part if part.mode == "RGBA" else None)
                 packet = packet[n:]
             self.assertFalse(packet)
             self.assertTrue(target.tobytes() == image.tobytes())
             raw = data
+
+    def test_scattered_changes(self):
+        """Unchanged pixels must survive a transparent overlay spanning many distant widgets."""
+        size = (1280, 1280)
+        encoder = Encoder(*size)
+        original = Image.new("RGB", size, (93, 113, 139))
+        target = original.copy()
+        for x in range(0, 1280, 384):
+            for y in range(0, 1280, 384):
+                target.paste((50, 39, 127), (x, y, x + 64, y + 64))
+        changes, packet = encoder.patches(
+            target.tobytes("raw", "BGRX"), original.tobytes("raw", "BGRX")
+        )
+        self.assertEqual(len(changes), 1)
+        overlay = Image.open(io.BytesIO(packet))
+        self.assertEqual(overlay.mode, "RGBA")
+        original.paste(overlay, (0, 0), overlay)
+        self.assertTrue(original.tobytes() == target.tobytes())

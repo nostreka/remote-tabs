@@ -56,6 +56,7 @@ class Encoder:
         self.lib.changed.restype = c.c_int
         self.lib.encode.argtypes = [
             c.c_char_p,
+            c.c_char_p,
             c.c_int,
             c.c_int,
             Rect,
@@ -67,35 +68,41 @@ class Encoder:
         self.width = width
         self.height = height
         self.rects = (Rect * (((width + 127) // 128) * ((height + 127) // 128)))()
-        self.rows = c.create_string_buffer((width * 3 + 1) * height)
-        self.output = c.create_string_buffer(len(self.rows) * 2 + 1024)
+        self.rows = c.create_string_buffer((width * 4 + 1) * height)
+        self.output = c.create_string_buffer(len(self.rows) + len(self.rows) // 100 + 4096)
 
-    def patches(self, data, base=None):
+    def patches(self, data, base=None, *, offset=0):
         h, rest = divmod(len(data), self.width * 4)
         if rest or not 1 <= h <= self.height or (base is not None and len(base) != len(data)):
             raise ValueError("invalid frame size")
         rects = [Rect(0, 0, self.width, h)]
+        mask = None
         if base is not None:
             count = self.lib.changed(data, base, self.width, h, self.rects, len(self.rects))
             if count < 0:
                 raise RuntimeError("damage overflow")
             if count == 0:
                 return [], b""
-            patches = group(self.rects[:count])
+            cells = self.rects[:count]
+            patches = group(cells)
             if len(patches) <= 14 and sum(r.area() for r in patches) < self.width * h * 0.76:
                 rects = patches
+            elif sum(c.area() for c in cells) < self.width * h * 0.72:
+                mask = base
         parts = []
         offsets = []
         for r in rects:
-            n = self.lib.encode(data, self.width, h, r, self.rows, self.output, len(self.output))
+            n = self.lib.encode(
+                data, mask, self.width, h, r, self.rows, self.output, len(self.output)
+            )
             if not n:
                 raise RuntimeError("image encoding failed")
             png = (
                 b"\x89PNG\r\n\x1a\n"
-                + chunk(b"IHDR", struct.pack("!IIBBBBB", r.w, r.h, 8, 2, 0, 0, 0))
+                + chunk(b"IHDR", struct.pack("!IIBBBBB", r.w, r.h, 8, 6 if mask else 2, 0, 0, 0))
                 + chunk(b"IDAT", self.output[:n])
                 + chunk(b"IEND", b"")
             )
-            offsets.append([r.x, r.y, len(png)])
+            offsets.append([r.x, r.y + offset, len(png), r.w, r.h])
             parts.append(png)
         return offsets, b"".join(parts)

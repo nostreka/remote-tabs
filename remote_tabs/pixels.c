@@ -43,15 +43,36 @@ int changed(const uint8_t *pixels, const uint8_t *base, int width, int height,
 
 // Text and flat backgrounds compress well with no prediction. Use PNG's Up
 // predictor on photographic rows, where small colour differences dominate.
-size_t encode(const uint8_t *pixels, int width, int height, Rect r,
+size_t encode(const uint8_t *pixels, const uint8_t *base, int width, int height, Rect r,
               uint8_t *rows, uint8_t *output, size_t cap) {
     if (r.x < 0 || r.y < 0 || r.width <= 0 || r.height <= 0 ||
         r.x > width - r.width || r.y > height - r.height) return 0;
     const size_t stride = width * 4;
-    const size_t line = r.width * 3 + 1;
+    const size_t line = r.width * (base ? 4 : 3) + 1;
     for (int j = 0; j < r.height; ++j) {
         const uint8_t *row = pixels + (j + r.y) * stride + r.x * 4;
         uint8_t *dest = rows + j * line;
+        // Sparse damage across distant widgets can span almost the whole
+        // viewport. Transparent runs retain the exact acknowledged pixels.
+        if (base) {
+            const uint8_t *old = base + (j + r.y) * stride + r.x * 4;
+            *dest++ = 0;
+            if (!memcmp(row, old, r.width * 4)) {
+                memset(dest, 0, r.width * 4);
+                continue;
+            }
+            for (int i = 0; i < r.width; ++i) {
+                if (!memcmp(row + 4*i, old + 4*i, 4)) {
+                    memset(dest + 4*i, 0, 4);
+                } else {
+                    dest[4*i] = row[4*i+2];
+                    dest[4*i+1] = row[4*i+1];
+                    dest[4*i+2] = row[4*i];
+                    dest[4*i+3] = 255;
+                }
+            }
+            continue;
+        }
         int detail = 0;
         for (int i = 8; i < r.width; i += 8)
             detail += row[4*i+1] != row[4*i-3];

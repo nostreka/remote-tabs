@@ -26,9 +26,9 @@ class Gecko:
             reply = self.b.content(CONTROLS, args)
         return json.loads(reply)
 
-    def image(self, rev, top=None, height=HEIGHT):
+    def image(self, rev, top=0, height=HEIGHT, *, viewport=True):
         result = self.b.chrome(
-            SNAPSHOT, rev, str(self.raw), WIDTH, height, top or 0, DPR, top is None, async_=True
+            SNAPSHOT, rev, str(self.raw), WIDTH, height, top, DPR, viewport, async_=True
         )
         if result != "ok":
             raise BrowserError(result)
