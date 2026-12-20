@@ -1,0 +1,437 @@
+// SPDX-License-Identifier: MPL-2.0
+import {$,view,place,Surface,H} from './surface.js'
+import {Editor} from './editor.js'
+import {exchange} from './transport.js'
+
+const sites={
+  wiki:'https://pl.wikipedia.org/wiki/Beskid_%C5%9Al%C4%85ski',
+  onet:'https://www.onet.pl/',
+  mdn:'https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/position',
+}
+const errors={
+  request:'Podaj poprawny publiczny adres HTTPS.',
+  render:'Firefox nie mógł pokazać tej strony.',
+  protected:'To pole jest wyłączone w sesji testowej.',
+  moved:'Cel się zmienił. Sprawdź go przed ponownym kliknięciem.',
+  focus:'Pole straciło fokus. Kliknij je ponownie.',
+  connection:'Przerwano połączenie z przeglądarką.',
+  expired:'Sesja wygasła. Otwórz stronę ponownie.',
+}
+const surface=new Surface()
+const editor=new Editor(surface,enqueue,report)
+const id=$('url'), hint=$('hint')
+const now=()=>performance.now()
+const queue=[]
+let epoch=0, working=false, loading=false, background=false
+let sceneURL='', nextPage, pointer=null, exact=null, down=null, selection=''
+let timer, due=Infinity, lastUser=now(), scrollStamp=0, scrolling=false
+let needFrame=0, checkAt=0, idle=0, hoverTimer, hovering=false, move=0
+let notice='', warning=false, noticeEnd=0, quiet=0, failedStrips=new Map()
+let lastWheel=null, frameErrors=0
+
+function report(text='',warn=false,duration=3200) {
+  notice=text
+  warning=warn
+  noticeEnd=now()+duration
+  status()
+}
+function status() {
+  const link=exact?.url
+  const show=notice && now()<noticeEnd && (warning || !link)
+  $('status').textContent=show?notice:link||''
+  $('status').classList.toggle('warn',!!(show && warning))
+}
+function activity() {
+  if(now()-lastUser>3500) schedule(0)
+  lastUser=now()
+}
+function valid() {return !!surface.rev && !loading && !document.hidden}
+function displayURL(url) {
+  if(sceneURL===url) return
+  sceneURL=url
+  if(document.activeElement!==id) id.value=sceneURL
+  id.placeholder=url?'Wpisz adres strony':'Strona testowa'
+  document.title=(url?new URL(url).hostname:'Próba')+' · Remote Tabs'
+}
+function stop(message) {
+  epoch++
+  queue.length=0
+  surface.clear()
+  editor.close()
+  loading=false
+  delete document.body.dataset.ready
+  $('splash').hidden=false
+  $('progress').hidden=true
+  $('retry').hidden=false
+  $('message').textContent=message
+  $('meter').textContent=''
+  $('engine').textContent='Firefox'
+}
+function navigate(q) {
+  epoch++
+  editor.close()
+  queue.length=0
+  pointer=exact=down=null
+  move++
+  loading=true
+  selection=''
+  hint.hidden=true
+  failedStrips.clear()
+  activity()
+  $('retry').hidden=true
+  $('progress').hidden=false
+  if(!surface.rev) {
+    $('splash').hidden=false
+    $('message').textContent='Łączę z Firefoksem…'
+  }
+  if(q.url) id.value=q.url
+  if(q.op==='go'||q.op==='sample') nextPage=q
+  report('Otwieram stronę…')
+  id.blur()
+  enqueue(q)
+}
+
+function enqueue(q) {
+  const previous=queue.at(-1)
+  if(['edit','wheel'].includes(q.op) && previous?.op===q.op && previous.id===q.id) queue.pop()
+  queue.push({...q,rev:surface.rev,stamp:scrollStamp})
+  pump()
+}
+async function pump() {
+  if(working) return
+  working=true
+  try {
+    while(queue.length) {
+      const q=queue.shift()
+      if(q.stamp!==scrollStamp && q.op==='hover') continue
+      await perform({...q,...surface.references},true)
+    }
+  } finally {
+    working=false
+    schedule(0)
+  }
+}
+function schedule(ms=0) {
+  const at=now()+ms
+  if(due<=at) return
+  clearTimeout(timer)
+  due=at
+  timer=setTimeout(()=>{due=Infinity;refresh()},Math.max(0,ms))
+}
+function askFrame(ms=0) {
+  needFrame=now()+ms
+  schedule(ms)
+}
+async function refresh() {
+  if(!valid() || background || working || now()-lastUser>90000) return
+  const y=surface.y,t=now()
+  let q
+  const settled=scrolling && t-quiet>=52
+  const needed=surface.wanted().find(top=>(failedStrips.get(top)||0)<t)
+  if(settled || (!scrolling && needFrame && t>=needFrame)) {
+    q={op:'sync',scroll:settled,force:!!needFrame}
+    needFrame=0
+  }else if(needed!==undefined) {
+    q={op:'strip',y:needed}
+  }else if(!scrolling && t>=checkAt) {
+    q={op:'sync'}
+  }else{
+    schedule(scrolling?55-(t-quiet):Math.min(checkAt-t,needFrame?needFrame-t:Infinity))
+    return
+  }
+  background=true
+  try {
+    await perform({y,rev:surface.rev,stamp:scrollStamp,...surface.references,...q},false)
+  } finally {
+    background=false
+    schedule(0)
+  }
+}
+
+async function perform(q,foreground) {
+  const gen=epoch
+  const current=()=>gen===epoch
+  let response
+  try {
+    response=await exchange(q,$('delay').checked,current)
+    if(!response) return
+    const {r,images,ms,bytes}=response
+    if(r.reset) {
+      queue.length=0
+      loading=scrolling=false
+      editor.close()
+      selection=''
+      move++
+      pointer=down=exact=null
+      hint.hidden=true
+      view.style.cursor='default'
+      failedStrips.clear()
+      frameErrors=0
+      nextPage=r.url?{op:'go',url:r.url}:{op:'sample'}
+      displayURL(r.url)
+      id.value=r.url
+      id.placeholder=r.url?'Wpisz adres strony':'Strona testowa'
+      $('engine').textContent='Firefox '+r.version
+      $('splash').hidden=true
+      $('progress').hidden=true
+      $('reload').disabled=false
+      document.body.dataset.ready='true'
+      view.focus({preventScroll:true})
+      report('')
+      activity()
+    }
+    if(!r.reset && r.rev!==surface.rev) return
+    if(q.op==='strip' && !r.reset) {
+      if(Math.abs(q.y-surface.y)<H*3) surface.draw(q,r,images)
+      return
+    }
+    if(r.frame && (r.reset || r.frame>surface.frame)) {
+      if(!surface.draw(q,r,images)) {askFrame();return}
+      if(r.reset || (q.stamp===scrollStamp && (!scrolling || q.scroll || foreground))) {
+        scrolling=false
+        if(Math.abs(r.y-surface.y)>.5 || r.reset) surface.jump(r.y)
+      }
+      if(!r.reset) displayURL(r.url)
+      if(images.length) {
+        $('meter').textContent=Math.round(ms)+' ms · '+(bytes>=1000000?(bytes/1000000).toFixed(2)+' MB':Math.max(1,Math.round(bytes/1000))+' kB')
+      }
+      if(r.back!==undefined) {
+        $('back').disabled=!r.back
+        $('forward').disabled=!r.forward
+      }
+      if(r.field && r.field.id===editor.el?.remoteId) {
+        editor.el.field={...editor.el.field,...r.field}
+        editor.el.origin=r.y
+      }
+      if(pointer && !scrolling && !down) {
+        exact=(r.pointer?.x===pointer.x && r.pointer?.v===pointer.v)?r.pointer:null
+      }
+      editor.position()
+      frameErrors=0
+      if(!scrolling) highlight()
+    }
+    if(q.op==='point') {
+      if(r.focus && (!editor.el || editor.el.remoteId===q.id)) {
+        if(editor.el && r.focus.id!==q.id) {editor.close();report(errors.focus,true)}
+        else {editor.open(r.focus);report('Edycja tekstu')}
+      }else if(editor.el?.remoteId===q.id) editor.close()
+      if(!r.frame) askFrame(60)
+    }else if(q.op==='key' && r.focus && q.key==='Tab') {
+      editor.open(r.focus)
+    }else if(q.op==='edit') {
+      askFrame(85)
+    }else if(q.op==='drag') {
+      selection=r.selection||''
+      report(selection?'Zaznaczono tekst · ⌘C lub Ctrl+C':'')
+    }else if(q.op==='wheel' && !queue.some(it=>it.op==='wheel')) lastWheel=null
+    if(r.frame || q.op==='sync'){
+      idle=r.unchanged || !images.length ? Math.min(idle+1,5):0
+      const wait=[160,300,650,1300,2600,4200][idle]
+      checkAt=now()+Math.max(wait,now()-lastUser>4500?1400:0)
+    }
+    if(q.op==='point' || q.op==='key') {
+      checkAt=Math.min(checkAt,now()+90)
+      if(!r.reset && pointer) hoverSoon()
+    }
+  } catch(e) {
+    if(!current())return
+    const reason=e.message
+    if(['expired','connection'].includes(reason) || loading || e.name==='TimeoutError') {
+      stop(errors[reason]||errors.connection)
+    }else if(q.op==='strip'){
+      failedStrips.set(q.y,now()+2500)
+    }else if(['changed','stale'].includes(reason) || (reason==='moved' && !foreground)){
+      exact=null
+      if(++frameErrors<=4) askFrame(65)
+      else {scrolling=false;checkAt=now()+1000}
+    }else if(!foreground) {
+      if(++frameErrors>4) stop(errors[reason]||errors.render)
+      else {checkAt=now()+360;scrolling=false}
+    }else {
+      if(['point','edit','key'].includes(q.op)) {
+        editor.close()
+        queue.splice(0,queue.length,...queue.filter(a=>a.op!=='edit' && a.op!=='key'))
+      }
+      exact=null
+      report(errors[reason]||errors.render,true)
+      askFrame(20)
+      if(reason==='moved') hoverSoon()
+    }
+  } finally {
+    for(const img of response?.images||[]) img.close()
+  }
+}
+
+function aim() {
+  if(!pointer) return null
+  const predicted=surface.target(pointer.x,pointer.v)
+  if(!exact) return predicted
+  if(exact.blocked || !exact.active) return null
+  if(exact.id===predicted?.id) return predicted
+  const [x,y,w,h]=exact.box||[pointer.x-3,pointer.v-3,6,6]
+  return {x,y,w,h,id:exact.id,field:exact.field}
+}
+function highlight() {
+  const b=aim()
+  view.style.cursor=b?(b.field?'text':'pointer'):exact?.cursor==='text'?'text':'default'
+  hint.hidden=!b || !!down?.drag || (editor.el?.remoteId===b?.id)
+  if(!hint.hidden) place(hint,b.x,b.y+surface.y,b.w,b.h)
+  status()
+}
+function hoverSoon(ms=45) {
+  clearTimeout(hoverTimer)
+  hoverTimer=setTimeout(hover,ms)
+}
+async function hover() {
+  if(!valid() || !pointer || down || scrolling) return
+  if(hovering || working) {hoverSoon(50);return}
+  const tick=move, gen=epoch
+  const current=()=>tick===move && gen===epoch && !down && !scrolling
+  hovering=true
+  try{
+    const reply=await exchange({op:'hover',rev:surface.rev,y:surface.y,...pointer},$('delay').checked,current)
+    if(!reply)return
+    exact=reply.r.hit
+    highlight()
+    checkAt=Math.min(checkAt,now()+65)
+    schedule(65)
+  }catch(e){
+    if(current() && ['changed','moved','stale'].includes(e.message)) askFrame()
+  }finally{hovering=false}
+}
+function track(e) {
+  const next=surface.location(e)
+  if(pointer && pointer.x===next.x && pointer.v===next.v) return
+  move++
+  pointer=next
+  exact=null
+  highlight()
+  hoverSoon()
+}
+view.addEventListener('pointermove',e=>{
+  if(!valid() || e.target===editor.el) return
+  activity()
+  track(e)
+  if(down && Math.hypot(down.x-pointer.x,down.v-pointer.v)>5){
+    down.drag=true
+    hint.hidden=true
+    view.style.cursor='text'
+  }
+})
+view.addEventListener('pointerleave',()=>{
+  if(down) return
+  move++
+  pointer=exact=null
+  highlight()
+  if(valid() && !working && !editor.el) {
+    const tick=move
+    exchange({op:'leave',rev:surface.rev},$('delay').checked,()=>move===tick).then(()=>{
+      if(move===tick) {checkAt=now();schedule()}
+    }).catch(()=>{})
+  }
+})
+view.addEventListener('pointerdown',e=>{
+  if(e.button!==0 || !valid() || e.target===editor.el || e.pointerType==='touch') return
+  activity()
+  e.preventDefault()
+  editor.close()
+  selection=''
+  view.focus({preventScroll:true})
+  view.setPointerCapture(e.pointerId)
+  track(e)
+  const target=aim()
+  down={...pointer,target,id:target?.id||exact?.id,y:surface.y}
+  move++
+  hint.classList.add('down')
+})
+view.addEventListener('pointercancel',()=>{down=null;hint.classList.remove('down')})
+function activate(start,end) {
+  if(Math.abs(start.y-surface.y)>.5) return
+  const {x,v,y,id,target}=start
+  if(start.drag) {
+    enqueue({op:'drag',x,v,y,endX:end.x,endY:end.v})
+  }else if(id) {
+    if(target?.field) editor.start(target)
+    enqueue({op:'point',x,v,y,id})
+  }else{
+    if(exact?.blocked) report(errors.protected,true)
+    hoverSoon(0)
+  }
+}
+view.addEventListener('pointerup',e=>{
+  if(!down || e.button!==0)return
+  const start=down
+  down=null
+  hint.classList.remove('down')
+  activate(start,surface.location(e))
+})
+view.addEventListener('click',e=>{
+  if(!valid() || e.pointerType!=='touch' || e.target===editor.el) return
+  track(e)
+  const target=aim()
+  if(target) activate({...pointer,target,id:target.id,y:surface.y},pointer)
+})
+view.addEventListener('copy',e=>{
+  if(!selection || e.target===editor.el) return
+  e.preventDefault()
+  e.clipboardData.setData('text/plain',selection)
+  report('Skopiowano zaznaczenie')
+})
+view.addEventListener('wheel',e=>{
+  if(!valid() || e.ctrlKey || e.target===editor.el || !e.deltaY) return
+  activity()
+  const p=surface.location(e)
+  const inner=surface.target(p.x,p.v,true)
+  if(!inner) return
+  const origin=lastWheel?.id===inner.id?lastWheel.top:inner.top
+  const delta=e.deltaY*(e.deltaMode===1?20:e.deltaMode===2?inner.h:1/surface.scale)
+  const top=Math.max(0,Math.min(inner.max,origin+delta))
+  if(top===origin) return
+  e.preventDefault()
+  lastWheel={id:inner.id,top}
+  enqueue({op:'wheel',...lastWheel,...p,y:surface.y})
+},{passive:false})
+view.addEventListener('scroll',()=>{
+  if(!surface.moved() || !surface.rev) return
+  activity()
+  move++
+  scrollStamp++
+  scrolling=true
+  quiet=now()
+  exact=lastWheel=null
+  editor.position()
+  highlight()
+  schedule()
+  hoverSoon(145)
+},{passive:true})
+view.addEventListener('keydown',e=>{
+  activity()
+  if(e.target===view && e.key==='Escape'){
+    selection=''
+    hint.hidden=true
+  }
+})
+document.addEventListener('visibilitychange',()=>{
+  if(!document.hidden){activity();schedule()}
+})
+$('address').onsubmit=e=>{
+  e.preventDefault()
+  try {
+    const value=id.value.trim()
+    const url=new URL(/^[a-z]+:/i.test(value)?value:'https://'+value)
+    if(url.protocol!=='https:' || !url.hostname.includes('.') || url.username || url.password || url.port) throw Error()
+    navigate({op:'go',url:url.href})
+  } catch {report(errors.request,true);id.select()}
+}
+id.onfocus=()=>id.select()
+id.onkeydown=e=>{
+  if(e.key==='Escape'){id.value=sceneURL;view.focus({preventScroll:true})}
+}
+for(const [name,url] of Object.entries(sites)) $(name).onclick=()=>navigate({op:'go',url})
+for(const op of ['sample','back','forward','reload']) $(op).onclick=()=>navigate({op})
+$('retry').onclick=()=>navigate(nextPage)
+$('delay').onchange=()=>{
+  activity()
+  report($('delay').checked?'Dodano po 60 ms w obie strony':'Bez dodatkowego opóźnienia')
+}
+navigate({op:'go',url:sites.wiki})

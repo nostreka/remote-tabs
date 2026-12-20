@@ -1,0 +1,12 @@
+.lab/
+.venv/
+__pycache__/
+*.pyc
+.ruff_cache/
+.pytest_cache/
+.DS_Store
+/target/
+/app
+/engine
+/dist/
+*.so

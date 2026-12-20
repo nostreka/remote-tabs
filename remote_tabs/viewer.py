@@ -1,0 +1,204 @@
+# SPDX-License-Identifier: MPL-2.0
+"""Serve the local viewer and lazily open an authenticated channel to the host."""
+
+import argparse
+import contextlib
+import json
+import re
+import subprocess
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from .protocol import MAX_COMMAND, command, json_bytes, packet, read_reply
+
+STATIC = Path(__file__).parent / "static"
+TYPES = {
+    ".html": "text/html",
+    ".css": "text/css",
+    ".js": "text/javascript",
+    ".svg": "image/svg+xml",
+}
+
+
+@contextlib.contextmanager
+def child(cmd):
+    # The viewer never constructs a shell command or passes page data in argv.
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        yield proc.stdout, proc.stdin
+    finally:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        proc.stdout.close()
+        try:
+            proc.wait(timeout=12)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
+def failure(reason):
+    return packet({"refused": reason})[4:]
+
+
+class Bridge:
+    def __init__(self, pair):
+        self.pair = pair
+        self.lock = threading.Lock()
+        self.owner = None
+        self.session = contextlib.ExitStack()
+        self.last = 0
+
+    def close(self):
+        self.owner = None
+        self.session.close()
+
+    def expire(self, idle):
+        if self.owner and time.monotonic() - self.last > idle and self.lock.acquire(False):
+            try:
+                if time.monotonic() - self.last > idle:
+                    self.close()
+            finally:
+                self.lock.release()
+
+    def exchange(self, owner, q):
+        with self.lock:
+            try:
+                if owner != self.owner:
+                    if q["op"] not in ("go", "sample"):
+                        return failure("expired")
+                    self.close()
+                    self.source, self.sink = self.session.enter_context(self.pair())
+                    self.owner = owner
+                body = json_bytes(q) + b"\n"
+                if len(body) > MAX_COMMAND:
+                    return failure("request")
+                self.sink.write(body)
+                self.sink.flush()
+                return read_reply(self.source)
+            except (OSError, EOFError, RuntimeError, subprocess.SubprocessError):
+                self.close()
+                return failure("connection")
+            finally:
+                self.last = time.monotonic()
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+    timeout = 55
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, body=b"", content_type="application/octet-stream", status=200):
+        self.send_response(status)
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; "
+            "base-uri 'none'; form-action 'none'; object-src 'none'",
+        )
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def do_GET(self):
+        if self.headers.get("Host") not in self.server.hosts:
+            return self.reply(status=403)
+        path = self.path.partition("?")[0]
+        if path == "/":
+            path = "/index.html"
+        file = self.server.files.get(path)
+        if file is None:
+            return self.reply(status=404)
+        self.reply(file.read_bytes(), TYPES[file.suffix] + "; charset=utf-8")
+
+    def do_POST(self):
+        host = self.headers.get("Host", "")
+        if (
+            self.path != "/call"
+            or host not in self.server.hosts
+            or self.headers.get("Origin") != "http://" + host
+            or self.headers.get("Content-Type") != "application/json"
+            or self.headers.get("Transfer-Encoding") is not None
+        ):
+            self.close_connection = True
+            return self.reply(status=403)
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+            if not 0 < n <= MAX_COMMAND:
+                raise ValueError()
+            d = json.loads(self.rfile.read(n))
+            q = command(d)
+            owner = d["view"]
+            if not isinstance(owner, str) or not re.fullmatch(r"[a-z0-9-]{16,64}", owner):
+                raise ValueError()
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            self.close_connection = True
+            return self.reply(failure("request"))
+        result = self.server.bridge.exchange(owner, q)
+        self.reply(result)
+
+
+class LocalServer(ThreadingHTTPServer):
+    def __init__(self, port, pair, idle):
+        super().__init__(("127.0.0.1", port), Handler)
+        self.hosts = {f"localhost:{self.server_port}", f"127.0.0.1:{self.server_port}"}
+        self.files = {
+            "/" + f.name: f for f in STATIC.iterdir() if f.suffix in TYPES and f.is_file()
+        }
+        self.idle = idle
+        self.bridge = Bridge(pair)
+
+    def handle_error(self, *args):
+        pass
+
+    def server_close(self):
+        super().server_close()
+        with self.bridge.lock:
+            self.bridge.close()
+
+
+def start(pair, port=57119, idle=600, lifetime=None):
+    with LocalServer(port, pair, idle) as app:
+        app.timeout = 2
+        print(f"http://localhost:{app.server_port}/", flush=True)
+        started = time.monotonic()
+        try:
+            while not lifetime or time.monotonic() - started < lifetime:
+                app.handle_request()
+                app.bridge.expire(idle)
+        except KeyboardInterrupt:
+            pass
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", default=57119, type=int)
+    parser.add_argument("--idle", default=600, type=int)
+    parser.add_argument(
+        "command", nargs=argparse.REMAINDER, help="trusted channel, e.g. ssh -T host ..."
+    )
+    args = parser.parse_args()
+    cmd = args.command
+    if cmd[:1] == ["--"]:
+        cmd = cmd[1:]
+    if not cmd:
+        parser.error("supply the host command after --")
+    start(lambda: child(cmd), port=args.port, idle=args.idle)
+
+
+if __name__ == "__main__":
+    main()

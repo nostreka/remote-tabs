@@ -1,0 +1,131 @@
+# SPDX-License-Identifier: MPL-2.0
+"""Offline integration tests against an isolated, unmodified Firefox."""
+
+import os
+import time
+import unittest
+
+from remote_tabs.browser import firefox
+from remote_tabs.protocol import command
+from remote_tabs.tab import Tab
+
+
+class Interaction(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.browser = cls.enterClassContext(firefox(os.environ.get("FIREFOX", "firefox")))
+        cls.tab = Tab(cls.browser)
+
+    def setUp(self):
+        self.rev = 0
+        self.frame = 0
+        self.first = self.send("sample")
+
+    def send(self, op, **params):
+        q = dict(op=op, rev=self.rev, frame=self.frame, y=0)
+        q.update(params)
+        reply, self.data = self.tab.request(command(q))
+        if "rev" in reply:
+            self.rev = reply["rev"]
+        if "frame" in reply:
+            self.frame = reply["frame"]
+        return reply
+
+    def coords(self, selector):
+        x, v = self.browser.content(
+            """let r=document.querySelector(arguments[0]).getBoundingClientRect();
+            return [Math.floor(r.x+r.width/2),Math.floor(r.y+r.height/2)]""",
+            selector,
+        )
+        return x, v
+
+    def target(self, x, v, scene=None):
+        boxes = (scene or self.first)["boxes"]
+        return next(b[0] for b in boxes if b[1] <= x < b[1] + b[3] and b[2] <= v < b[2] + b[4])
+
+    def click(self, selector):
+        x, v = self.coords(selector)
+        return self.send("point", x=x, v=v, id=self.target(x, v))
+
+    def test_hover_replaces_target(self):
+        """A pointer move revealing B must never turn a click intended for A into a click on B."""
+        self.assertEqual(self.click("#initial")["refused"], "moved")
+        self.assertFalse(self.browser.content("return document.querySelector('#wrong').hidden"))
+        self.assertEqual(self.browser.content("return window.wrappedJSObject.test.wrong"), 0)
+
+    def test_card_occlusion_and_destination_change(self):
+        """A stretched link should work on its image but never through an overlay or after retargeting."""
+        x, v = self.coords(".art")
+        card = self.target(x, v)
+        mask_x, mask_v = self.coords("#mask")
+        self.assertEqual(self.send("point", x=mask_x, v=mask_v, id=card)["refused"], "moved")
+        self.assertNotIn("refused", self.send("point", x=x, v=v, id=card))
+        self.assertEqual(self.browser.content("return window.wrappedJSObject.test.selected"), 1)
+        self.assertTrue(self.browser.content("return window.wrappedJSObject.test.trusted"))
+        self.browser.content("document.querySelector('article a').href='#hill-99'")
+        self.assertEqual(self.send("point", x=x, v=v, id=card)["refused"], "moved")
+
+    def test_text_focus(self):
+        """Unicode editing and selection must reach the intended control and stop when it loses focus."""
+        field = self.click("#query")["focus"]
+        text = "Zażółć 🔭"
+        n = len(text.encode("utf-16-le")) // 2
+
+        def enter():
+            return self.send("edit", id=field["id"], value=text, start=n, end=n)
+
+        self.assertTrue(enter()["edited"])
+        self.assertEqual(
+            self.browser.content("return document.querySelector('#result').textContent"), text
+        )
+        self.assertEqual(self.browser.content("return document.activeElement.selectionStart"), n)
+        self.send("key", id=field["id"], key="Tab")
+        self.assertNotEqual(self.browser.content("return document.activeElement.id"), "query")
+        self.assertEqual(enter()["refused"], "focus")
+
+    def test_nested_and_root_scroll(self):
+        """Scrolling an inner list must leave the page in place, and the root must retain half pixels."""
+        ident, x, v, *_ = self.first["scrolls"][0]
+        self.assertEqual(
+            self.send("wheel", id=ident, x=int(x) + 40, v=int(v) + 20, top=125)["inner"], 125
+        )
+        self.assertEqual(self.browser.content("return scrollY"), 0)
+        r = self.send("sync", y=760.5, scroll=True)
+        self.assertEqual(r["y"], 760.5)
+        self.assertTrue(any(p[3] == 48 for p in r["panels"]))
+
+    def test_shadow(self):
+        """Open shadow-root links need both a local hint and a matching native hit."""
+        x, v = self.coords("#shadow")
+        hint = self.target(x, v)
+        hit = self.send("hover", x=x, v=v)["hit"]
+        self.assertTrue(hit["active"])
+        self.assertEqual(hit["id"], hint)
+
+    def test_static(self):
+        """An idle tab must skip all snapshot and encoding work after its last paint."""
+        self.browser.content("document.getElementById('nested').style.scrollbarWidth='none'")
+        time.sleep(0.25)
+        self.send("sync", force=True)
+        for _ in range(8):
+            r = self.send("sync")
+            if r.get("unchanged"):
+                break
+        self.assertTrue(r.get("unchanged"))
+        self.assertEqual(self.data, b"")
+
+    def test_navigation(self):
+        """An event from an earlier document cannot control the next document."""
+        x, v = self.coords("#toggle")
+        q = dict(rev=self.rev, x=x, v=v, id=self.target(x, v))
+        self.send("sample")
+        self.assertEqual(self.send("point", **q)["refused"], "stale")
+        self.assertEqual(self.browser.content("return window.wrappedJSObject.test.clicks"), 0)
+
+    def test_prefetch_after_reflow(self):
+        """A banner inserted above a prefetched region must invalidate that strip before scrolling."""
+        self.send("strip", y=800)
+        self.browser.content("document.querySelector('#shift').click()")
+        self.assertIn(800, self.send("sync", force=True)["stale"])
+        self.send("strip", y=800)
+        self.assertNotIn(800, self.send("sync", force=True)["stale"])

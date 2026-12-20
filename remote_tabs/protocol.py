@@ -1,0 +1,130 @@
+# SPDX-License-Identifier: MPL-2.0
+"""One JSON command per line, one length-prefixed reply with an optional PNG payload."""
+
+import json
+import struct
+from urllib.parse import urlsplit
+
+MAX_COMMAND = 128 * 1024
+MAX_REPLY = 32 * 1024 * 1024
+WIDTH, HEIGHT, DPR = 1280, 800, 2
+NAVIGATION = ("go", "sample", "back", "forward", "reload")
+KEYS = {
+    "Enter": "\ue007",
+    "Tab": "\ue004",
+    "Escape": "\ue00c",
+    "ArrowDown": "\ue015",
+    "ArrowUp": "\ue013",
+}
+
+
+def address(url):
+    if not isinstance(url, str) or len(url) > 4096 or any(ord(c) < 33 or c == "\\" for c in url):
+        raise ValueError("invalid address")
+    target = urlsplit(url)
+    if (
+        target.scheme != "https"
+        or not target.hostname
+        or "." not in target.hostname
+        or target.username is not None
+        or target.port not in (443, None)
+    ):
+        raise ValueError("public HTTPS addresses only")
+    return url
+
+
+def command(d):
+    def number(key, maximum=2**53 - 1, *, fraction=False, positive=False):
+        v = d[key]
+        if (type(v) is not int and not (fraction and type(v) is float)) or not 0 <= v <= maximum:
+            raise ValueError()
+        if positive and v == 0:
+            raise ValueError()
+        return v
+
+    if type(d) is not dict:
+        raise ValueError()
+    op = d["op"]
+    if op == "go":
+        return dict(op=op, url=address(d["url"]))
+    if op == "sample":
+        return dict(op=op)
+    if op not in (
+        *NAVIGATION,
+        "sync",
+        "strip",
+        "hover",
+        "leave",
+        "point",
+        "drag",
+        "key",
+        "edit",
+        "wheel",
+    ):
+        raise ValueError()
+    q = dict(op=op, rev=number("rev", positive=True))
+    if op in NAVIGATION or op == "leave":
+        return q
+    if op in ("point", "drag", "wheel", "hover", "sync", "strip"):
+        q.update(y=number("y", 34_000_000, fraction=op != "strip"))
+    if op == "strip" and q["y"] % HEIGHT:
+        raise ValueError()
+    if op in ("point", "drag", "wheel", "hover"):
+        q.update(x=number("x", WIDTH - 1), v=number("v", HEIGHT - 1))
+    if op in ("point", "wheel", "edit", "key"):
+        q.update(id=number("id", positive=True))
+    if op == "drag":
+        q.update(endX=number("endX", WIDTH - 1), endY=number("endY", HEIGHT - 1))
+    if op == "wheel":
+        q.update(top=number("top", 34_000_000, fraction=True))
+    if op in ("sync", "point", "drag", "wheel", "key"):
+        ids = d.get("strips", [])
+        if (
+            type(ids) is not list
+            or len(ids) > 2
+            or any(type(i) is not int or i < 1 or i >= 2**53 for i in ids)
+        ):
+            raise ValueError()
+        q.update(frame=number("frame"), strips=ids)
+    if op == "sync":
+        q.update(scroll=d.get("scroll") is True, force=d.get("force") is True)
+    if op == "edit":
+        value = d["value"]
+        if not isinstance(value, str):
+            raise ValueError()
+        n = len(value.encode("utf-16-le")) // 2
+        if n > 16000:
+            raise ValueError()
+        q.update(value=value, start=number("start", n), end=number("end", n))
+        if q["start"] > q["end"]:
+            raise ValueError()
+    if op == "key":
+        if d["key"] not in KEYS:
+            raise ValueError()
+        q.update(key=d["key"])
+    return q
+
+
+def json_bytes(obj):
+    return json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+
+
+def packet(meta, data=b""):
+    encoded = json_bytes(meta)
+    size = 4 + len(encoded) + len(data)
+    if size > MAX_REPLY:
+        raise ValueError("oversized reply")
+    return struct.pack("!II", size, len(encoded)) + encoded + data
+
+
+def read_reply(stream):
+    header = stream.read(4)
+    if len(header) != 4:
+        raise ConnectionError("peer disconnected")
+    size = struct.unpack("!I", header)[0]
+    if not 4 <= size <= MAX_REPLY:
+        raise ConnectionError("invalid reply length")
+    reply = stream.read(size)
+    if len(reply) != size:
+        raise ConnectionError("short reply")
+    return reply

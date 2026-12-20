@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Remote Tabs</title>
+  <link rel="icon" type="image/svg+xml" href="/tabs.svg">
+  <link rel="stylesheet" href="/view.css">
+  <script type="module" src="/main.js"></script>
+</head>
+<body>
+  <main>
+    <nav aria-label="Zdalna przeglądarka">
+      <img class="mark" src="/tabs.svg" width="28" height="28" alt="Remote Tabs">
+      <div id="history">
+        <button id="back" title="Wstecz" aria-label="Wstecz" disabled><svg viewBox="0 0 24 24"><path d="M19 12H5m7-7-7 7 7 7"/></svg></button>
+        <button id="forward" title="Dalej" aria-label="Dalej" disabled><svg viewBox="0 0 24 24"><path d="M5 12h14m-7-7 7 7-7 7"/></svg></button>
+        <button id="reload" title="Odśwież" aria-label="Odśwież" disabled><svg viewBox="0 0 24 24"><path d="M20 5v6h-6m6-1a8 8 0 1 0-.8 6"/></svg></button>
+      </div>
+      <form id="address" autocomplete="off">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg>
+        <input id="url" aria-label="Adres strony HTTPS" placeholder="Wpisz adres strony" spellcheck="false" autocapitalize="off" autocomplete="off">
+        <button title="Otwórz" aria-label="Otwórz"><svg viewBox="0 0 24 24"><path d="M5 12h14m-7-7 7 7-7 7"/></svg></button>
+      </form>
+      <div id="shortcuts" aria-label="Skróty">
+        <button id="wiki">Wikipedia</button>
+        <button id="onet">Onet</button>
+        <button id="mdn">MDN</button>
+        <button id="sample" title="Strona testowa z listą i polem tekstowym">Próba</button>
+      </div>
+      <label id="lag" title="Dodaj po 60 ms w obie strony">
+        <input type="checkbox" id="delay"><span aria-hidden="true"></span>+120 ms
+      </label>
+    </nav>
+    <section id="stage">
+      <div id="view" role="application" aria-label="Zdalna karta Firefoksa" tabindex="0">
+        <div id="paper">
+          <div id="strips"></div>
+          <canvas id="live" width="2560" height="1600" hidden></canvas>
+          <div id="pins"></div>
+          <div id="hint" hidden></div>
+        </div>
+      </div>
+      <div id="splash"><span id="message">Łączę z Firefoksem…</span><button id="retry" hidden>Spróbuj ponownie</button></div>
+      <div id="progress" hidden></div>
+      <div id="scrollbar" hidden></div>
+    </section>
+    <footer>
+      <div id="connection"><i></i><span id="engine">Firefox</span></div>
+      <span id="status" role="status"></span>
+      <span id="privacy">Sesja testowa · bez logowania i danych prywatnych</span>
+      <span id="meter" title="Czas odpowiedzi i rozmiar ostatniej aktualizacji obrazu"></span>
+    </footer>
+  </main>
+</body>
+</html>

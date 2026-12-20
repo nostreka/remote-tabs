@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: MPL-2.0
+// Installed in a per-document Marionette system sandbox. No page script is evaluated.
+const [request] = arguments
+const utils = window.windowUtils
+const root = document.scrollingElement || document.documentElement
+const revision = () => window.windowGlobalChild.innerWindowId
+const round = v => Math.round(v * devicePixelRatio) / devicePixelRatio
+const parent = el => el.parentElement || el.getRootNode()?.host
+const rect = r => [r.x, r.y, r.width, r.height].map(round)
+const selector = [
+  'a[href]', 'button', 'label', 'input', 'textarea', 'select', 'summary', '[onclick]',
+  '[role="button"]', '[role="link"]', '[role="tab"]', '[role="menuitem"]', '[role="option"]',
+  '[role="switch"]', '[role="checkbox"]', '[role="radio"]', '[role="combobox"]',
+  '[contenteditable="true"]', '[tabindex]:not([tabindex^="-"])'
+].join(',')
+
+if (!this.state || this.state.doc !== document) {
+  this.state = {doc: document, serial: 0, ids: new WeakMap(), strips: new Map()}
+}
+const store = this.state
+function identity(el) {
+  if (!el) return 0
+  let entry = store.ids.get(el)
+  const destination = el.localName === 'a' ? el.getAttribute('href') + '\n' + document.baseURI :
+    [el.type, el.getAttribute('role'), el.getAttribute('formaction'), el.getAttribute('for')].join('\n')
+  if (!entry || entry.destination !== destination) {
+    entry = {id: ++store.serial, destination}
+    store.ids.set(el, entry)
+  }
+  return entry.id
+}
+
+function control(el) {
+  return el?.localName === 'label' && el.control ? el.control : el
+}
+function protectedField(element) {
+  const el = control(element)
+  return el && (el.matches('input[type="file" i],input[type="password" i],iframe,embed,object') ||
+    /password|one-time-code|cc-|webauthn/i.test(el.getAttribute('autocomplete') || ''))
+}
+function editable(el) {
+  return el && !el.disabled && !el.readOnly && !protectedField(el) &&
+    (el.localName === 'textarea' ||
+     (el.localName === 'input' && ['search', 'text', 'url', 'tel'].includes(el.type)))
+}
+function action(el) {
+  for (let node = el; node; node = node.getRootNode()?.host) {
+    const target = node.closest(selector)
+    if (target) return target
+  }
+  if (el && (getComputedStyle(el).cursor === 'pointer' || typeof el.onclick === 'function')) {
+    let owner = el
+    while (owner.parentElement && getComputedStyle(owner.parentElement).cursor === 'pointer')
+      owner = owner.parentElement
+    return owner
+  }
+  return null
+}
+
+function at(x, y, outside = false) {
+  let el = outside ? utils.elementFromPoint(x, y, true, false) : document.elementFromPoint(x, y)
+  // Traverse exposed shadow roots, keeping native form controls as single targets.
+  for (let depth = 0; el?.shadowRoot && depth < 16; depth++) {
+    const inner = el.shadowRoot.elementFromPoint(x, y)
+    if (!inner || inner === el) break
+    el = inner
+  }
+  return el
+}
+
+function scroller(el) {
+  for (; el && el !== root; el = parent(el)) {
+    if (el.scrollHeight > el.clientHeight + 1 && /^(auto|scroll)$/.test(getComputedStyle(el).overflowY))
+      return el
+  }
+  return null
+}
+
+function status() {
+  const height = Math.max(innerHeight, root.scrollHeight)
+  const overflow = getComputedStyle(root).overflowY
+  const locked = overflow === 'hidden' || overflow === 'clip' ||
+    (overflow === 'visible' && document.body && getComputedStyle(document.body).overflowY === 'hidden')
+  return {rev: revision(), url: location.href, height, y: scrollY, locked: !!locked,
+    paint: utils.paintCount, pending: utils.isMozAfterPaintPending}
+}
+
+function field(bind) {
+  let el = document.activeElement
+  while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement
+  if (!editable(el) || el.value.length > 16000) return null
+  const previous = store.editing
+  const box = rect(el.getBoundingClientRect())
+  if (!box[2] || !box[3]) return null
+  // Search widgets sometimes replace the field when the suggestion bundle arrives.
+  if (!bind && previous && previous.el !== el &&
+      (!previous.el.isConnected || !previous.el.getClientRects().length) &&
+      el.type === previous.type && el.value === previous.value &&
+      Math.abs(box[1]-previous.box[1]) < 6 && Math.abs(box[0]-previous.box[0]) < Math.min(box[2],previous.box[2])/2) {
+    identity(el)
+    store.ids.get(el).id = previous.id
+  }
+  const id = identity(el)
+  store.editing = {el, id, type: el.type, box, value: el.value}
+  const style = getComputedStyle(el)
+  return {id, box, multi: el.localName === 'textarea', value: el.value,
+    start: el.selectionStart, end: el.selectionEnd, font: parseFloat(style.fontSize),
+    pad: parseFloat(style.paddingLeft), limit: el.maxLength < 0 ? 16000 : Math.min(el.maxLength, 16000)}
+}
+
+function edit(q) {
+  const focus = field(false)
+  if (focus?.id !== q.id || q.value.length > focus.limit) return false
+  const {el} = store.editing
+  const before = el.value, after = q.value
+  if (before !== after) {
+    let i = 0, n = 0
+    const limit = Math.min(before.length, after.length)
+    while (i < limit && before[i] === after[i]) i++
+    while (n < limit-i && before.at(-1-n) === after.at(-1-n)) n++
+    // Selection offsets use UTF-16. Never split a surrogate pair.
+    if (i && /[\uD800-\uDBFF]/.test(before[i-1])) i--
+    if (n && /[\uDC00-\uDFFF]/.test(before[before.length-n])) n--
+    el.setSelectionRange(i, before.length-n)
+    const insert = after.slice(i, after.length-n)
+    document.execCommand(insert ? 'insertText' : 'delete', false, insert)
+  }
+  if (el.value !== after || !el.isConnected) return false
+  store.editing.value = after
+  el.setSelectionRange(q.start, q.end)
+  return true
+}
+
+function mouse(type, x, y, buttons = 0, count = 1) {
+  window.synthesizeMouseEvent(type, x, y, {
+    identifier: utils.DEFAULT_MOUSE_POINTER_ID, button: 0, buttons, clickCount: count,
+    inputSource: window.MouseEvent.MOZ_SOURCE_MOUSE
+  }, {toWindow: true})
+}
+
+function hit(x, v) {
+  const el = at(x, v)
+  const target = action(el)
+  const owner = target || el
+  if (!owner || control(owner)?.disabled || protectedField(el) || protectedField(owner))
+    return {blocked: true}
+  const box = Array.from(owner.getClientRects()).find(r =>
+    x >= r.left && x < r.right && v >= r.top && v < r.bottom)
+  const link = target?.closest('a[href]')
+  const url = link && typeof link.href === 'string' && link.href.startsWith('https://') ?
+    link.href.slice(0, 2048) : ''
+  return {id: identity(owner), box: box ? rect(box) : null, field: editable(owner),
+    active: !!target, url, cursor: getComputedStyle(el).cursor}
+}
+
+const settled = () => new Promise(resolve => window.requestAnimationFrame(() => resolve()))
+async function interact(q) {
+  if (q.rev !== revision()) return {refused: 'changed'}
+  if (q.op === 'edit') return edit(q) ? {edited: true} : {refused: 'focus'}
+  if (q.op === 'focus') return {focus: field(q.bind)}
+  if (q.op === 'leave') {
+    store.pointer = null
+    mouse('mousemove', -1, -1)
+    return {left: true}
+  }
+  if (q.op === 'scroll') {
+    if (Math.abs(scrollY-q.y) > 0.25 && !status().locked) {
+      window.scrollTo({top: q.y, behavior: 'instant'})
+      await settled()
+    }
+    return status()
+  }
+  if (Math.abs(scrollY-q.y) > 0.25) return {refused: 'moved'}
+  const {x,v} = q
+  if (q.op === 'wheel') {
+    const node = scroller(at(x, v))
+    if (!node || identity(node) !== q.id) return {refused: 'moved'}
+    node.scrollTo({top: q.top, behavior: 'instant'})
+    return {inner: node.scrollTop}
+  }
+  // Hover can open a menu over the original button. Validate the new hit
+  // and dispatch down/up in this same JS task without a second pointer move.
+  store.pointer = {x, v}
+  mouse('mousemove', x, v)
+  if (q.op === 'hover') return {hit: hit(x,v)}
+  await settled()
+  if (q.rev !== revision() || Math.abs(scrollY-q.y) > 0.25) return {refused: 'moved'}
+  const current = hit(x,v)
+  if (current.blocked) return {refused: 'protected'}
+  if (q.op === 'point' && (!q.id || current.id !== q.id)) return {refused: 'moved'}
+  if (q.op === 'drag' && (current.active || protectedField(at(q.endX, q.endY))))
+    return {refused: 'moved'}
+  let endX = x, endY = v
+  mouse('mousedown', x, v, 1)
+  try {
+    if (q.op === 'drag') {
+      store.pointer = {x:q.endX, v:q.endY}
+      endX = q.endX
+      endY = q.endY
+      mouse('mousemove', (x+endX)/2, (v+endY)/2, 1)
+      mouse('mousemove', endX, endY, 1)
+    }
+  } finally {
+    mouse('mouseup', endX, endY)
+  }
+  if (q.op === 'drag') return {selection: String(window.getSelection()).slice(0,32000)}
+  return {focus: field(true)}
+}
+
+function run(q) {
+  if (q.op === 'state') return status()
+  if (q.op === 'map') return map(q)
+  return interact(q)
+}
+this.remoteTabs = run
+return Promise.resolve(run(request)).then(result => JSON.stringify(result))
