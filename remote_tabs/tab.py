@@ -5,6 +5,7 @@ import base64
 import functools
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 from .browser import BrowserError
 from .gecko import Gecko
@@ -13,6 +14,33 @@ from .protocol import DPR, HEIGHT, NAVIGATION, WIDTH, address
 
 ROW = WIDTH * DPR * 4
 MAX_STRIP_BYTES = 24 * 1024 * 1024
+
+
+class Strip(NamedTuple):
+    top: int
+    pixels: bytes
+    height: int
+
+
+def align(raw, base, old_height, height):
+    # A new banner often moves all content below it by the growth of the page.
+    # Sample the green channel at a stride unrelated to the row width to decide
+    # if moving the old pixels is worthwhile. The encoder still compares every
+    # pixel afterwards, so a bad prediction cannot change the image.
+    dy = (height - old_height) * DPR
+    offset = dy * ROW
+    if not dy or abs(offset) >= len(raw):
+        return base, 0
+    start, end = max(offset, 0), len(raw) + min(offset, 0)
+    step = 1013 * 4
+    sample = raw[start + 1 : end : step]
+    previous = base[start + 1 : end : step]
+    shifted = base[start - offset + 1 : end - offset : step]
+    gain = sum((x == b) - (x == a) for x, a, b in zip(sample, previous, shifted))
+    if gain < len(sample) * 0.1:
+        return base, 0
+    data = memoryview(base)
+    return b"".join((data[:start], data[start - offset : end - offset], data[end:])), dy
 
 
 @functools.cache
@@ -58,12 +86,13 @@ class Tab:
             raise BrowserError("dimensions")
         return state
 
-    def remember(self, y, raw):
+    def remember(self, y, raw, height):
         self.serial += 1
-        self.strips = {k: v for k, v in self.strips.items() if v[0] != y}
-        self.strips[self.serial] = (y, self.encode.pack(raw))
+        self.strips = {k: v for k, v in self.strips.items() if v.top != y}
+        self.strips[self.serial] = Strip(y, self.encode.pack(raw), height)
         while (
-            len(self.strips) > 20 or sum(len(v[1]) for v in self.strips.values()) > MAX_STRIP_BYTES
+            len(self.strips) > 20
+            or sum(len(v.pixels) for v in self.strips.values()) > MAX_STRIP_BYTES
         ):
             del self.strips[next(iter(self.strips))]
         return self.serial
@@ -76,14 +105,19 @@ class Tab:
         ids = q.get("strips", [])
         if not ids or not all(i in self.strips for i in ids):
             return None, None
-        first = self.strips[ids[0]][0]
+        first = self.strips[ids[0]].top
         if not first <= y < first + HEIGHT:
             return None, None
         pos = round((y - first) * DPR) * ROW
         n = HEIGHT * DPR * ROW
-        data = self.encode.unpack(self.strips[ids[0]][1], pos, n)
-        if len(data) < n and len(ids) > 1 and self.strips[ids[1]][0] == first + HEIGHT:
-            data += self.encode.unpack(self.strips[ids[1]][1], 0, n - len(data))
+        data = self.encode.unpack(self.strips[ids[0]].pixels, pos, n)
+        if len(data) == n:
+            return data, ids[:1]
+        # An infinite feed can grow beyond a once-partial last strip. We may
+        # only join adjacent rows, never close the gap with a later strip.
+        if len(data) != n - pos or len(ids) < 2 or self.strips[ids[1]].top != first + HEIGHT:
+            return None, None
+        data += self.encode.unpack(self.strips[ids[1]].pixels, 0, n - len(data))
         return (data, ids) if len(data) == n else (None, None)
 
     def animation_band(self, q, meta):
@@ -139,6 +173,7 @@ class Tab:
             if reset:
                 self.clear()
             base, source = self.reference(q, y)
+            shift = 0
             self.partial = bool(band)
             if band:
                 a = top * DPR * ROW
@@ -152,6 +187,8 @@ class Tab:
                     raw = base
                     self.band = None
             else:
+                if source == "frame":
+                    base, shift = align(raw, base, self.state["height"], meta["height"])
                 patches, data = self.encode.patches(raw, base)
                 self.full_at = time.monotonic()
                 self.band = None
@@ -164,7 +201,7 @@ class Tab:
             self.rev, self.frame, self.raw = rev, self.serial, raw
             route_changed = self.state.get("url") != meta["url"]
             self.state = meta
-            answer = dict(meta, frame=self.frame, patches=patches, base=source)
+            answer = dict(meta, frame=self.frame, patches=patches, base=source, shift=shift)
             if reset:
                 answer.update(reset=True, version=self.b.version)
             if reset or route_changed:
@@ -177,12 +214,16 @@ class Tab:
                 """)
                 )
             if y == 0 and (reset or 0 in meta["stale"]):
-                answer.update(strip=self.remember(0, raw))
+                answer.update(strip=self.remember(0, raw, meta["height"]))
             return answer, data
         return {"refused": "moved"}, b""
 
     def strip(self, q):
         top = q["y"]
+        # Let IntersectionObserver and lazy-loaded images see a long gesture
+        # while it is happening. Never move a newer viewport for an old strip.
+        if "follow" in q and q["frame"] == self.frame:
+            self.gecko.run("scroll", rev=self.rev, y=q["follow"], immediate=True)
         meta = self.inspect("map", top=top)
         if meta["rev"] != self.rev:
             return {"refused": "changed"}, b""
@@ -196,14 +237,16 @@ class Tab:
         source = q.get("strip")
         cached = self.strips.get(source)
         base = None
-        if cached and cached[0] == top:
-            candidate = self.encode.unpack(cached[1], 0, len(raw) + 1)
+        shift = 0
+        if cached and cached.top == top:
+            candidate = self.encode.unpack(cached.pixels, 0, len(raw) + 1)
             if len(candidate) == len(raw):
-                base = candidate
+                base, shift = align(raw, candidate, cached.height, meta["height"])
         patches, data = self.encode.patches(raw, base)
         return dict(
-            strip=self.remember(top, raw),
+            strip=self.remember(top, raw, meta["height"]),
             base=source if base is not None else None,
+            shift=shift,
             rev=self.rev,
             top=top,
             boxes=meta["boxes"],

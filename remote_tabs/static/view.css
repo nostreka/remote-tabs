@@ -32,7 +32,7 @@ svg{display:block;width:18px;height:18px;stroke:currentColor;fill:none;stroke-wi
 #lag input:checked+span:after{transform:translateX(11px)}
 #stage{aspect-ratio:8/5;width:100%;isolation:isolate;position:relative;background:white;box-shadow:0 0 0 1px #253c381f,0 6px 24px #172d2710;border-radius:8px;overflow:hidden}
 #view{position:absolute;isolation:isolate;inset:0;overflow:auto;scrollbar-width:none;overscroll-behavior:contain;outline:none;overflow-anchor:none;user-select:none;touch-action:pan-y}
-#paper{width:1280px;height:800px;position:relative;color-scheme:light}
+#paper{overflow:clip;width:1280px;height:800px;position:relative;color-scheme:light}
 #strips,#pins,#splash{position:absolute;inset:0}
 #strips,#pins,#hint,#live,#progress,#scrollbar{pointer-events:none}
 #strips canvas,#live,#hint,.pin,#edit{position:absolute;left:0;top:0}

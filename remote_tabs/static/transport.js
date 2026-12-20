@@ -24,6 +24,7 @@ export async function exchange(q, lag, valid) {
   if(r.refused) throw Error(r.refused)
   let pos=4+size
   const strip=r.strip && (r.top!==undefined || !r.base)?[]:null
+  if(strip && r.shift) strip.push({shift:r.shift})
   const parts=(r.patches||[]).map(([x,y,n])=>{
     const blob=new Blob([new Uint8Array(raw,pos,n)],{type:'image/png'})
     pos+=n

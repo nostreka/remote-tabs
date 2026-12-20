@@ -192,7 +192,7 @@ async function interact(q) {
   if (q.op === 'scroll') {
     if (Math.abs(scrollY-q.y) > 0.25 && !status().locked) {
       window.scrollTo({top: q.y, behavior: 'instant'})
-      await settled()
+      if (!q.immediate) await settled()
     }
     return status()
   }

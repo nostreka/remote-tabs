@@ -142,7 +142,12 @@ function askFrame(ms=0) {
 }
 function prefetch(top) {
   inflight.add(top)
-  perform({op:'strip',rev:surface.rev,y:top,strip:surface.stripBase(top)},false).finally(()=>{
+  const q={op:'strip',rev:surface.rev,y:top,strip:surface.stripBase(top)}
+  if(scrolling && Math.abs(surface.y-surface.scene.y)>H/2) {
+    q.follow=surface.y
+    q.frame=surface.frame
+  }
+  perform(q,false).finally(()=>{
     inflight.delete(top)
     schedule()
   })

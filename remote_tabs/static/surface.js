@@ -113,12 +113,17 @@ export class Surface {
     if (!this.scene || this.scene.locked) return []
     const first=Math.floor(this.y/H)*H
     const fast=this.speed>2 && performance.now()-this.when<180
-    const order=this.direction>0?(fast?[0,1,2,3,-1]:[0,1,2,-1]):(fast?[0,1,-1,-2,-3]:[0,1,-1,-2])
+    const order=(this.direction>0 || !first)?(fast?[0,1,2,3,-1]:[0,1,2,-1]):(fast?[0,1,-1,-2,-3]:[0,1,-1,-2])
     return order.map(n=>first+n*H).filter(top=>top>=0 && top<this.height)
   }
   wanted(scrolling) {
     const near=this.priority()
-    const gaps=near.filter(top=>!this.strips.has(top))
+    // A feed can grow after we captured its short last strip. That partial
+    // canvas no longer covers the region even if all its anchors stayed put.
+    const gaps=near.filter(top=>{
+      const strip=this.strips.get(top)
+      return !strip || strip.canvas.height<D*Math.min(H,this.height-top)
+    })
     if(scrolling || gaps.length) return gaps
     // Keep serving older pixels while the gesture is in progress. New
     // images in lazy-loaded cards must not outrank missing page regions.
@@ -129,7 +134,7 @@ export class Surface {
   async recall(top) {
     const saved=this.archive.get(top)
     if(!saved || this.strips.has(top)) return false
-    const images=await Promise.all(saved.parts.map(p=>createImageBitmap(p.blob)))
+    const images=await Promise.all(saved.parts.filter(p=>p.blob).map(p=>createImageBitmap(p.blob)))
     try{
       if(this.archive.get(top)!==saved || !this.priority().includes(top)) return true
       this.remember(top,saved.id,images,saved.boxes,saved.parts)
@@ -155,7 +160,7 @@ export class Surface {
     const layers=base?(saved?.id===base?[...saved.parts,...parts]:null):parts
     if(layers) {
       this.archive.delete(top)
-      const size=layers.reduce((sum,p)=>sum+p.blob.size,0)
+      const size=layers.reduce((sum,p)=>sum+(p.blob?.size||0),0)
       this.archive.set(top,{parts:layers,boxes,id,size})
       let bytes=0, count=0
       for(const [key,entry] of [...this.archive].reverse()) {
@@ -175,7 +180,14 @@ export class Surface {
       $('strips').append(c)
     }
     const group=c.getContext('2d',{alpha:false})
-    images.forEach((img,i)=>group.drawImage(img,parts?.[i].x||0,parts?.[i].y||0))
+    if(!parts) group.drawImage(images[0],0,0)
+    else {
+      let i=0
+      for(const part of parts) {
+        if(part.shift) group.drawImage(c,0,part.shift)
+        else group.drawImage(images[i++],part.x,part.y)
+      }
+    }
     this.strips.set(top,{id,canvas:c,boxes})
     if(this.strips.size>5){
       const y=this.y+(this.direction>0?H*.65:-H*.65)
@@ -201,6 +213,7 @@ export class Surface {
         if(y<H*D) ctx.drawImage(tile.canvas,0,y)
       }
     }
+    if(r.shift) ctx.drawImage(live,0,r.shift)
     for(let i=0;i<images.length;i++) {
       const [x,y]=r.patches[i]
       ctx.drawImage(images[i],x,y)

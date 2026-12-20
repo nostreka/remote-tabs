@@ -81,6 +81,11 @@ def command(d):
             raise ValueError()
         if "strip" in d:
             q["strip"] = number("strip", positive=True)
+        if "follow" in d:
+            q.update(
+                follow=number("follow", 34_000_000, fraction=True),
+                frame=number("frame", positive=True),
+            )
         return q
     if op in ("point", "drag", "range", "wheel", "hover"):
         q.update(x=number("x", WIDTH - 1), v=number("v", HEIGHT - 1))

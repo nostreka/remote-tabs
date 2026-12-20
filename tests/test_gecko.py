@@ -241,6 +241,28 @@ class Interaction(unittest.TestCase):
         replacement = self.send("strip", y=800, strip=second["strip"])
         self.assertIsNone(replacement["base"])
         self.assertEqual(replacement["patches"][0][3:], [2560, 1600])
+        short = self.tab.remember(0, self.tab.raw[: ROW * 1400], 700)
+        self.assertIsNone(self.tab.reference({"strips": [short, replacement["strip"]]}, 250)[0])
+
+    def test_banner_moves_pixels(self):
+        """A banner must reuse the displaced strip in both directions and patch its newly exposed edge."""
+        strip = self.send("strip", y=800)
+        for delta in (240, -240):
+            self.browser.content("document.querySelector('#shift').click()")
+            strip = self.send("strip", y=800, strip=strip["strip"])
+            self.assertEqual(strip["shift"], delta)
+            self.assertTrue(strip["patches"])
+            self.assertLess(len(self.data), 80000)
+
+    def test_follow(self):
+        """Offscreen requests may advance a live scroll but cannot undo a later acknowledged position."""
+        frame = self.frame
+        self.send("strip", y=1600, frame=frame, follow=840)
+        self.assertEqual(self.browser.content("return scrollY"), 840)
+        settled = self.send("sync", y=1500, scroll=True)
+        self.assertEqual(settled["y"], 1500)
+        self.send("strip", y=2400, frame=frame, follow=920)
+        self.assertEqual(self.browser.content("return scrollY"), 1500)
 
     def test_document_between_navigations(self):
         """One early inspection before the parser creates the root must not poison later syncs."""
