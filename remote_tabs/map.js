@@ -8,17 +8,25 @@ function map(q) {
   const boxes = [], panels = [], scrolls = []
   const layers = new Map(), owners = new Map(), seen = new Set()
   const anchors = new Map()
+  const emitted = new Set(), through = new Set(), clips = new Map()
+  const page = [0,delta,innerWidth,delta+innerHeight]
+  const fallback = []
   const nodes = utils.nodesFromRect(0, delta, 0, innerWidth, innerHeight, 0, !screen, true, false)
 
   function layer(el) {
     if (!el || el === root) return -1
     if (layers.has(el)) return layers.get(el)
-    let id = layer(parent(el))
+    const ancestor = parent(el)
+    let id = layer(ancestor)
     const style = getComputedStyle(el)
-    const pinned = style.position === 'fixed' || (style.position === 'sticky' && style.top !== 'auto')
-    if (id === -1 && pinned) {
+    const fixed = style.position === 'fixed' || through.has(ancestor)
+    if (fixed && style.pointerEvents === 'none') through.add(el)
+    const pinned = fixed || (style.position === 'sticky' && style.top !== 'auto')
+    // A transparent overlay container can cover the entire screen while
+    // only its children participate in hit testing (dialogs, toasts).
+    if (id === -1 && pinned && style.pointerEvents !== 'none' && style.opacity !== '0') {
       const [x,y,w,h] = rect(el.getBoundingClientRect())
-      const top = style.position === 'fixed' ? null : parseFloat(style.top)
+      const top = fixed ? null : parseFloat(style.top)
       if (w >= 2 && h >= 2 && x < innerWidth && x+w > 0) {
         id = panels.length
         const end = top === null ? state.height :
@@ -36,6 +44,19 @@ function map(q) {
       }
     }
     layers.set(el,id)
+    // An ellipsized link can have a much wider DOMRect than the visible text.
+    let clip = fixed ? page : clips.get(ancestor) || page
+    if (el !== document.body && (style.overflowX !== 'visible' || style.overflowY !== 'visible')) {
+      const r = el.getBoundingClientRect()
+      if (r.width && r.height) {
+        const [l,t,right,bottom] = clip
+        clip = [style.overflowX==='visible'?l:Math.max(l,round(r.left)),
+                style.overflowY==='visible'?t:Math.max(t,round(r.top)),
+                style.overflowX==='visible'?right:Math.min(right,round(r.right)),
+                style.overflowY==='visible'?bottom:Math.min(bottom,round(r.bottom))]
+      }
+    }
+    clips.set(el,clip)
     if (scrolls.length < 24 && el.scrollHeight > el.clientHeight + 1 &&
         /^(auto|scroll)$/.test(style.overflowY) && el.clientHeight > 30) {
       const [x,y,w,h] = rect(el.getBoundingClientRect())
@@ -51,18 +72,31 @@ function map(q) {
   function emit(node, target, panel) {
     if (seen.has(node) || boxes.length >= 1500) return
     seen.add(node)
+    const clip = clips.get(parent(node)) || page
+    const entries = target.matches(selector) ? boxes : fallback
     for (const r of node.getClientRects()) {
-      const l = Math.max(0,round(r.left)), t = Math.max(delta,round(r.top))
-      const right = Math.min(innerWidth,round(r.right)), bottom = Math.min(delta+innerHeight,round(r.bottom))
+      if (emitted.size>=1500) break
+      const l = Math.max(clip[0],round(r.left)), t = Math.max(clip[1],round(r.top))
+      const right = Math.min(clip[2],round(r.right)), bottom = Math.min(clip[3],round(r.bottom))
       if (l >= right || t >= bottom) continue
-      const center = at((l+right)/2, (t+bottom)/2, !screen)
-      if (!center || owner(center) !== target) continue
-      boxes.push([identity(target), l, t-delta, right-l, bottom-t, +editable(target), panel])
+      const id = identity(target)
+      const key = [id,l,t,right,bottom,panel].join()
+      if (emitted.has(key)) continue
+      emitted.add(key)
+      const match = (x,y) => owner(at(x,y,!screen)) === target
+      if (!match((l+right)/2,(t+bottom)/2)) {
+        // Cards frequently have interactive media above a stretched link.
+        // Test its visible edges before discarding the surrounding link.
+        if (node !== target || !target.matches('a,button,label,[role="button"]') ||
+            right-l<6 || bottom-t<6 ||
+            !(match(l+2,t+2) || match(right-2,t+2) || match(l+2,bottom-2) || match(right-2,bottom-2))) continue
+      }
+      entries.push([id, l, t-delta, right-l, bottom-t, +editable(target), panel])
     }
   }
 
   for (const node of nodes) {
-    if (seen.size > 3200 || boxes.length >= 1500) break
+    if (layers.size > 3200 || emitted.size >= 1500) break
     const el = node.nodeType === 1 ? node : node.parentElement
     if (!el || seen.has(el)) continue
     const panel = layer(el)
@@ -90,6 +124,7 @@ function map(q) {
     }
     if (el !== target) emit(el,target,panel)
   }
+  boxes.push(...fallback)
   if (screen) {
     // A late banner or font swap can invalidate prefetched strips even if
     // the total page height stays constant. Keep only a handful of anchors.

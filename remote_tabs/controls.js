@@ -5,13 +5,13 @@ const utils = window.windowUtils
 const root = document.scrollingElement || document.documentElement
 const revision = () => window.windowGlobalChild.innerWindowId
 const round = v => Math.round(v * devicePixelRatio) / devicePixelRatio
-const parent = el => el.parentElement || el.getRootNode()?.host
+const parent = el => el.assignedSlot || el.parentElement || el.getRootNode()?.host
 const rect = r => [r.x, r.y, r.width, r.height].map(round)
 const selector = [
   'a[href]', 'button', 'label', 'input', 'textarea', 'select', 'summary', '[onclick]',
   '[role="button"]', '[role="link"]', '[role="tab"]', '[role="menuitem"]', '[role="option"]',
   '[role="switch"]', '[role="checkbox"]', '[role="radio"]', '[role="combobox"]',
-  '[contenteditable="true"]', '[tabindex]:not([tabindex^="-"])'
+  '[contenteditable="true"]'
 ].join(',')
 
 if (!this.state || this.state.doc !== document) {
@@ -46,7 +46,7 @@ function editable(el) {
 function action(el) {
   for (let node = el; node; node = node.getRootNode()?.host) {
     const target = node.closest(selector)
-    if (target) return target
+    if (target) return target.localName==='label' && editable(target.control) ? target.control : target
   }
   if (el && (getComputedStyle(el).cursor === 'pointer' || typeof el.onclick === 'function')) {
     let owner = el

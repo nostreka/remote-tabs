@@ -179,3 +179,20 @@ class Interaction(unittest.TestCase):
         self.send("sync")
         self.assertFalse(self.tab.partial)
         self.assertTrue(self.tab.raw == self.tab.gecko.image(self.rev))
+
+    def test_passthrough_overlay(self):
+        """A floating search widget must not turn its transparent fullscreen wrapper into a pinned screenshot."""
+        self.browser.content("""
+          const wrap = document.createElement('div')
+          wrap.style = 'position:fixed;inset:0;pointer-events:none;z-index:10'
+          const search = wrap.attachShadow({mode:'open'})
+          search.innerHTML = '<label style="pointer-events:auto;position:absolute;left:460px;top:460px;padding:12px;background:white"><textarea></textarea></label>'
+          document.body.appendChild(wrap)
+        """)
+        scene = self.send("sync", force=True)
+        self.assertFalse(any(p[:4] == [0, 0, 1280, 800] for p in scene["panels"]))
+        box = next(b for b in scene["boxes"] if b[5] and b[2] == 460)
+        self.assertGreaterEqual(box[6], 0)
+        reply = self.send("point", x=465, v=465, id=box[0])
+        self.assertEqual(reply["focus"]["id"], box[0])
+        self.assertTrue(reply["focus"]["multi"])
