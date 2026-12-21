@@ -496,4 +496,4 @@ $('delay').onchange=()=>{
   activity()
   report($('delay').checked?'Dodano po 60 ms w obie strony':'Bez dodatkowego opóźnienia')
 }
-navigate({op:'go',url:sites.wiki})
+navigate(location.hash==='#sample'?{op:'sample'}:{op:'go',url:sites.wiki})

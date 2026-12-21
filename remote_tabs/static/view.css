@@ -41,6 +41,7 @@ svg{display:block;width:18px;height:18px;stroke:currentColor;fill:none;stroke-wi
 #hint{z-index:6;outline:1.5px solid #197c688c;outline-offset:1px;background:#16a0820e;border-radius:3px;box-shadow:0 0 0 2px #fff3}
 #hint.down{background:#0d8c7333;outline-color:var(--teal)}
 #edit{z-index:5;color:#152824;background:#fff;outline:0;resize:none;margin:0;border:0;border-radius:4px;box-shadow:0 0 0 2px #107962}
+#edit.confirmed{box-shadow:none;caret-color:currentColor}
 #edit::selection{background:#b4e2d5}
 #marks,#range{position:absolute;top:0;left:0;width:1280px;height:800px;overflow:visible;pointer-events:none;stroke:none}
 #matches{fill:#ffdc285c}

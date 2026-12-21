@@ -70,6 +70,15 @@ export class Editor {
     el.maxLength=f.limit??16000
     el.confirmed=!optimistic
     el.field=f
+    el.classList.toggle('confirmed',el.confirmed)
+    if(el.confirmed){
+      el.style.backgroundColor=f.background||'white'
+      el.style.color=f.color
+      el.style.textAlign=f.align
+      el.style.direction=f.direction
+      el.style.lineHeight=f.line?Math.min(f.line,64)+'px':'normal'
+      el.style.borderRadius=Math.min(f.radius||0,40)+'px'
+    }
     this.position()
     el.focus({preventScroll:true})
     if(optimistic) return
@@ -121,9 +130,11 @@ export class Editor {
     const box=s.scene?.boxes.find(b=>b[0]===f.id)
     const panel=box && s.scene.panels[box[6]]
     const top=panel?s.pinAt(panel,s.y)+box[2]-panel[1]+s.y:y+(el.origin??=s.y)
-    place(el,x,top,w,h)
+    const [t,r,b,l]=f.insets||[0,0,0,0]
+    place(el,x+l,top+t,Math.max(w-l-r,1),Math.max(h-t-b,1))
     el.style.fontSize=Math.max(11,Math.min(f.font||15,40))+'px'
-    el.style.padding='0 '+Math.min(f.pad??6,w/3)+'px'
+    const pad=f.padding||[0,6,0,6]
+    el.style.padding=pad.map((n,i)=>Math.min(i===3?f.pad??n:n,(i%2?w:h)/2)+'px').join(' ')
   }
   commit() {
     const el=this.el

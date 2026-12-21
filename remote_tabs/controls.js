@@ -103,9 +103,26 @@ function field(bind) {
   const id = identity(el)
   store.editing = {el, id, type: el.type, box, value: el.value}
   const style = getComputedStyle(el)
-  return {id, box, multi: el.localName === 'textarea', value: el.value,
+  const focus={id, box, multi: el.localName === 'textarea', value: el.value,
     start: el.selectionStart, end: el.selectionEnd, font: parseFloat(style.fontSize),
     pad: parseFloat(style.paddingLeft), limit: el.maxLength < 0 ? 16000 : Math.min(el.maxLength, 16000)}
+  if (bind) {
+    // Match the inside of the control while leaving the site's own border,
+    // focus ring and decorations in the remote image.
+    const sides=['Top','Right','Bottom','Left']
+    focus.insets=sides.map(side=>parseFloat(style['border'+side+'Width']))
+    focus.padding=sides.map(side=>parseFloat(style['padding'+side]))
+    focus.color=style.color
+    focus.direction=style.direction
+    focus.align=style.textAlign
+    focus.line=parseFloat(style.lineHeight) || null
+    focus.radius=parseFloat(style.borderTopLeftRadius)
+    for(let node=el;node;node=parent(node)) {
+      const color=getComputedStyle(node).backgroundColor
+      if(color.startsWith('rgb(')) {focus.background=color;break}
+    }
+  }
+  return focus
 }
 
 function edit(q) {

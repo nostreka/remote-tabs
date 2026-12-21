@@ -161,6 +161,12 @@ class Interaction(unittest.TestCase):
             ],
         )
 
+        notes = self.click("#notes")["focus"]
+        self.assertTrue(notes["multi"])
+        lines = "Tarnica\n" + text
+        reply = self.send("paste", id=notes["id"], value="", text=lines, start=0, end=0)
+        self.assertEqual(reply["value"], lines)
+
     def test_tick_does_not_hide_an_unrelated_paint(self):
         """A narrow animation must not leave the rest of the viewport stale after it stops."""
         self.browser.content("document.getElementById('nested').style.scrollbarWidth='none'")

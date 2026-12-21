@@ -29,6 +29,7 @@ main{padding:90px 36px 36px}
 .layout{display:grid;grid-template-columns:212px 1fr;gap:36px;margin-top:22px}
 aside{position:sticky;top:80px;align-self:start;padding:16px 0;background:white}
 aside a{display:block;color:#1c5a4f;padding:5px}
+aside textarea{display:block;resize:none;margin-top:12px;width:100%;font-size:14px}
 a{color:inherit;text-underline-offset:3px}
 #feed{display:grid;gap:18px;grid-template-columns:repeat(3,minmax(0,1fr))}
 article{min-width:0;height:254px;border-bottom:1px solid #c8d6d3;position:relative}
@@ -71,6 +72,7 @@ for(let i=0;i<12;i++){
   document.querySelector('aside').append(a)
   $('nested').append(a.cloneNode(true))
 }
+document.querySelector('aside').insertAdjacentHTML('beforeend','<textarea id="notes" rows="3" aria-label="Notatki" placeholder="Wklej kilka wierszy tekstu"></textarea>')
 $('feed').firstChild.insertAdjacentHTML('beforeend','<span id="mask">Zasłonięte</span>')
 $('mask').onclick=()=>test.wrong++
 $('initial').onpointerenter=()=>{$('wrong').hidden=false}
