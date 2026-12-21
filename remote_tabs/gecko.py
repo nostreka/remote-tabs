@@ -33,7 +33,12 @@ class Gecko:
     def active(self, visible):
         self.b.chrome(
             """w.gBrowser.selectedBrowser.docShellIsActive = arguments[0]
-            if (!arguments[0]) this.bytes = null""",
+            if (!arguments[0]) {
+                this.bytes = null
+                // One trim in our disposable Firefox releases decoded images
+                // and unused JS buffers without discarding the active document.
+                Services.obs.notifyObservers(null, 'memory-pressure', 'heap-minimize')
+            }""",
             visible,
         )
         if not visible:
