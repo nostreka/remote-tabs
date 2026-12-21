@@ -99,6 +99,14 @@ class Encoder:
         self.rows = workspace((self.width * 4 + 1) * self.height)
         self.output = workspace(len(self.rows) + len(self.rows) // 100 + 4096)
 
+    def release(self):
+        self.reset_buffers()
+        # The host may sit idle for minutes. glibc can keep freed frames
+        # and codec allocations in its arenas after the workspaces are gone.
+        trim = getattr(c.CDLL(None), "malloc_trim", None)
+        if trim:
+            trim(c.c_size_t(0))
+
     def pack(self, raw):
         # The wire format is optimized for bandwidth. Here we want a fast,
         # bounded, private reference cache, using the same two work buffers.

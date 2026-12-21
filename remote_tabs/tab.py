@@ -85,7 +85,7 @@ class Tab:
     def active(self, visible):
         self.gecko.active(visible)
         if not visible:
-            self.encode.reset_buffers()
+            self.encode.release()
         else:
             self.state["paint"] = -1
             self.band = None
