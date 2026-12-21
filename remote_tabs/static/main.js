@@ -56,6 +56,7 @@ let notice = '',
   quiet = 0,
   failedStrips = new Map()
 let lastWheel = null,
+  reconnects = 0,
   frameErrors = 0,
   clearNotice
 
@@ -334,6 +335,7 @@ async function perform(q, foreground, draft) {
     response = await exchange(q, lag, current)
     if (!response) return
     const { r, images, parts, ms, bytes } = response
+    if (q.op === 'attach' || r.reset) reconnects = 0
     if (embedded && r.empty) {
       loading = false
       $('progress').hidden = true
@@ -482,7 +484,19 @@ async function perform(q, foreground, draft) {
   } catch (e) {
     if (!current()) return
     const reason = e.message
-    if (['expired', 'connection'].includes(reason) || loading || e.name === 'TimeoutError') {
+    const disconnected = ['expired', 'connection'].includes(reason) || e.name === 'TimeoutError'
+    if (embedded && disconnected) {
+      // The interrupted command may already have run. Only read the live tab.
+      nextPage = { op: 'attach' }
+      stop(errors.connection)
+      if (reconnects < 5) {
+        $('message').textContent = 'Wznawiam połączenie z Firefoksem…'
+        const stopped = epoch
+        setTimeout(() => {
+          if (stopped === epoch) navigate(nextPage)
+        }, 300 * 2 ** reconnects++)
+      }
+    } else if (disconnected || loading) {
       stop(errors[reason] || errors.connection)
     } else if (q.op === 'strip') {
       failedStrips.set(q.y, now() + 2500)
@@ -805,7 +819,10 @@ id.onkeydown = e => {
 }
 for (const [name, url] of Object.entries(sites)) $(name).onclick = () => navigate({ op: 'go', url })
 for (const op of ['sample', 'back', 'forward', 'reload']) $(op).onclick = () => navigate({ op })
-$('retry').onclick = () => navigate(nextPage)
+$('retry').onclick = () => {
+  reconnects = 0
+  navigate(nextPage)
+}
 $('delay').onchange = () => {
   activity()
   report($('delay').checked ? 'Dodano po 60 ms w obie strony' : 'Bez dodatkowego opóźnienia')

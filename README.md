@@ -38,11 +38,11 @@ After `make`, start one Linux host for one user. Choose a new state directory on
 python3 -m remote_tabs.home --state "$HOME/.local/state/remote-tabs" --firefox /opt/firefox/firefox
 ```
 
-Use a Seszat build with the Gecko adapter and set `SESZAT_GECKO_SOCKET` to the absolute path of `gecko.sock` inside that directory. For a Nostreka build with the embedded viewer, set `REMOTE_TABS_VIEWER` to the absolute path of `remote_tabs/static` at build time. The viewer runs in a sandboxed iframe and exchanges commands and lossless patches over a `MessagePort`. These options require matching application builds. They do not set up a route to another machine.
+Use a Seszat build with the Gecko adapter and set `SESZAT_GECKO_SOCKET` to the absolute path of `gecko.sock` inside that directory. For a Nostreka build with the embedded viewer, set `REMOTE_TABS_VIEWER` to the absolute path of `remote_tabs/static` at build time. The viewer runs in a sandboxed iframe and exchanges commands and lossless patches over a `MessagePort`. These options require matching application builds. For a separate work host, use the Connect configuration in Nostreka’s operator guide (`connect/OWNER.md`). Run this service beside the Tet home. Only Tet needs access to `gecko.sock`. The Seszat broker on the other machine uses its own private relay socket.
 
 The socket (`0600`) trusts the broker to authenticate callers, enforce control and bind the environment, thread and tab. Keep it private to the broker. Never mount it in a workspace or expose it to agents, other users or the network. The agent can inspect text and controls without rendering an image. An explicit screenshot still captures the full viewport.
 
-By default each environment and thread pair gets a Firefox container. The owner can choose shared site storage for new tabs across threads. Changing this preference leaves open tabs in their original containers. The profile, persistent site data and preference survive a clean restart. Live documents, drafts and history survive a viewer disconnect while Firefox keeps running. Restarting Firefox does not reopen those tabs. Stop the host with Ctrl+C.
+By default each environment and thread pair gets a Firefox container. The owner can choose shared site storage for new tabs across threads. Changing this preference leaves open tabs in their original containers. The profile, persistent site data and preference survive a clean restart. Live documents, drafts and history survive a viewer disconnect while Firefox keeps running. After a short interruption the embedded viewer reconnects to the existing tab. It never replays input or navigation. Restarting Firefox does not reopen those tabs. Stop the host with Ctrl+C.
 
 ## Open a standalone viewer in a thread
 
