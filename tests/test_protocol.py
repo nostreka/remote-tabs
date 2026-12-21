@@ -1,9 +1,14 @@
 # SPDX-License-Identifier: MPL-2.0
 import io
+import json
+import socket
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 
 from remote_tabs.gateway import public_address
 from remote_tabs.protocol import address, command, packet, read_reply
+from remote_tabs.viewer import Bridge, failure
 
 
 class Boundaries(unittest.TestCase):
@@ -50,6 +55,36 @@ class Boundaries(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 command(q | args)
+
+    def test_pipelined_replies(self):
+        """Two commands can overlap, but a truncated reply must never be given to the next caller."""
+        with ThreadPoolExecutor(2) as pool:
+            for truncate in (False, True):
+                client, host = socket.socketpair()
+                with client, host:
+                    client.settimeout(3)
+                    host.settimeout(3)
+                    with (
+                        client.makefile("rb") as source,
+                        client.makefile("wb") as sink,
+                        host.makefile("rb") as reader,
+                    ):
+                        bridge = Bridge(lambda: nullcontext((source, sink)))
+                        first = pool.submit(bridge.exchange, "a", {"op": "sample"})
+                        self.assertEqual(json.loads(reader.readline()), {"op": "sample"})
+                        second = pool.submit(bridge.exchange, "a", {"op": "strip", "y": 800})
+                        self.assertEqual(json.loads(reader.readline())["y"], 800)
+                        a, b = packet({"frame": 1}, b"first"), packet({"strip": 2}, b"second")
+                        host.sendall(a[:-1] if truncate else a + b)
+                        host.shutdown(socket.SHUT_WR)
+                        if truncate:
+                            self.assertEqual(first.result(), failure("connection"))
+                            self.assertEqual(second.result(), failure("connection"))
+                            self.assertIsNone(bridge.owner)
+                        else:
+                            self.assertEqual(first.result(), a[4:])
+                            self.assertEqual(second.result(), b[4:])
+                            bridge.release("a")
 
     def test_framing(self):
         """A short read must fail the operation instead of applying an incomplete patch."""

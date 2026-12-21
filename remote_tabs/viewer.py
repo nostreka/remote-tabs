@@ -49,13 +49,17 @@ class Bridge:
     def __init__(self, pair):
         self.pair = pair
         self.lock = threading.Lock()
+        self.replies = threading.Lock()
+        self.lost = False
         self.owner = None
         self.session = contextlib.ExitStack()
         self.last = 0
 
     def close(self):
-        self.owner = None
-        self.session.close()
+        with self.replies:
+            self.owner = None
+            self.lost = False
+            self.session.close()
 
     def release(self, owner):
         with self.lock:
@@ -65,31 +69,47 @@ class Bridge:
     def expire(self, idle):
         if self.owner and time.monotonic() - self.last > idle and self.lock.acquire(False):
             try:
-                if time.monotonic() - self.last > idle:
+                if not self.replies.locked() and time.monotonic() - self.last > idle:
                     self.close()
             finally:
                 self.lock.release()
 
     def exchange(self, owner, q):
+        body = json_bytes(q) + b"\n"
+        if len(body) > MAX_COMMAND:
+            return failure("request")
         with self.lock:
             try:
+                if self.lost:
+                    self.close()
                 if owner != self.owner:
                     if q["op"] not in ("go", "sample"):
                         return failure("expired")
                     self.close()
                     self.source, self.sink = self.session.enter_context(self.pair())
                     self.owner = owner
-                body = json_bytes(q) + b"\n"
-                if len(body) > MAX_COMMAND:
-                    return failure("request")
                 self.sink.write(body)
                 self.sink.flush()
-                return read_reply(self.source)
+                # Reserve our reply before allowing another write. At most
+                # one writer can be ahead of the reader, in strict FIFO order.
+                self.replies.acquire()
             except (OSError, EOFError, RuntimeError, subprocess.SubprocessError):
                 self.close()
                 return failure("connection")
-            finally:
-                self.last = time.monotonic()
+        try:
+            if not self.lost:
+                return read_reply(self.source)
+        except (OSError, EOFError):
+            # A second request may already be on the wire. Neither operation
+            # can be retried or read from a replacement session.
+            self.lost = True
+        finally:
+            self.last = time.monotonic()
+            self.replies.release()
+        with self.lock:
+            if self.lost:
+                self.close()
+        return failure("connection")
 
 
 class Handler(BaseHTTPRequestHandler):

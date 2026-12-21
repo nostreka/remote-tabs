@@ -124,13 +124,13 @@ export class Surface {
   priority() {
     if (!this.scene || this.scene.locked) return []
     const first = Math.floor((this.destination ?? this.y) / H) * H
-    const fast = this.speed > 2 && performance.now() - this.when < 180
+    const fast = this.speed > 1.4 && performance.now() - this.when < 180
     const order =
       this.destination != null
         ? [0, 1, -1, 2]
         : this.direction > 0 || !first
           ? fast
-            ? [0, 1, 2, 3, -1]
+            ? [0, 1, 2, 3, 4]
             : [0, 1, 2, -1]
           : fast
             ? [0, 1, -1, -2, -3]

@@ -206,7 +206,12 @@ function askFrame(ms = 0) {
 function prefetch(top) {
   if (inflight.has(top)) return inflight.get(top)
   const q = { op: 'strip', rev: surface.rev, y: top, strip: surface.stripBase(top) }
-  if (scrolling && surface.destination == null && Math.abs(surface.y - surface.scene.y) > H / 2) {
+  if (
+    !working &&
+    scrolling &&
+    surface.destination == null &&
+    Math.abs(surface.y - surface.scene.y) > H / 2
+  ) {
     q.follow = surface.y
     q.frame = surface.frame
   }
@@ -264,7 +269,7 @@ async function refresh() {
 async function perform(q, foreground, draft) {
   const gen = epoch
   const current = () =>
-    gen === epoch && (q.op !== 'strip' || Math.abs(q.y - (surface.destination ?? surface.y)) < H * 4)
+    gen === epoch && (q.op !== 'strip' || Math.abs(q.y - (surface.destination ?? surface.y)) <= H * 4)
   let response
   try {
     if (q.op === 'strip' && (await surface.recall(q.y))) return

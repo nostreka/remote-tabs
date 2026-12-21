@@ -7,18 +7,41 @@ window.addEventListener('pagehide', e => {
   }
 })
 const delay = () => new Promise(resolve => setTimeout(resolve, 60))
+// The host can process one command while sending the previous reply. Keep
+// extra requests here so clicks can go ahead of speculative renders.
+const actions = [],
+  prefetch = []
+let busy = 0,
+  interaction = 0
+async function request(q, valid, before) {
+  if (busy >= 2) await new Promise(resolve => (q.op === 'strip' ? prefetch : actions).push(resolve))
+  else busy++
+  try {
+    if (!valid()) return
+    // A queued strip may outlive the gesture that requested it. Never drag
+    // Firefox back to an old position after the next interaction.
+    if (before !== interaction) delete q.follow
+    const res = await fetch('/call', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...q, view }),
+      signal: AbortSignal.timeout(45000),
+    })
+    if (!res.ok) throw Error('connection')
+    return await res.arrayBuffer()
+  } finally {
+    const next = actions.shift() || prefetch.shift()
+    if (next) next()
+    else busy--
+  }
+}
 export async function exchange(q, lag, valid) {
   const started = performance.now()
+  if (['point', 'drag', 'wheel', 'key'].includes(q.op)) interaction++
+  const before = interaction
   if (lag) await delay()
-  if (!valid()) return
-  const res = await fetch('/call', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...q, view }),
-    signal: AbortSignal.timeout(45000),
-  })
-  if (!res.ok) throw Error('connection')
-  const raw = await res.arrayBuffer()
+  const raw = await request(q, valid, before)
+  if (!raw) return
   if (lag) await delay()
   if (!valid()) return
   const size = new DataView(raw).getUint32(0)
