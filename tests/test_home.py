@@ -1,0 +1,160 @@
+# SPDX-License-Identifier: MPL-2.0
+"""Exercise the broker socket and Firefox containers using an offline site."""
+
+import io
+import json
+import os
+import socket
+import tempfile
+import threading
+import unittest
+from contextlib import contextmanager, ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+from PIL import Image
+
+from remote_tabs import browser, protocol, tab
+from remote_tabs.home import serve
+
+
+class Site(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.end_headers()
+        self.wfile.write(b"""<!doctype html><title>Fixture</title>
+          <p id="result"></p><input aria-label="Draft"><button>Increment</button>
+          <div style="height:1800px"></div>
+          <script>
+            let n = Number(localStorage.n || 0)
+            const paint = () => document.querySelector("p").textContent = "Count " + n
+            document.querySelector("button").onclick = () => { localStorage.n = ++n; paint() }
+            paint()
+          </script>""")
+
+
+class HomeTest(unittest.TestCase):
+    def setUp(self):
+        self.state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        site = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Site))
+        threading.Thread(target=site.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(site.shutdown)
+        self.url = f"http://127.0.0.1:{site.server_port}/"
+        prefs = browser.preferences
+        self.enterContext(
+            patch.object(
+                browser,
+                "preferences",
+                lambda base, port: prefs(base, port) | {"network.proxy.no_proxies_on": "127.0.0.1"},
+            )
+        )
+        for module in (protocol, tab):
+            self.enterContext(patch.object(module, "address", self.only_fixture))
+
+    def only_fixture(self, url):
+        if url != self.url:
+            raise ValueError()
+        return url
+
+    @contextmanager
+    def session(self):
+        with serve(self.state, os.getenv("FIREFOX", "firefox")) as home, ExitStack() as stack:
+            self.assertEqual(os.stat(home.server_address).st_mode & 0o777, 0o600)
+            threading.Thread(target=home.serve_forever, args=(0.05,), daemon=True).start()
+            stack.callback(home.shutdown)
+
+            def connect(thread, name, env="host"):
+                sock = stack.enter_context(socket.socket(socket.AF_UNIX))
+                sock.settimeout(10)
+                sock.connect(home.server_address)
+                source = stack.enter_context(sock.makefile("rb"))
+                sock.sendall(
+                    protocol.json_bytes(dict(op="bind", environment=env, thread=thread, tab=name))
+                    + b"\n"
+                )
+
+                def send(op="go", **params):
+                    if op == "go":
+                        params["url"] = self.url
+                    sock.sendall(protocol.json_bytes(dict(op=op, **params)) + b"\n")
+                    packet = protocol.read_reply(source)
+                    end = 4 + int.from_bytes(packet[:4], "big")
+                    self.data = packet[end:]
+                    return json.loads(packet[4:end])
+
+                return send
+
+            yield connect
+
+    def increment(self, send):
+        scene = send("inspect")
+        target = next(x for x in scene["controls"] if x["name"] == "Increment")
+        reply = send(
+            "point",
+            **{k: target[k] for k in ("x", "v", "id")},
+            rev=scene["rev"],
+            y=scene["y"],
+            frame=0,
+            metadataOnly=True,
+        )
+        self.assertNotIn("refused", reply)
+        self.assertFalse(self.data)
+        self.assertIn("Count 1", send("inspect")["text"])
+
+    def test_scopes(self):
+        """Changing the default must leave existing pages alone and preserve both storage partitions on restart."""
+        with self.session() as connect:
+            first = connect("a", "1")
+            self.assertEqual(first("inspect")["url"], "")
+            self.assertTrue(first("attach")["empty"])
+            self.assertEqual(first(metadataOnly=True)["loginScope"], "thread")
+            self.assertFalse(self.data)
+            self.increment(first)
+            self.assertIn("Count 1", connect("a", "2")()["text"])
+            self.assertIn("Count 0", connect("b", "1")()["text"])
+            self.assertIn("Count 0", connect("a", "1", "other")()["text"])
+            self.assertEqual(first("profile", scope="shared")["loginScope"], "thread")
+            shared = connect("b", "3")
+            self.assertIn("Count 0", shared()["text"])
+            self.increment(shared)
+            self.assertIn("Count 1", connect("a", "4")()["text"])
+            self.assertEqual(first("inspect")["loginScope"], "thread")
+        with self.session() as connect:
+            shared = connect("b", "5")
+            self.assertEqual(shared("inspect")["loginScope"], "shared")
+            self.assertIn("Count 1", shared()["text"])
+            shared("profile", scope="thread")
+            self.assertIn("Count 1", connect("a", "6")()["text"])
+            self.assertIn("Count 0", connect("b", "7")()["text"])
+
+    def test_reconnect(self):
+        """Only the current connection may act and a new viewer must see the same document without replay."""
+        with self.session() as connect:
+            old = connect("a", "1")
+            original = old()
+            self.assertEqual(original["title"], "Fixture")
+            self.increment(old)
+            delta = old("sync", rev=original["rev"], y=0, frame=original["frame"])
+            self.assertIn("Count 1", delta["text"])
+            self.assertEqual(delta["base"], "frame")
+            current = connect("a", "1")
+            # Watchers cannot scroll locally, so only a controller should receive a second screen.
+            scene = current("attach", viewportOnly=True)
+            self.assertNotIn("ahead", scene)
+            self.assertIn("ahead", current("attach"))
+            self.assertTrue(scene["reset"])
+            self.assertEqual(scene["rev"], original["rev"])
+            self.assertIn("Count 1", scene["text"])
+            with self.assertRaises(ConnectionError):
+                old("close")
+            self.assertEqual(current("snapshot")["rev"], original["rev"])
+            with Image.open(io.BytesIO(self.data)) as image:
+                self.assertEqual(image.size, (2560, 1600))
+                image.verify()
+            self.assertTrue(current("close")["closed"])
+            self.assertTrue(connect("a", "1")("attach")["empty"])

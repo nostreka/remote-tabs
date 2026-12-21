@@ -2,7 +2,7 @@
 import { $, view, place, Surface, H } from './surface.js'
 import { Editor } from './editor.js'
 import { Finder, PageSelection, paintSelection, previewSelection } from './text.js'
-import { exchange, fastLink, simulatedRTT } from './transport.js'
+import { embedded, exchange, fastLink, interactive, simulatedRTT, updates } from './transport.js'
 
 const sites = {
   wiki: 'https://pl.wikipedia.org/wiki/Beskid_%C5%9Al%C4%85ski',
@@ -44,7 +44,8 @@ let timer,
   lastUser = now(),
   scrollStamp = 0,
   scrolling = false
-let needFrame = 0,
+let empty = false,
+  needFrame = 0,
   checkAt = 0,
   idle = 0,
   hoverTimer,
@@ -159,6 +160,7 @@ function stop(message) {
   $('engine').textContent = 'Firefox'
 }
 function navigate(q) {
+  empty = false
   project()
   epoch++
   editor.close()
@@ -179,13 +181,14 @@ function navigate(q) {
     $('message').textContent = 'Łączę z Firefoksem…'
   }
   if (q.url) id.value = q.url
-  if (q.op === 'go' || q.op === 'sample') nextPage = q
+  if (q.op === 'go' || q.op === 'sample' || q.op === 'attach') nextPage = q
   report('Otwieram stronę…')
   id.blur()
   enqueue(q)
 }
 
 function enqueue(q) {
+  if (!interactive && q.op !== 'attach') return
   const previous = queue.at(-1)
   if (['edit', 'wheel', 'sync'].includes(q.op) && previous?.op === q.op && previous.id === q.id)
     queue.pop()
@@ -250,6 +253,7 @@ function askFrame(ms = 0) {
   schedule(ms)
 }
 function prefetch(top) {
+  if (!interactive) return
   if (inflight.has(top)) return inflight.get(top)
   const q = { op: 'strip', rev: surface.rev, y: top, ...surface.stripReference(top) }
   if (
@@ -275,7 +279,7 @@ async function refresh() {
   if (!valid()) return
   // A background thread can receive explicit clicks and edits. Refresh the
   // result of that action without continuously polling or prefetching pages.
-  if (!needFrame && !scrolling && (document.hidden || now() - lastUser > 45000)) return
+  if (!needFrame && !scrolling && (document.hidden || (!embedded && now() - lastUser > 45000))) return
   // Local decodes need not wait for Gecko or the current network response.
   if (scrolling) {
     for (const top of surface.wanted(true)) {
@@ -289,7 +293,7 @@ async function refresh() {
   if ((working || background) && (!scrolling || settled)) return
   // Overlap network waits, with one extra request during a fast fling.
   // The host still processes only one capture at a time.
-  const needed = document.hidden ? [] : surface
+  const needed = !interactive || document.hidden ? [] : surface
     .wanted(scrolling)
     .filter(top => !inflight.has(top) && (failedStrips.get(top) || 0) < t)
   // A page can already be interactive while fonts and images are arriving.
@@ -330,6 +334,18 @@ async function perform(q, foreground, draft) {
     response = await exchange(q, lag, current)
     if (!response) return
     const { r, images, parts, ms, bytes } = response
+    if (embedded && r.empty) {
+      loading = false
+      $('progress').hidden = true
+      $('message').textContent = interactive
+        ? 'Wpisz adres HTTPS w pasku powyżej.'
+        : 'Karta czeka na otwarcie strony.'
+      report('')
+      // The agent may have navigated while the empty reply was in flight.
+      empty = true
+      if (needFrame && !document.hidden) wake()
+      return
+    }
     if (r.reset) {
       if (!loading && r.frame <= surface.frame) return
       epoch++
@@ -341,14 +357,14 @@ async function perform(q, foreground, draft) {
       editor.close()
       finder.reset()
       selection.reset()
-      $('lookup').disabled = false
+      $('lookup').disabled = !interactive
       move++
       keyboard = pointer = down = exact = null
       hint.hidden = true
       view.style.cursor = 'default'
       failedStrips.clear()
       frameErrors = 0
-      nextPage = r.url ? { op: 'go', url: r.url } : { op: 'sample' }
+      nextPage = thread ? { op: 'attach' } : r.url ? { op: 'go', url: r.url } : { op: 'sample' }
       displayURL(r.url)
       id.value = r.url
       id.placeholder = r.url ? 'Wpisz adres strony' : 'Strona testowa'
@@ -358,7 +374,7 @@ async function perform(q, foreground, draft) {
       $('progress').hidden = true
       $('reload').disabled = false
       document.body.dataset.ready = 'true'
-      view.focus({ preventScroll: true })
+      if (!embedded) view.focus({ preventScroll: true })
       report('')
       activity()
     }
@@ -681,7 +697,7 @@ view.addEventListener(
 view.addEventListener(
   'scroll',
   () => {
-    if (!surface.moved() || !surface.rev) return
+    if (!interactive || !surface.moved() || !surface.rev) return
     activity()
     move++
     scrollStamp++
@@ -726,12 +742,23 @@ view.addEventListener('keydown', e => {
     hint.hidden = true
   }
 })
+function wake() {
+  if (document.hidden) return
+  activity()
+  if (empty) {
+    empty = false
+    needFrame = 0
+    enqueue({ op: 'attach' })
+  } else askFrame()
+}
+updates.addEventListener('refresh', wake)
 let trimTimer
 document.addEventListener('visibilitychange', () => {
   clearTimeout(trimTimer)
   if (document.hidden) {
     trimTimer = setTimeout(() => surface.trim(), 3000)
   } else {
+    if (empty) return wake()
     activity()
     if (valid()) {
       for (const top of surface.wanted(true)) if (surface.archive.has(top)) prefetch(top)
@@ -739,8 +766,8 @@ document.addEventListener('visibilitychange', () => {
     }
   }
 })
-$('address').onsubmit = e => {
-  e.preventDefault()
+function openAddress() {
+  if (!interactive) return
   try {
     const value = id.value.trim()
     const url = new URL(/^[a-z]+:/i.test(value) ? value : 'https://' + value)
@@ -758,9 +785,13 @@ $('address').onsubmit = e => {
     id.select()
   }
 }
+$('open').onclick = openAddress
 id.onfocus = () => id.select()
 id.onkeydown = e => {
-  if (e.key === 'Escape') {
+  if (e.key === 'Enter' && !e.isComposing) {
+    e.preventDefault()
+    openAddress()
+  } else if (e.key === 'Escape') {
     id.value = sceneURL || ''
     view.focus({ preventScroll: true })
   }
@@ -784,7 +815,8 @@ if (thread) {
   $('up').onclick = () => view.scrollBy(0, -0.8 * view.clientHeight)
   $('down').onclick = () => view.scrollBy(0, 0.8 * view.clientHeight)
   const url = document.body.dataset.thread
-  if (url) navigate({ op: 'go', url })
+  if (document.body.hasAttribute('data-resume')) navigate({ op: 'attach' })
+  else if (url) navigate({ op: 'go', url })
   else {
     $('message').textContent = 'Wpisz publiczny adres HTTPS w pasku powyżej.'
     id.focus()

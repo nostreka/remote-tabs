@@ -19,20 +19,80 @@ const jxl = (async () => {
   }
 })()
 
-const view = crypto.randomUUID()
 const decoder = new TextDecoder()
-// Gecko can interrupt JSON or Blob construction during pagehide when
-// the tab closes. Prepare the payload while the document is active.
-const closeBody = new Blob([JSON.stringify({ view })], { type: 'application/json' })
-if (document.body.hasAttribute('data-thread')) {
-  // Keep the live form between turns without waking Gecko for a frame.
-  setInterval(() => {
-    fetch('/alive', { method: 'POST', body: closeBody, signal: AbortSignal.timeout(10000) }).catch(() => {})
-  }, 120000)
+export const embedded = window.parent !== window
+export let interactive = !embedded
+export const updates = new EventTarget()
+
+// An embedded document belongs to a single grant. The application replaces
+// the iframe (and closes the old port) when the controller changes.
+function channel() {
+  const pending = new Map()
+  let sequence = 0
+  return new Promise(resolve => {
+    function bind(event) {
+      if (event.source !== parent || event.data?.type !== 'remote-tabs' || event.ports.length !== 1)
+        return
+      window.removeEventListener('message', bind)
+      const port = event.ports[0]
+      interactive = event.data.interactive === true
+      document.body.toggleAttribute('data-watch', !interactive)
+      for (const el of document.querySelectorAll('nav, #view, #find, #pages')) el.inert = !interactive
+      port.onmessage = ({ data }) => {
+        if (data?.type === 'refresh') updates.dispatchEvent(new Event('refresh'))
+        else pending.get(data?.id)?.(data)
+      }
+      resolve(command => new Promise((accept, reject) => {
+        if (!interactive && command.op !== 'attach' && !(command.op === 'sync' && !command.scroll)) {
+          reject(Error('refused'))
+          return
+        }
+        const id = ++sequence
+        const timeout = setTimeout(() => {
+          pending.delete(id)
+          reject(Error('connection'))
+        }, 45000)
+        pending.set(id, ({ raw, error }) => {
+          clearTimeout(timeout)
+          pending.delete(id)
+          if (raw instanceof ArrayBuffer) accept(raw)
+          else reject(Error(error || 'connection'))
+        })
+        port.postMessage({ id, command })
+      }))
+    }
+    window.addEventListener('message', bind)
+  })
 }
-window.addEventListener('pagehide', e => {
-  if (!e.persisted) navigator.sendBeacon('/close', closeBody)
-})
+
+function local() {
+  const view = crypto.randomUUID()
+  const closeBody = new Blob([JSON.stringify({ view })], { type: 'application/json' })
+  if (document.body.hasAttribute('data-thread')) {
+    setInterval(() => {
+      fetch('/alive', { method: 'POST', body: closeBody, signal: AbortSignal.timeout(10000) }).catch(() => {})
+    }, 120000)
+  }
+  window.addEventListener('pagehide', e => {
+    if (!e.persisted) navigator.sendBeacon('/close', closeBody)
+  })
+  return async q => {
+    const res = await fetch('/call', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...q, view }),
+      signal: AbortSignal.timeout(45000),
+    })
+    if (!res.ok) throw Error('connection')
+    return res.arrayBuffer()
+  }
+}
+
+if (embedded) {
+  document.body.dataset.thread = ''
+  document.body.dataset.resume = ''
+}
+const transport = embedded ? channel() : local()
 export const simulatedRTT = 120
 export let fastLink = false
 const delay = () => new Promise(resolve => setTimeout(resolve, simulatedRTT / 2))
@@ -51,14 +111,7 @@ async function request(q, valid, before) {
     // Firefox back to an old position after the next interaction.
     if (before !== interaction) delete q.follow
     const sent = performance.now()
-    const res = await fetch('/call', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...q, view }),
-      signal: AbortSignal.timeout(45000),
-    })
-    if (!res.ok) throw Error('connection')
-    const raw = await res.arrayBuffer()
+    const raw = await (await transport)(q)
     return { raw, elapsed: performance.now() - sent }
   } finally {
     const next = actions.shift() || prefetch.shift()
@@ -71,7 +124,7 @@ export async function exchange(q, lag, valid) {
   if (['point', 'drag', 'wheel', 'key'].includes(q.op)) interaction++
   const before = interaction
   if (lag) await delay()
-  if (q.op === 'go' || q.op === 'sample') q.jxl = await jxl
+  if (q.op === 'go' || q.op === 'sample' || q.op === 'attach') q.jxl = await jxl
   const transfer = await request(q, valid, before)
   if (!transfer) return
   const { raw, elapsed } = transfer

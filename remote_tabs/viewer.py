@@ -54,22 +54,28 @@ class Bridge:
         self.replies = threading.Lock()
         self.lost = False
         self.owner = None
+        self.thread = False
         self.session = contextlib.ExitStack()
         self.last = 0
 
     def close(self):
         with self.replies:
             self.owner = None
+            self.thread = False
             self.lost = False
             self.session.close()
 
     def release(self, owner):
         with self.lock:
             if owner == self.owner:
-                self.close()
+                if self.thread:
+                    self.owner = None
+                    self.last = time.monotonic()
+                else:
+                    self.close()
 
     def expire(self, idle):
-        if self.owner and time.monotonic() - self.last > idle and self.lock.acquire(False):
+        if (self.owner or self.thread) and self.lock.acquire(False):
             try:
                 if not self.replies.locked() and time.monotonic() - self.last > idle:
                     self.close()
@@ -84,11 +90,16 @@ class Bridge:
             try:
                 if self.lost:
                     self.close()
-                if owner != self.owner:
-                    if q["op"] not in ("go", "sample"):
+                if q["op"] == "attach":
+                    if not self.thread:
+                        return failure("expired")
+                    self.owner = owner
+                elif owner != self.owner:
+                    if self.thread or q["op"] not in ("go", "sample"):
                         return failure("expired")
                     self.close()
                     self.source, self.sink = self.session.enter_context(self.pair())
+                    self.thread = q.get("thread", False)
                     self.owner = owner
                 self.sink.write(body)
                 self.sink.flush()
@@ -155,8 +166,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(status=404)
         body = file.read_bytes()
         if self.server.thread and path == "/index.html":
-            initial = html.escape(self.server.initial).encode()
-            body = body.replace(b"<body>", b'<body data-thread="' + initial + b'">', 1)
+            with self.server.bridge.lock:
+                attached = self.server.bridge.thread
+            initial = b"" if attached else html.escape(self.server.initial).encode()
+            resume = b" data-resume" if attached else b""
+            body = body.replace(
+                b"<body>", b'<body data-thread="' + initial + b'"' + resume + b">", 1
+            )
         self.reply(body, TYPES[file.suffix] + "; charset=utf-8")
 
     def do_POST(self):
@@ -190,6 +206,8 @@ class Handler(BaseHTTPRequestHandler):
             # Only the operator can opt into returning page text.
             d.pop("thread", None)
             q = command(d)
+            if q["op"] == "attach" and not self.server.thread:
+                raise ValueError()
             if self.server.thread:
                 if q["op"] == "sample":
                     raise ValueError()
@@ -209,6 +227,7 @@ class LocalServer(ThreadingHTTPServer):
         self.files = {
             "/" + f.name: f for f in STATIC.iterdir() if f.suffix in TYPES and f.is_file()
         }
+        self.files["/index.html"] = self.files.pop("/embedded.html")
         self.idle = idle
         self.thread = thread
         self.initial = initial
@@ -240,8 +259,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", default=57119, type=int)
     parser.add_argument("--idle", default=600, type=int)
-    parser.add_argument("--thread", action="store_true", help="compact viewer with accessible page text")
-    parser.add_argument("--url-stdin", action="store_true", help="read the initial HTTPS URL from stdin")
+    parser.add_argument(
+        "--thread", action="store_true", help="compact viewer with accessible page text"
+    )
+    parser.add_argument(
+        "--url-stdin", action="store_true", help="read the initial HTTPS URL from stdin"
+    )
     parser.add_argument(
         "command", nargs=argparse.REMAINDER, help="trusted channel, e.g. ssh -T host ..."
     )
@@ -259,7 +282,13 @@ def main():
             initial = address(sys.stdin.readline(4098).rstrip("\n"))
         except ValueError:
             parser.error("expected a public HTTPS URL on stdin")
-    start(lambda: child(cmd), port=args.port, idle=args.idle, thread=args.thread, initial=initial)
+    start(
+        lambda: child(cmd),
+        port=args.port,
+        idle=args.idle,
+        thread=args.thread,
+        initial=initial,
+    )
 
 
 if __name__ == "__main__":

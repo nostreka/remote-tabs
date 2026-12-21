@@ -2,7 +2,7 @@
 
 A browser tab runs in stock Firefox on Linux. A local web page handles scrolling, cursor feedback and text editing. Firefox owns the document, executes site code and checks the target before each click. The viewer receives lossless images and interaction geometry. It never loads the remote site’s HTML or scripts.
 
-This is a single-user experiment for public pages. Keep credentials, private data and account sessions out of it.
+This single-user experiment supports public HTTPS pages. The standalone demo uses a temporary Firefox profile. The optional thread host keeps its own Firefox profile between runs.
 
 ## Run it
 
@@ -30,7 +30,21 @@ python3 -m remote_tabs.viewer -- python3 -m remote_tabs.host --firefox /opt/fire
 
 Open [localhost:57119](http://localhost:57119/) in a regular tab. It starts with a Polish Wikipedia article. You can also start on [Onet](http://localhost:57119/#onet), [MDN](http://localhost:57119/#mdn) or the [offline fixture](http://localhost:57119/#sample). The footer shows the remote browser version and platform. Use `--port` and `--idle` before `--` to change the viewer port and session idle timeout in seconds. Stop the viewer with Ctrl+C.
 
-## Open one tab in a thread
+## Dedicated Firefox for thread tabs
+
+After `make`, start one Linux host for one user. Choose a new state directory on a trusted machine. The command creates it with mode `0700` and takes an exclusive lock.
+
+```sh
+python3 -m remote_tabs.home --state "$HOME/.local/state/remote-tabs" --firefox /opt/firefox/firefox
+```
+
+Use a Seszat build with the Gecko adapter and set `SESZAT_GECKO_SOCKET` to the absolute path of `gecko.sock` inside that directory. For a Nostreka build with the embedded viewer, set `REMOTE_TABS_VIEWER` to the absolute path of `remote_tabs/static` at build time. The viewer runs in a sandboxed iframe and exchanges commands and lossless patches over a `MessagePort`. These options require matching application builds. They do not set up a route to another machine.
+
+The socket (`0600`) trusts the broker to authenticate callers, enforce control and bind the environment, thread and tab. Keep it private to the broker. Never mount it in a workspace or expose it to agents, other users or the network. The agent can inspect text and controls without rendering an image. An explicit screenshot still captures the full viewport.
+
+By default each environment and thread pair gets a Firefox container. The owner can choose shared site storage for new tabs across threads. Changing this preference leaves open tabs in their original containers. The profile, persistent site data and preference survive a clean restart. Live documents, drafts and history survive a viewer disconnect while Firefox keeps running. Restarting Firefox does not reopen those tabs. Stop the host with Ctrl+C.
+
+## Open a standalone viewer in a thread
 
 Use the working environment's own loopback port. Start a separate viewer per thread from the repository root, with the same revision on the Linux host. An ephemeral port keeps the demo undisturbed.
 
@@ -50,7 +64,7 @@ Without an initial URL the host starts only after someone submits **Adres strony
 
 With the owner's existing permission, use `preview_snapshot` for text and controls, then `preview_act` with the returned `aria-ref`. Use **Przewiń w dół** or **Przewiń w górę** to move the inner scroller. To type, click **Edytuj: …**, wait for **Tekst w zdalnym polu**, then take a fresh snapshot and type into that editor. Enter works in ordinary single-line fields. Check the next snapshot for the result. If the target changed or focus was lost, inspect again before acting. A successful local click alone does not confirm a remote action.
 
-Only this mode sends a bounded text sample and up to 130 named controls from the current viewport. Overlapping, partially clipped, unlabeled, embedded or custom controls and complex text may be missing. The projection uses the same checked clicks and editor as the canvas. It adds no script execution interface, profile sharing or new listener. Stop the viewer with Ctrl+C after closing the preview.
+Thread mode sends a bounded text sample and up to 130 named controls from the current viewport. Overlapping, partially clipped, unlabeled, embedded or custom controls and complex text may be missing. The projection uses the same checked clicks and editor as the canvas. It adds no script execution interface, profile sharing or new listener. Stop the viewer with Ctrl+C after closing the preview.
 
 ## Try it
 
@@ -62,10 +76,10 @@ Only this mode sends a bounded text sample and up to 130 named controls from the
 
 ## How it works
 
-- **Capture.** A disposable headless Firefox renders a 1280 × 800 CSS viewport at 2× density. Fixed Marionette scripts call Gecko’s snapshot and hit-testing APIs. A raw BGRA buffer stays on the host. A small C library finds changed pixels and encodes PNG patches with libdeflate. If a viewer decodes a known colour exactly, the host can use lossless JPEG XL for large photographic regions. Text, transparent updates and clients without that decoder use PNG. Large full images use two horizontal bands encoded and decoded in parallel at the same density.
+- **Capture.** Headless Firefox renders a 1280 × 800 CSS viewport at 2× density. Fixed Marionette scripts call Gecko’s snapshot and hit-testing APIs. A raw BGRA buffer stays on the host. A small C library finds changed pixels and encodes PNG patches with libdeflate. If a viewer decodes a known colour exactly, the host can use lossless JPEG XL for large photographic regions. Text, transparent updates and clients without that decoder use PNG. Large full images use two horizontal bands encoded and decoded in parallel at the same density.
 - **Transfer.** One request can run in Firefox while the previous reply crosses the network. The viewer holds further work locally and prioritizes user input and missing regions over repairs to an existing image. The two sides preserve command and reply order. An interrupted channel is discarded without retrying input.
 - **Scrolling.** The viewer moves canvases with the browser’s native scroller. Document strips, sticky regions and the live viewport share CSS coordinates. For small floating controls the host also captures the area behind them using a temporary user stylesheet and a synchronous Gecko draw. The original document nodes stay intact.
-- **Prefetch.** A first capture at the top usually covers two screens. Firefox prepares a third while that reply travels. Only the very next command can use it, and only if it requests that strip. For Find, Home and End, the viewer fetches the destination and its neighbors together before moving.
+- **Prefetch.** A first capture at the top usually covers two screens. Watch-only clients request just the visible area and receive a refresh hint after an agent action. Firefox prepares a third while that reply travels. Only the very next command can use it, and only if it requests that strip. For Find, Home and End, the viewer fetches the destination and its neighbors together before moving.
 - **Photos.** Firefox starts native lazy loading up to four screens ahead. The viewer estimates delivery speed from large replies, excluding host rendering and simulated delay. On fast links the host follows a gesture as it happens, so photos can arrive with the text. On slower links it normally waits until the gesture settles, except near the end of a feed. The fifth canvas can cover more space ahead or stay behind for a quick reversal. Neither path reduces resolution.
 - **Corrections.** Once motion stops, the host checks the visible image against the actual viewport. After a layout shift, it can reuse displaced rows and compare every pixel before sending the remainder. It watches image loads in the document and in shadow roots, including replacements that leave the layout unchanged. When a photo is already visible, the host can reference those pixels to repair a strip. The viewer rejects obsolete references and retains at most one screen of correction patches to replay on a return scroll.
 - **Interaction.** A local target map provides immediate feedback. After capture, Firefox checks the measured rectangles and retries once if a link moved. For a click it moves the pointer, lets hover handlers run and checks the document, scroll offset and target again before dispatch. A changed target requires another click. A local editor buffers early input until Firefox confirms focus. A paste uses text supplied by that gesture and Firefox’s native editor. If Copy and Paste arrive before the selection is confirmed, the viewer waits for that selection and discards the previous clipboard contents from the paste event. The host system clipboard is never used.
@@ -75,10 +89,10 @@ Only this mode sends a bounded text sample and up to 130 named controls from the
 
 ## Boundaries
 
-The viewer binds to IPv4 loopback and checks Host and Origin. The host speaks a framed protocol over trusted standard input and output. Use SSH between machines. A new viewer takes over the single session. Closing the page requests shutdown. An attached thread viewer checks in every two minutes to keep the live tab between turns without requesting frames. After ten minutes without requests or check-ins the host releases the browser by default. The profile, downloads and capture files are temporary.
+The standalone viewer binds to IPv4 loopback and checks Host and Origin. Its disposable host speaks a framed protocol over trusted standard input and output. The demo shuts down the browser on page close. In `--thread` mode the viewer checks in every two minutes and can reattach after a reload without losing the document. By default the disposable host expires after ten minutes without requests or check-ins. Its profile, downloads and capture files are temporary. The dedicated host has a separate lifetime and closes individual tabs on a broker request.
 
-Use an isolated, trusted host. The browser has a private profile and a filtering proxy for public HTTPS destinations on port 443. These controls do not replace OS isolation or a network policy. Marionette runs with privileged system access inside this disposable browser. Never point it at a personal profile or expose the viewer or control channel to a network.
+Use an isolated, trusted host. The browser has its own profile and a filtering proxy for public HTTPS destinations on port 443. These controls do not replace OS isolation or a network policy. Marionette runs with privileged system access inside Firefox. Never point it at a personal profile or expose the viewer or control channel to a network.
 
-The same Linux host and viewer tests passed on Mozilla’s stock Firefox 153.9.0 ESR, 162.0.1 and 163.0b6 binaries. No engine patches or browser binaries are included. Use an up-to-date release and run the tests on upgrades because the privileged Gecko interfaces can change.
+The standalone host and viewer were tested on Mozilla’s stock Firefox 153.9.0 ESR, 162.0.1 and 163.0b6 binaries. The dedicated host was tested with Firefox 162.0.1 on Linux. No engine patches or browser binaries are included. Use an up-to-date release and run the tests on upgrades because the privileged Gecko interfaces can change.
 
-The prototype targets reading, links and ordinary text, search, URL, telephone and multiline fields. Passwords and file inputs are excluded. Embedded documents, complex rich-text editors, native dialogs, video, audio and passkeys are outside this version. Search covers up to 500 matches in the main document flow. Sticky surfaces and hover predictions can briefly lag on highly dynamic layouts. A fast jump beyond prefetched content still needs a network round trip.
+The prototype targets reading, links and ordinary text, search, URL, telephone and multiline fields. Password, one-time code and file inputs are excluded. The profile setting controls storage only. A complete sign-in flow has not been verified. Embedded documents, complex rich-text editors, native dialogs, video, audio and passkeys are outside this version. Search covers up to 500 matches in the main document flow. Sticky surfaces and hover predictions can briefly lag on highly dynamic layouts. A fast jump beyond prefetched content still needs a network round trip.
