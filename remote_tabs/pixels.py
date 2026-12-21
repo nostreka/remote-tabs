@@ -20,13 +20,10 @@ class Rect(c.Structure):
         return Rect(x, y, max(self.x + self.w, b.x + b.w) - x, max(self.y + self.h, b.y + b.h) - y)
 
 
-def chunk(tag, data):
-    return (
-        struct.pack("!I", len(data))
-        + tag
-        + data
-        + struct.pack("!I", zlib.crc32(data, zlib.crc32(tag)))
-    )
+def chunk_parts(tag, data):
+    # Keep the compressed payload as a view until the final PNG is assembled.
+    crc = zlib.crc32(data, zlib.crc32(tag))
+    return struct.pack("!I4s", len(data), tag), data, struct.pack("!I", crc)
 
 
 def group(rects):
@@ -121,17 +118,24 @@ class Encoder:
                 rects = patches
             elif sum(c.area() for c in cells) < self.width * h * 0.72:
                 mask = base
-        # Full captures dominate encode time. Two independent PNGs can run
-        # concurrently on both machines, sharing the existing scratch space.
-        split = base is None and h >= 256 and self.width * h >= 1_000_000
-        if split:
+        # Split a large first paint so it can also decode in parallel.
+        if base is None and h >= 256 and self.width * h >= 1_000_000:
             middle = h // 2
             rects = [Rect(0, 0, self.width, middle), Rect(0, middle, self.width, h - middle)]
 
-        def encode(r):
-            cap = len(self.output) // 2 if split else len(self.output)
-            start = cap if split and r.y else 0
-            rows = c.byref(self.rows, r.y * (self.width * 4 + 1))
+        # Each worker gets half of both scratch buffers. Patches can share
+        # scanlines, so their vertical positions cannot decide where to write.
+        parallel = (
+            mask is None
+            and len(rects) > 1
+            and sum(r.area() for r in rects) >= 500_000
+            and all((r.w * 3 + 1) * r.h <= len(self.rows) // 2 for r in rects)
+        )
+        cap = len(self.output) // 2 if parallel else len(self.output)
+
+        def encode(r, worker):
+            start = worker * cap
+            rows = c.byref(self.rows, worker * (len(self.rows) // 2))
             n = self.lib.encode(
                 data, mask, self.width, h, r, rows, c.byref(self.output, start), cap
             )
@@ -141,23 +145,31 @@ class Encoder:
             # With a single IDAT, the Gecko 162 decoder on macOS can return
             # a white final row on otherwise lossless Retina-sized bitmaps.
             end = start + n
-            return (
-                b"\x89PNG\r\n\x1a\n"
-                + chunk(b"IHDR", struct.pack("!IIBBBBB", r.w, r.h, 8, 6 if mask else 2, 0, 0, 0))
-                + chunk(b"IDAT", self.output[start : end - 4])
-                + chunk(b"IDAT", self.output[end - 4 : end])
-                + chunk(b"IEND", b"")
+            output = memoryview(self.output)
+            header = struct.pack("!IIBBBBB", r.w, r.h, 8, 6 if mask else 2, 0, 0, 0)
+            return b"".join(
+                (
+                    b"\x89PNG\r\n\x1a\n",
+                    *chunk_parts(b"IHDR", header),
+                    *chunk_parts(b"IDAT", output[start : end - 4]),
+                    *chunk_parts(b"IDAT", output[end - 4 : end]),
+                    *chunk_parts(b"IEND", b""),
+                )
             )
 
-        if split:
-            other = self.worker.submit(encode, rects[1])
+        parts = [None] * len(rects)
+
+        def encode_group(worker):
+            for i in range(worker, len(rects), 2 if parallel else 1):
+                parts[i] = encode(rects[i], worker)
+
+        if parallel:
+            other = self.worker.submit(encode_group, 1)
             try:
-                first = encode(rects[0])
+                encode_group(0)
             finally:
-                # The worker must release its buffers even on failure.
-                second = other.result()
-            parts = [first, second]
+                other.result()
         else:
-            parts = [encode(r) for r in rects]
+            encode_group(0)
         offsets = [[r.x, r.y + offset, len(png), r.w, r.h] for r, png in zip(rects, parts)]
         return offsets, b"".join(parts)

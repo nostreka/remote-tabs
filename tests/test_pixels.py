@@ -10,14 +10,14 @@ from remote_tabs.pixels import Encoder
 
 class ImageTransport(unittest.TestCase):
     def test_roundtrip(self):
-        """Parallel bands and sparse updates must preserve pixels across odd heights and partial cells."""
+        """Parallel bands and side-by-side patches must preserve pixels across odd heights and partial cells."""
         size = (1281, 793)
         rng = random.Random(1)
         image = Image.frombytes("RGB", size, rng.randbytes(size[0] * size[1] * 3))
         encoder = Encoder(*size)
         raw = None
         target = Image.new("RGB", size)
-        for step in range(5):
+        for step in range(6):
             if step == 1:
                 image.paste(
                     Image.frombytes("RGB", (270, 74), rng.randbytes(270 * 74 * 3)), (11, 99)
@@ -26,10 +26,15 @@ class ImageTransport(unittest.TestCase):
                 for pos in [(0, 0), (128, 127), (1280, 792), (230, 396)]:
                     image.putpixel(pos, (51, 102, 201))
             if step == 3:
+                # These updates share scanlines while the encoders run concurrently.
+                for x in (4, 850):
+                    patch = Image.frombytes("RGB", (410, 700), rng.randbytes(410 * 700 * 3))
+                    image.paste(patch, (x, 21))
+            if step == 4:
                 image = Image.frombytes("RGB", size, rng.randbytes(size[0] * size[1] * 3))
             data = image.tobytes("raw", "BGRX")
             patches, packet = encoder.patches(data, raw)
-            if step == 4:
+            if step == 5:
                 self.assertEqual((patches, packet), ([], b""))
             for x, y, n, _, _ in patches:
                 part = Image.open(io.BytesIO(packet[:n]))
