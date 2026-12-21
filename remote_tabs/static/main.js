@@ -2,7 +2,7 @@
 import { $, view, place, Surface, H } from './surface.js'
 import { Editor } from './editor.js'
 import { Finder, PageSelection, paintSelection, previewSelection } from './text.js'
-import { exchange } from './transport.js'
+import { exchange, simulatedRTT } from './transport.js'
 
 const sites = {
   wiki: 'https://pl.wikipedia.org/wiki/Beskid_%C5%9Al%C4%85ski',
@@ -271,7 +271,8 @@ async function perform(q, foreground, draft) {
   let response
   try {
     if (q.op === 'strip' && (await surface.recall(q.y))) return
-    response = await exchange(q, $('delay').checked, current)
+    const lag = $('delay').checked
+    response = await exchange(q, lag, current)
     if (!response) return
     const { r, images, strip, ms, bytes } = response
     if (r.reset) {
@@ -307,7 +308,9 @@ async function perform(q, foreground, draft) {
     }
     if (!r.reset && r.rev !== surface.rev) return
     if (q.op === 'strip' && !r.reset) {
-      if (!r.base && !scrolling) surface.delivery = ms
+      // Predict the next uncached delivery, even if Firefox had already
+      // prepared this one or the user toggled the simulated delay in flight.
+      if (!r.base && !scrolling) surface.delivery = ms + (r.preparedMs || 0) - (lag ? simulatedRTT : 0)
       surface.draw(q, r, images, strip)
       return
     }

@@ -6,7 +6,8 @@ window.addEventListener('pagehide', e => {
     navigator.sendBeacon('/close', new Blob([JSON.stringify({ view })], { type: 'application/json' }))
   }
 })
-const delay = () => new Promise(resolve => setTimeout(resolve, 60))
+export const simulatedRTT = 120
+const delay = () => new Promise(resolve => setTimeout(resolve, simulatedRTT / 2))
 // The host can process one command while sending the previous reply. Keep
 // extra requests here so clicks can go ahead of speculative renders.
 const actions = [],

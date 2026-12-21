@@ -38,11 +38,14 @@ def prefetch(tab, incoming):
     # one while those pixels travel to the viewer. Only the very next
     # command can consume it, and only if it requests exactly this strip.
     q = dict(op="strip", rev=tab.rev, y=2 * HEIGHT)
+    start = time.monotonic()
     try:
         reply = tab.request(q)
     except (BrowserError, ValueError):
         return None
+    elapsed = time.monotonic() - start
     if "strip" in reply[0] and wait([incoming], timeout=0.5).done:
+        reply[0]["preparedMs"] = round(1000 * elapsed, 1)
         return q, reply
 
 

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 // The native scroller owns motion. A verified viewport, document strips and
 // sticky surfaces all use the same CSS coordinate system, including half pixels.
+import { simulatedRTT } from './transport.js'
+
 export const $ = id => document.getElementById(id)
 export const view = $('view')
 export const W = 1280,
@@ -128,13 +130,14 @@ export class Surface {
     const fast = this.speed > 1.4 && performance.now() - this.when < 180
     // At the start there is no previous strip. Use the spare slot ahead
     // when a single delivery takes more than a quarter of a fast gesture.
+    const slow = this.delivery + ($('delay').checked ? simulatedRTT : 0) > 240
     const order =
       this.destination != null
         ? [0, 1, -1, 2]
         : this.direction > 0 || !first
           ? fast
             ? [0, 1, 2, 3, 4]
-            : [0, 1, 2, !first && this.delivery > 240 ? 3 : -1]
+            : [0, 1, 2, !first && slow ? 3 : -1]
           : fast
             ? [0, 1, -1, -2, -3]
             : [0, 1, -1, -2]
