@@ -60,9 +60,15 @@ def serve(tab, source, sink):
             # can miss the second command already in the read-ahead buffer.
             incoming = io.submit(source.readline, MAX_COMMAND + 1)
             prepared = prefetch(tab, incoming) if ahead and not incoming.done() else None
-            inactive = tab.rev and not wait([incoming], timeout=8).done
-            if inactive:
-                tab.active(False)
+            # A reader can stay on the same screen for minutes while the
+            # viewer continues polling for changes. Drop scratch space between
+            # gestures, but only suspend Firefox when polling has also stopped.
+            inactive = False
+            if tab.rev and not wait([incoming], timeout=1).done:
+                tab.release_scratch()
+                inactive = not wait([incoming], timeout=7).done
+                if inactive:
+                    tab.active(False)
             line = incoming.result()
             if len(line) > MAX_COMMAND or not line.endswith(b"\n"):
                 break

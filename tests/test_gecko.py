@@ -179,6 +179,11 @@ class Interaction(unittest.TestCase):
                 break
         self.assertTrue(r.get("unchanged"))
         self.assertEqual(self.data, b"")
+        self.tab.release_scratch()
+        self.assertFalse(self.tab.gecko.raw.exists())
+        self.assertTrue(self.send("sync").get("unchanged"))
+        self.assertFalse(self.tab.gecko.raw.exists())
+        self.assertEqual(self.send("sync", force=True)["base"], "frame")
 
     def test_navigation(self):
         """An event from an earlier document cannot control the next document."""

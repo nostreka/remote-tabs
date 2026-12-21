@@ -89,11 +89,16 @@ class Tab:
         self.full_at = 0.0
         self.partial = False
 
+    def release_scratch(self):
+        # Only a new capture creates this file. Empty polls must not keep
+        # trimming the heap. Retain the acknowledged frame and strip cache.
+        if self.gecko.raw.exists():
+            self.gecko.raw.unlink()
+            self.encode.release()
+
     def active(self, visible):
         self.gecko.active(visible)
-        if not visible:
-            self.encode.release()
-        else:
+        if visible:
             self.state["paint"] = -1
             self.band = None
 

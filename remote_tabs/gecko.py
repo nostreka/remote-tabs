@@ -41,8 +41,6 @@ class Gecko:
             }""",
             visible,
         )
-        if not visible:
-            self.raw.unlink(missing_ok=True)
 
     def image(self, rev, top=0, height=HEIGHT, *, viewport=True):
         result = self.b.chrome(
