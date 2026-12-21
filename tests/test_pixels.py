@@ -45,8 +45,8 @@ class ImageTransport(unittest.TestCase):
         encoder = Encoder(*size)
         original = Image.new("RGB", size, (93, 113, 139))
         target = original.copy()
-        for x in range(0, 1280, 384):
-            for y in range(0, 1280, 384):
+        for x in range(0, 1280, 256):
+            for y in range(0, 1280, 256):
                 target.paste((50, 39, 127), (x, y, x + 64, y + 64))
         changes, packet = encoder.patches(
             target.tobytes("raw", "BGRX"), original.tobytes("raw", "BGRX")

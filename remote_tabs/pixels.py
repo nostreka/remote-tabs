@@ -109,7 +109,9 @@ class Encoder:
                 return [], b""
             cells = self.rects[:count]
             patches = group(cells)
-            if len(patches) <= 14 and sum(r.area() for r in patches) < self.width * h * 0.76:
+            # Keep disjoint photos as smaller RGB images. The viewer can decode
+            # them concurrently and skip uploading a screen-sized alpha mask.
+            if len(patches) <= 24 and sum(r.area() for r in patches) < self.width * h * 0.88:
                 rects = patches
             elif sum(c.area() for c in cells) < self.width * h * 0.72:
                 mask = base
