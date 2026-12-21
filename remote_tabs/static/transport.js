@@ -1,4 +1,24 @@
 // SPDX-License-Identifier: MPL-2.0
+// The snapshot is already in the canvas colour space. Applying a second
+// profile conversion can change even lossless pixels on a wide-gamut Mac.
+export const decode = blob => createImageBitmap(blob, { colorSpaceConversion: 'none' })
+
+// Exercise the actual decoder and colour path once. The sample is a 1×1
+// lossless JPEG XL pixel with RGB (253, 230, 3).
+const jxl = (async () => {
+  try {
+    const bytes = Uint8Array.from(atob('/woAEBAJCAABADQASxiLFcJJDuYB9hhzeg=='), c => c.charCodeAt(0))
+    const ctx = new OffscreenCanvas(1, 1).getContext('2d')
+    const image = await decode(new Blob([bytes]))
+    ctx.drawImage(image, 0, 0)
+    image.close()
+    const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data
+    return r === 253 && g === 230 && b === 3
+  } catch {
+    return false
+  }
+})()
+
 const view = crypto.randomUUID()
 const decoder = new TextDecoder()
 window.addEventListener('pagehide', e => {
@@ -41,6 +61,7 @@ export async function exchange(q, lag, valid) {
   if (['point', 'drag', 'wheel', 'key'].includes(q.op)) interaction++
   const before = interaction
   if (lag) await delay()
+  if (q.op === 'go' || q.op === 'sample') q.jxl = await jxl
   const raw = await request(q, valid, before)
   if (!raw) return
   if (lag) await delay()
@@ -53,10 +74,10 @@ export async function exchange(q, lag, valid) {
   if (strip && r.shift) strip.push({ shift: r.shift })
   const patches = r.patches || []
   const parts = patches.concat(r.under || []).map(([x, y, n, w, h], i) => {
-    const blob = new Blob([new Uint8Array(raw, pos, n)], { type: 'image/png' })
+    const blob = new Blob([new Uint8Array(raw, pos, n)])
     pos += n
     if (strip && i < patches.length) strip.push({ x, y, w, h, blob })
-    return createImageBitmap(blob)
+    return decode(blob)
   })
   const images = await Promise.all(parts)
   if (!valid()) {

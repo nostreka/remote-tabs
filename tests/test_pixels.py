@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MPL-2.0
 import io
 import random
+import shutil
+import subprocess
 import unittest
 
 from PIL import Image
@@ -43,6 +45,31 @@ class ImageTransport(unittest.TestCase):
             self.assertFalse(packet)
             self.assertTrue(target.tobytes() == image.tobytes())
             raw = data
+
+    def test_photo_bands(self):
+        """A viewer must opt in before a photographic band can use JPEG XL alongside a PNG."""
+        width, height = 1281, 801
+        encoder = Encoder(width, height)
+        split = height // 2
+        row = bytes(v for x in range(width) for v in (253, x % 256, 3))
+        data = bytes(width * split * 3) + row * (height - split)
+        raw = Image.frombytes("RGB", (width, height), data).tobytes("raw", "BGRX")
+        patches, png = encoder.patches(raw)
+        offset = patches[0][2]
+        self.assertTrue(png[offset:].startswith(b"\x89PNG"))
+        encoder.jxl = True
+        parts, mixed = encoder.patches(raw)
+        if not encoder.photo:
+            self.assertTrue(mixed == png)
+            return
+        self.assertEqual(parts[0], patches[0])
+        self.assertTrue(mixed[:offset] == png[:offset])
+        self.assertTrue(mixed[offset:].startswith(b"\xff\x0a"))
+        if shutil.which("djxl"):
+            decoded = subprocess.check_output(
+                ["djxl", "-", "-", "--output_format", "ppm", "--quiet"], input=mixed[offset:]
+            )
+            self.assertTrue(Image.open(io.BytesIO(decoded)).tobytes() == row * (height - split))
 
     def test_cached_channels(self):
         """Reusing a photograph or flat strip must preserve every channel at partial row boundaries."""

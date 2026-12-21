@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MPL-2.0
-"""One JSON command per line, one length-prefixed reply with an optional PNG payload."""
+"""One JSON command per line, one length-prefixed reply with an optional image payload."""
 
 import json
 import struct
@@ -40,9 +40,9 @@ def command(d):
         raise ValueError()
     op = d["op"]
     if op == "go":
-        return dict(op=op, url=address(d["url"]))
+        return dict(op=op, url=address(d["url"]), jxl=d.get("jxl") is True)
     if op == "sample":
-        return dict(op=op)
+        return dict(op=op, jxl=d.get("jxl") is True)
     if op not in (
         *NAVIGATION,
         "sync",

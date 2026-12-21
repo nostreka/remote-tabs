@@ -325,6 +325,8 @@ class Tab:
                 return self.viewport(q, reset=True)
             return {"refused": "stale"}, b""
         if op in NAVIGATION:
+            if op in ("go", "sample"):
+                self.encode.jxl = q.get("jxl", False)
             try:
                 self.b.navigate(
                     "go" if op == "sample" else op, sample() if op == "sample" else q.get("url")

@@ -3,6 +3,9 @@
 #include <libdeflate.h>
 #include <stdint.h>
 #include <string.h>
+#ifdef HAVE_JXL
+#include <jxl/encode.h>
+#endif
 
 enum { BLOCK = 128 };
 
@@ -71,12 +74,74 @@ int changed(const uint8_t *pixels, const uint8_t *base, int width, int height,
     return count;
 }
 
+static int fits(Rect r, int width, int height) {
+    return r.x >= 0 && r.y >= 0 && r.width > 0 && r.height > 0 &&
+           r.x <= width - r.width && r.y <= height - r.height;
+}
+
+#ifdef HAVE_JXL
+// Small differences between neighbouring pixels are common on photos.
+// Sharp text edges and flat colours usually cost less as unfiltered PNG.
+static int photographic(const uint8_t *pixels, size_t stride, Rect r) {
+    size_t detail = 0, samples = 0;
+    for (int j = 0; j < r.height; j += 13) {
+        const uint8_t *row = pixels + (j + r.y) * stride + r.x * 4;
+        for (int x = 1 + j % 71; x < r.width; x += 71) {
+            int diff = row[4*x+1] - row[4*x-3];
+            detail += diff && diff > -25 && diff < 25;
+            samples++;
+        }
+    }
+    return detail * 32 > samples;
+}
+
+// Zero tells the caller to use PNG, including on an encoder error.
+size_t encode_photo(const uint8_t *pixels, int width, int height, Rect r,
+                    uint8_t *rgb, uint8_t *output, size_t cap) {
+    if (!fits(r, width, height)) return 0;
+    const size_t stride = width * 4;
+    if (!photographic(pixels, stride, r)) return 0;
+    for (int j = 0; j < r.height; j++) {
+        const uint8_t *row = pixels + (j + r.y) * stride + r.x * 4;
+        uint8_t *dest = rgb + (size_t)j * r.width * 3;
+        for (int x = 0; x < r.width; x++) {
+            dest[3*x] = row[4*x+2];
+            dest[3*x+1] = row[4*x+1];
+            dest[3*x+2] = row[4*x];
+        }
+    }
+    JxlEncoder *encoder = JxlEncoderCreate(NULL);
+    if (!encoder) return 0;
+    size_t size = 0;
+    JxlBasicInfo info;
+    JxlEncoderInitBasicInfo(&info);
+    info.xsize = r.width;
+    info.ysize = r.height;
+    info.uses_original_profile = JXL_TRUE;
+    JxlColorEncoding colors;
+    JxlColorEncodingSetToSRGB(&colors, JXL_FALSE);
+    const JxlPixelFormat format = {3, JXL_TYPE_UINT8, JXL_NATIVE_ENDIAN, 0};
+    JxlEncoderFrameSettings *frame = JxlEncoderFrameSettingsCreate(encoder, NULL);
+    if (frame && JxlEncoderSetBasicInfo(encoder, &info) == JXL_ENC_SUCCESS &&
+        JxlEncoderSetColorEncoding(encoder, &colors) == JXL_ENC_SUCCESS &&
+        JxlEncoderSetFrameLossless(frame, JXL_TRUE) == JXL_ENC_SUCCESS &&
+        JxlEncoderFrameSettingsSetOption(frame, JXL_ENC_FRAME_SETTING_EFFORT, 1) == JXL_ENC_SUCCESS &&
+        JxlEncoderAddImageFrame(frame, &format, rgb, (size_t)r.width * r.height * 3) == JXL_ENC_SUCCESS) {
+        JxlEncoderCloseInput(encoder);
+        size_t left = cap;
+        if (JxlEncoderProcessOutput(encoder, &output, &left) == JXL_ENC_SUCCESS)
+            size = cap - left;
+    }
+    JxlEncoderDestroy(encoder);
+    return size;
+}
+#endif
+
 // Text and flat backgrounds compress well with no prediction. Use PNG's Up
 // predictor on photographic rows, where small colour differences dominate.
 size_t encode(const uint8_t *pixels, const uint8_t *base, int width, int height, Rect r,
               uint8_t *rows, uint8_t *output, size_t cap) {
-    if (r.x < 0 || r.y < 0 || r.width <= 0 || r.height <= 0 ||
-        r.x > width - r.width || r.y > height - r.height) return 0;
+    if (!fits(r, width, height)) return 0;
     const size_t stride = width * 4;
     const size_t line = r.width * (base ? 4 : 3) + 1;
     for (int j = 0; j < r.height; ++j) {

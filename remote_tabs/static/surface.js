@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // The native scroller owns motion. A verified viewport, document strips and
 // sticky surfaces all use the same CSS coordinate system, including half pixels.
-import { simulatedRTT } from './transport.js'
+import { decode, simulatedRTT } from './transport.js'
 
 export const $ = id => document.getElementById(id)
 export const view = $('view')
@@ -157,7 +157,7 @@ export class Surface {
     return near.filter(top => this.strips.get(top)?.stale)
   }
   // Keep the viewport and a small margin ready for a gesture on the first
-  // frame after returning to this tab. The rest can come from the PNG cache.
+  // frame after returning to this tab. The rest can come from the compressed cache.
   trim() {
     const y = this.y
     for (const [top, strip] of this.strips) {
@@ -167,12 +167,12 @@ export class Surface {
       this.strips.delete(top)
     }
   }
-  // Keep the last few full PNGs even after releasing their Retina canvases.
+  // Keep the last few compressed strips even after releasing their Retina canvases.
   // A direction change can then reuse pixels without another round trip.
   async recall(top) {
     const saved = this.archive.get(top)
     if (!saved || this.strips.has(top)) return false
-    const images = await Promise.all(saved.parts.filter(p => p.blob).map(p => createImageBitmap(p.blob)))
+    const images = await Promise.all(saved.parts.filter(p => p.blob).map(p => decode(p.blob)))
     try {
       if (this.archive.get(top) !== saved || !this.priority().includes(top)) return true
       this.remember(top, saved.id, images, saved.boxes, saved.parts)
@@ -212,7 +212,7 @@ export class Surface {
         if (bytes > 24 * 1024 * 1024 || ++count > 20) this.archive.delete(key)
       }
     } else if (this.archive.has(top)) {
-      // A patched viewport supersedes this PNG. Keep it as a preview
+      // A patched viewport supersedes this cached image. Keep it as a preview
       // until a newer complete strip arrives.
       this.archive.get(top).stale = true
     }

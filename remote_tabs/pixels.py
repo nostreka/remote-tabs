@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MPL-2.0
-"""Lossless patches. The browser's PNG decoder handles the final upload."""
+"""Lossless patches decoded by the viewer’s native image decoders."""
 
 import ctypes as c
 import mmap
@@ -75,6 +75,11 @@ class Encoder:
             c.c_size_t,
         ]
         self.lib.encode.restype = c.c_size_t
+        self.jxl = False
+        self.photo = getattr(self.lib, "encode_photo", None)
+        if self.photo:
+            self.photo.argtypes = [c.c_char_p, *self.lib.encode.argtypes[2:]]
+            self.photo.restype = c.c_size_t
         self.lib.separate.argtypes = [c.c_void_p, c.c_void_p, c.c_size_t]
         self.lib.combine.argtypes = [*self.lib.separate.argtypes, c.c_size_t, c.c_size_t]
         self.lib.separate.restype = c.c_int
@@ -95,7 +100,7 @@ class Encoder:
         self.output = workspace(len(self.rows) + len(self.rows) // 100 + 4096)
 
     def pack(self, raw):
-        # The network PNG is optimized for bandwidth. Here we want a fast,
+        # The wire format is optimized for bandwidth. Here we want a fast,
         # bounded, private reference cache, using the same two work buffers.
         if not raw or len(raw) > self.width * self.height * 4 or len(raw) % 4:
             raise ValueError("invalid strip size")
@@ -157,9 +162,12 @@ class Encoder:
         def encode(r, worker):
             start = worker * cap
             rows = c.byref(self.rows, worker * (len(self.rows) // 2))
-            n = self.lib.encode(
-                data, mask, self.width, h, r, rows, c.byref(self.output, start), cap
-            )
+            args = (self.width, h, r, rows, c.byref(self.output, start), cap)
+            if self.jxl and self.photo and mask is None and r.area() >= 65536:
+                n = self.photo(data, *args)
+                if n:
+                    return self.output[start : start + n]
+            n = self.lib.encode(data, mask, *args)
             if not n:
                 raise RuntimeError("image encoding failed")
             # End the PNG stream with the zlib checksum in its own IDAT.
@@ -192,5 +200,5 @@ class Encoder:
                 other.result()
         else:
             encode_group(0)
-        offsets = [[r.x, r.y + offset, len(png), r.w, r.h] for r, png in zip(rects, parts)]
+        offsets = [[r.x, r.y + offset, len(part), r.w, r.h] for r, part in zip(rects, parts)]
         return offsets, b"".join(parts)
