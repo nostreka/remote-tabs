@@ -40,10 +40,10 @@ python3 -m remote_tabs.viewer --thread --port 0 -- python3 -m remote_tabs.host -
 
 For a separate Linux host, keep the viewer in the working environment and replace the command after `--` with the SSH command above. To open a public HTTPS page immediately, add `--url-stdin` before `--` and supply one URL line on standard input. This keeps the destination out of process arguments and the preview URL. The viewer serves it to the local page, where it is visible in the address bar and shared snapshots. Never supply credentials or private URLs.
 
-Use `preview_open` in the same thread with the printed port substituted for `57120` below. Keep the existing browser grant and the same preview tab for both participants. A second viewer session would replace the first.
+Use `preview_open` in the same thread with the printed port substituted for `57120` below. The `agent` profile selects the approved native desktop browser even when the host also provides a server browser. Keep the same preview tab for both participants. A second viewer session would replace the first.
 
 ```json
-{"target":{"kind":"environment-port","protocol":"http","port":57120,"path":"/"},"reuseExistingTab":false}
+{"profileId":"agent","target":{"kind":"environment-port","protocol":"http","port":57120,"path":"/"},"reuseExistingTab":false}
 ```
 
 Without an initial URL the host starts only after someone submits **Adres strony HTTPS**. The thread viewer ignores shortcuts and fragments. The owner can scroll, select, copy, paste, use Find and navigate as in the demo. The canvas fits the available width with the same 1280 × 800 remote viewport and local scaling.
