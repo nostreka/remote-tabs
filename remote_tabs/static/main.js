@@ -432,8 +432,10 @@ view.addEventListener('click',e=>{
   const target=aim()
   if(target) activate({...pointer,target,id:target.id,y:surface.y},pointer)
 })
-view.addEventListener('copy',e=>{
-  if(!selection || e.target===editor.el) return
+// Firefox may dispatch Copy to a previously selected toolbar node when the selection
+// belongs to a remote canvas. Leave native form selections alone.
+document.addEventListener('copy',e=>{
+  if(!selection || document.activeElement!==view) return
   e.preventDefault()
   e.clipboardData.setData('text/plain',selection)
   report('Skopiowano zaznaczenie')
