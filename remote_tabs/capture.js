@@ -6,19 +6,31 @@ const global = browser.browsingContext.currentWindowGlobal
 
 const capture = async () => {
   if (global.innerWindowId !== revision) return 'changed'
-  const rect = new w.DOMRect(0, top, width, height)
+  // ESR 153 takes a boolean resetScrollPosition here. It accepts an
+  // options object but treats every non-null rect as document coordinates.
+  // A null rect always captures the visible view. Use it until Gecko
+  // actually reads drawView, then request narrow bands directly.
+  const session = this
+  const wholeView = viewport && !session.viewRects
+  const rect = wholeView ? null : new w.DOMRect(0, top, width, height)
   const snapshot = await global.drawSnapshot(rect, scale, 'white', {
-    drawView: viewport,
+    get drawView() {
+      session.viewRects = true
+      return viewport
+    },
     resetScrollPosition: !viewport,
   })
   let frame
   try {
     frame = new w.VideoFrame(snapshot, { timestamp: 0 })
-    const size = frame.allocationSize()
+    const region = wholeView
+      ? { rect: { x: 0, y: top * scale, width: width * scale, height: height * scale } }
+      : {}
+    const size = frame.allocationSize(region)
     if (frame.format !== 'BGRA' || size !== width * height * 4 * scale ** 2) return 'format'
     if (!this.bytes || this.bytes.length < size) this.bytes = new w.Uint8Array(size)
     const data = this.bytes.subarray(0, size)
-    const [plane] = await frame.copyTo(data)
+    const [plane] = await frame.copyTo(data, region)
     if (plane.offset !== 0 || plane.stride !== width * scale * 4) return 'format'
     // IOUtils releases its native copy after the write. Stream wrappers can
     // retain a full frame per call until the next JavaScript collection.

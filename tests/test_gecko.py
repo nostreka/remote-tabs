@@ -412,6 +412,10 @@ class Interaction(unittest.TestCase):
         """)
         visible = self.send("sync", y=1200.5, scroll=True, force=True, strips=ids)
         self.assertEqual(visible["base"], ids)
+        # Both full and partial viewport reads must see the scrolled photo.
+        band = self.tab.gecko.image(self.rev, 180, 16)
+        self.assertEqual(self.tab.raw[360 * ROW + 400 : 360 * ROW + 404], b"\x80\x80\x00\xff")
+        self.assertEqual(band[400:404], self.tab.raw[360 * ROW + 400 : 360 * ROW + 404])
         frame = visible["frame"]
         repaired = self.send("strip", y=800, strip=ids[0], copyFrame=frame)
         self.assertEqual(repaired["copyFrame"], frame)
