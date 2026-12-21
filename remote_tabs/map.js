@@ -160,6 +160,9 @@ function map(q) {
     if (!owners.has(el)) owners.set(el, action(el))
     return owners.get(el)
   }
+  // A hit includes the leading edge and excludes the trailing edge. Rounding
+  // both up to the device grid preserves that rule at fractional glyph edges.
+  const edge = n => Math.ceil(n * devicePixelRatio) / devicePixelRatio
   function emit(node, target, panel) {
     if (seen.has(node) || boxes.length >= 1500) return
     seen.add(node)
@@ -167,10 +170,10 @@ function map(q) {
     const entries = target.matches(selector) ? boxes : fallback
     for (const r of node.getClientRects()) {
       if (emitted.size >= 1500) break
-      const l = Math.max(clip[0], round(r.left)),
-        t = Math.max(clip[1], round(r.top))
-      const right = Math.min(clip[2], round(r.right)),
-        bottom = Math.min(clip[3], round(r.bottom))
+      const l = Math.max(clip[0], edge(r.left)),
+        t = Math.max(clip[1], edge(r.top))
+      const right = Math.min(clip[2], edge(r.right)),
+        bottom = Math.min(clip[3], edge(r.bottom))
       if (l >= right || t >= bottom) continue
       const id = identity(target)
       const key = [id, l, t, right, bottom, panel].join()

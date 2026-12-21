@@ -68,6 +68,20 @@ class Interaction(unittest.TestCase):
         self.browser.content("document.querySelector('article a').href='#hill-99'")
         self.assertEqual(self.send("point", x=x, v=v, id=card)["refused"], "moved")
 
+    def test_fractional_link(self):
+        """A narrow fractional edge must predict the same link as Firefox at both integer neighbors."""
+        self.browser.content("""
+            const link = document.createElement('a')
+            link.href = '#fractional'
+            link.style = 'position:fixed;left:540.125px;top:270px;width:40px;height:24px;z-index:99'
+            document.body.append(link)
+        """)
+        boxes = self.send("sync", force=True)["boxes"]
+        target = self.send("hover", x=580, v=280)["hit"]["id"]
+        left, width = next((b[1], b[3]) for b in boxes if b[0] == target)
+        self.assertTrue(540 < left <= 541)
+        self.assertTrue(580 < left + width <= 581)
+
     def test_text_focus(self):
         """Unicode editing and selection must reach the intended control and stop when it loses focus."""
         field = self.click("#query")["focus"]
