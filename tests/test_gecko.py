@@ -86,6 +86,31 @@ class Interaction(unittest.TestCase):
         self.assertNotEqual(self.browser.content("return document.activeElement.id"), "query")
         self.assertEqual(enter()["refused"], "focus")
 
+    def test_keyboard_navigation(self):
+        """Tab must follow Firefox's focus order and never activate a replaced or retargeted control."""
+
+        def step(shift=False, **params):
+            return self.send("key", key="Tab", shift=shift, **params)
+
+        query = step()["focus"]
+        toggle = step(id=query["id"])["tabstop"]["id"]
+        self.assertIn(toggle, [box[0] for box in self.first["boxes"]])
+        self.assertEqual(step(True)["focus"]["id"], query["id"])
+        self.assertTrue(step(True, id=query["id"])["exited"])
+        self.assertEqual(step()["focus"]["id"], query["id"])
+        self.assertEqual(step()["tabstop"]["id"], toggle)
+        for key in ["Enter", " "]:
+            reply = self.send("key", id=toggle, key=key)
+            self.assertNotIn("refused", reply)
+            self.assertTrue(self.browser.content("return window.wrappedJSObject.test.trusted"))
+        self.assertEqual(self.browser.content("return window.wrappedJSObject.test.clicks"), 2)
+        step()
+        self.assertEqual(self.send("key", id=toggle, key="Enter")["refused"], "focus")
+        link = step()["tabstop"]
+        self.assertFalse(link["space"])
+        self.browser.content("document.activeElement.href='#other'")
+        self.assertEqual(self.send("key", id=link["id"], key="Enter")["refused"], "focus")
+
     def test_nested_and_root_scroll(self):
         """Scrolling an inner list must leave the page in place, and the root must retain half pixels."""
         ident, x, v, *_ = self.first["scrolls"][0]

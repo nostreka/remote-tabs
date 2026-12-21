@@ -58,8 +58,9 @@ export class Editor {
         (!f.multi && ['Enter', 'ArrowDown', 'ArrowUp'].includes(e.key))
       ) {
         e.preventDefault()
-        if (el.confirmed) this.send(this.key(el, e.key))
-        else el.pending = e.key
+        const action = this.key(el, e.key, e.shiftKey)
+        if (el.confirmed) this.send(action)
+        else el.pending = action
       }
     }
     $('paper').append(el)
@@ -122,7 +123,7 @@ export class Editor {
         el.pastes = null
       }
     }
-    if (el.pending) commands.push(this.key(el, el.pending))
+    if (el.pending) commands.push(el.pending)
     return commands
   }
   pasted(q, r) {
@@ -160,11 +161,11 @@ export class Editor {
       end: el.selectionEnd,
     }
   }
-  key(el, key) {
+  key(el, key, shift) {
     if (el === this.el && ['Escape', 'Tab', 'Enter'].includes(key)) {
       this.close()
       view.focus({ preventScroll: true })
     }
-    return { op: 'key', id: el.remoteId, key }
+    return { op: 'key', id: el.remoteId, key, shift }
   }
 }

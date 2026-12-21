@@ -41,6 +41,7 @@ class Boundaries(unittest.TestCase):
         q = dict(op="point", rev=1, x=20, v=15, y=0, frame=0, id=1)
         for args in (
             dict(id=0),
+            dict(op="key", key="Enter", id=0),
             dict(x=True),
             dict(y=float("nan")),
             dict(x=1280),

@@ -30,8 +30,9 @@ let epoch = 0,
   working = false,
   loading = false,
   background = false
-let sceneURL = '',
+let sceneURL,
   nextPage,
+  keyboard = null,
   pointer = null,
   exact = null,
   down = null,
@@ -103,7 +104,7 @@ function stop(message) {
   $('lookup').disabled = true
   loading = false
   $('back').disabled = $('forward').disabled = $('reload').disabled = true
-  pointer = exact = down = null
+  keyboard = pointer = exact = down = null
   report('')
   delete document.body.dataset.ready
   $('splash').hidden = false
@@ -117,7 +118,7 @@ function navigate(q) {
   epoch++
   editor.close()
   queue.length = 0
-  pointer = exact = down = null
+  keyboard = pointer = exact = down = null
   move++
   loading = true
   finder.reset()
@@ -283,7 +284,7 @@ async function perform(q, foreground, draft) {
       clearSelection()
       $('lookup').disabled = false
       move++
-      pointer = down = exact = null
+      keyboard = pointer = down = exact = null
       hint.hidden = true
       view.style.cursor = 'default'
       failedStrips.clear()
@@ -345,6 +346,10 @@ async function perform(q, foreground, draft) {
         if (q.scroll && pointer) hoverSoon(35)
       }
     }
+    const canFocus =
+      !editor.el &&
+      document.activeElement === view &&
+      !queue.some(a => a.op === 'point' || a.key === 'Tab')
     if (q.op === 'point') {
       if (draft) {
         if (r.focus?.id === q.id && r.focus.multi === (draft.tagName === 'TEXTAREA')) {
@@ -356,17 +361,17 @@ async function perform(q, foreground, draft) {
           editor.close()
           report(errors.focus, true)
         }
-      } else if (
-        r.focus &&
-        !editor.el &&
-        document.activeElement === view &&
-        !queue.some(a => a.op === 'point')
-      ) {
+      } else if (r.focus && canFocus) {
         editor.open(r.focus)
       }
       if (!r.frame) askFrame(60)
-    } else if (q.op === 'key' && r.focus && q.key === 'Tab') {
-      editor.open(r.focus)
+    } else if (q.op === 'key' && canFocus && !r.reset) {
+      if (r.exited) (q.shift ? $('delay') : id).focus()
+      else if (r.focus && q.key === 'Tab') editor.open(r.focus)
+      else if (r.tabstop && q.key === 'Tab') {
+        keyboard = r.tabstop
+        highlight()
+      }
     } else if (q.op === 'edit' || q.op === 'paste') {
       if (q.op === 'paste') editor.pasted(q, r)
       askFrame(q.op === 'paste' ? 0 : 85)
@@ -434,8 +439,16 @@ function aim() {
   return { x, y, w, h, id: exact.id, field: exact.field, multi: exact.multi }
 }
 function highlight() {
-  const b = aim()
-  view.style.cursor = b ? (b.field ? 'text' : 'pointer') : exact?.cursor === 'text' ? 'text' : 'default'
+  let b = aim()
+  if (keyboard) {
+    const box = surface.scene?.boxes.find(entry => entry[0] === keyboard.id)
+    if (box && surface.scene.y === surface.y) {
+      const [, x, y, w, h] = box
+      b = { id: keyboard.id, x, y, w, h }
+    } else keyboard = null
+  }
+  const cursor = b ? (b.field ? 'text' : 'pointer') : exact?.cursor === 'text' ? 'text' : 'default'
+  view.style.cursor = keyboard ? 'default' : cursor
   hint.hidden = !b || !!down?.drag || editor.el?.remoteId === b?.id
   if (!hint.hidden) place(hint, b.x, b.y + surface.y, b.w, b.h)
   status()
@@ -475,6 +488,7 @@ function track(e) {
   const next = surface.location(e)
   if (pointer && pointer.x === next.x && pointer.v === next.v) return
   move++
+  keyboard = null
   pointer = next
   exact = null
   highlight()
@@ -515,6 +529,7 @@ view.addEventListener('pointerdown', e => {
   activity()
   e.preventDefault()
   editor.close()
+  keyboard = null
   clearSelection()
   view.focus({ preventScroll: true })
   view.setPointerCapture(e.pointerId)
@@ -601,15 +616,33 @@ view.addEventListener(
   },
   { passive: true }
 )
+view.addEventListener('blur', () => {
+  keyboard = null
+  hint.hidden = true
+})
 view.addEventListener('keydown', e => {
   activity()
-  if (e.target === view && valid() && !e.shiftKey && ['Home', 'End'].includes(e.key)) {
+  if (e.target !== view || e.metaKey || e.ctrlKey || e.altKey || !valid()) return
+  if (e.key === 'Tab') {
+    // At the start of the view Shift+Tab returns to the local toolbar.
+    if (e.shiftKey && !keyboard) return
+    e.preventDefault()
+    move++
+    keyboard = pointer = exact = null
+    hint.hidden = true
+    clearSelection()
+    enqueue({ op: 'key', key: 'Tab', shift: e.shiftKey })
+  } else if (keyboard && (e.key === 'Enter' || (e.key === ' ' && keyboard.space))) {
+    e.preventDefault()
+    if (!e.repeat) enqueue({ op: 'key', key: e.key, id: keyboard.id })
+  } else if (!e.shiftKey && ['Home', 'End'].includes(e.key)) {
     e.preventDefault()
     enqueue({ op: 'sync', scroll: true, force: true, y: e.key === 'Home' ? 0 : surface.height - H })
   }
-  if (e.target === view && e.key === 'Escape' && finder.box.hidden) {
+  if (e.key === 'Escape' && finder.box.hidden) {
+    keyboard = null
     clearSelection()
-    if (valid()) enqueue({ op: 'escape' })
+    enqueue({ op: 'escape' })
     hint.hidden = true
   }
 })

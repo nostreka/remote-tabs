@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from .browser import BrowserError
-from .protocol import DPR, HEIGHT, KEYS, WIDTH
+from .protocol import DPR, HEIGHT, WIDTH
 
 HERE = Path(__file__).parent
 CONTROLS = "\n".join((HERE / f).read_text() for f in ("map.js", "text.js", "controls.js"))
@@ -46,18 +46,3 @@ class Gecko:
         if len(data) != size:
             raise BrowserError("short frame")
         return data
-
-    def key(self, key):
-        self.b.switch("content")
-        self.b.driver(
-            "WebDriver:PerformActions",
-            actions=[
-                {
-                    "type": "key",
-                    "id": "keys",
-                    "actions": [
-                        {"type": kind, "value": KEYS[key]} for kind in ("keyDown", "keyUp")
-                    ],
-                }
-            ],
-        )

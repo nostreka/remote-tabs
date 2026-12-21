@@ -120,9 +120,14 @@ function status() {
   }
 }
 
-function field(bind) {
+function activeElement() {
   let el = document.activeElement
   while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement
+  return el
+}
+
+function field(bind) {
+  const el = activeElement()
   if (!editable(el) || el.value.length > 16000) return null
   const previous = store.editing
   const box = rect(el.getBoundingClientRect())
@@ -225,6 +230,48 @@ function paste(q) {
   return { pasted: true, value: result.value, start: result.start, end: result.end }
 }
 
+// Use the browser's keyboard path in the same task as the target check. A
+// second driver request could deliver Enter to a newly focused control.
+function dispatchKey(key, shift = false) {
+  const tip = Cc['@mozilla.org/text-input-processor;1'].createInstance(Ci.nsITextInputProcessor)
+  if (!tip.beginInputTransactionForTests(window)) return false
+  const event = new window.KeyboardEvent('', { key, code: key === ' ' ? 'Space' : key })
+  const flags = key === ' ' ? 0 : tip.KEY_NON_PRINTABLE_KEY
+  const modifier = tip.KEY_NON_PRINTABLE_KEY | tip.KEY_DONT_DISPATCH_MODIFIER_KEY_EVENT
+  const left = new window.KeyboardEvent('', { key: 'Shift', code: 'ShiftLeft' })
+  if (shift) tip.keydown(left, modifier)
+  try {
+    tip.keydown(event, flags)
+    tip.keyup(event, flags)
+  } finally {
+    if (shift) tip.keyup(left, modifier)
+  }
+  return true
+}
+
+function tabstop() {
+  const el = activeElement()
+  if (!el || el.disabled || protectedField(el) || editable(el) || action(el) !== el) return null
+  return { id: identity(el), space: !el.matches('a[href],[role="link"]') }
+}
+
+function key(q) {
+  const tab = q.key === 'Tab'
+  if (q.id) {
+    const current = field(false)
+    if (current) {
+      if (current.id !== q.id || q.key === ' ') return { refused: 'focus' }
+    } else {
+      const control = tabstop()
+      if (control?.id !== q.id || !(q.key === 'Enter' || (q.key === ' ' && control.space)))
+        return { refused: 'focus' }
+    }
+  } else if (!tab) return { refused: 'focus' }
+  if (!dispatchKey(q.key, q.shift)) return { refused: 'focus' }
+  if (tab && !document.hasFocus()) return { exited: true }
+  return { focus: field(true), tabstop: tabstop() }
+}
+
 function mouse(type, x, y, buttons = 0, count = 1) {
   window.synthesizeMouseEvent(
     type,
@@ -272,11 +319,11 @@ async function interact(q) {
   if (q.op === 'find') return find(q.text)
   if (q.op === 'escape') {
     window.getSelection()?.removeAllRanges()
-    return { cleared: true }
+    return { cleared: dispatchKey('Escape') }
   }
   if (q.op === 'paste') return paste(q)
   if (q.op === 'edit') return edit(q) ? { edited: true } : { refused: 'focus' }
-  if (q.op === 'focus') return { focus: field(q.bind) }
+  if (q.op === 'key') return key(q)
   if (q.op === 'leave') {
     store.pointer = null
     mouse('mousemove', -1, -1)

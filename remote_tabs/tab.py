@@ -334,32 +334,25 @@ class Tab:
             return dict(rev=self.rev, **self.gecko.run(**q)), b""
 
         self.band = None
-        if op == "escape":
-            result = self.gecko.run(op, rev=self.rev)
-            if result.get("cleared"):
-                self.gecko.key("Escape")
-        elif op == "key":
-            focus = self.gecko.run("focus", rev=self.rev).get("focus")
-            if not focus or focus["id"] != q["id"]:
-                return {"refused": "focus"}, b""
-            self.gecko.key(q["key"])
-            result = self.gecko.run("focus", rev=self.rev, bind=True)
-        else:
-            if op in ("hover", "point", "drag", "wheel"):
-                state = self.inspect()
-                if state["rev"] != self.rev:
-                    return {"refused": "changed"}, b""
-                if abs(q["y"] - state["y"]) > 0.25:
-                    # An input can overtake a scroll acknowledgement.
-                    pos = self.gecko.run("scroll", rev=self.rev, y=q["y"])
-                    if "y" not in pos or abs(pos["y"] - q["y"]) > 1:
-                        return {"refused": "moved"}, b""
-                    q = dict(q, y=pos["y"])
-            result = self.gecko.run(**q)
+        if op in ("hover", "point", "drag", "wheel"):
+            state = self.inspect()
+            if state["rev"] != self.rev:
+                return {"refused": "changed"}, b""
+            if abs(q["y"] - state["y"]) > 0.25:
+                # An input can overtake a scroll acknowledgement.
+                pos = self.gecko.run("scroll", rev=self.rev, y=q["y"])
+                if "y" not in pos or abs(pos["y"] - q["y"]) > 1:
+                    return {"refused": "moved"}, b""
+                q = dict(q, y=pos["y"])
+        result = self.gecko.run(**q)
+        if result.get("exited"):
+            # Firefox sent focus into its own toolbar. The viewer takes over
+            # at the boundary. Keep content ready for a later return.
+            self.b.chrome("w.gBrowser.selectedBrowser.focus()")
         if (
             "refused" in result
             or op in ("hover", "leave", "edit", "paste", "drag")
-            or result.get("focus")
+            or (result.get("focus") and not (op == "key" and q["key"] == "Tab"))
         ):
             return dict(rev=self.rev, **result), b""
         meta, data = self.viewport(q)

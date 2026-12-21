@@ -9,13 +9,7 @@ MAX_COMMAND = 128 * 1024
 MAX_REPLY = 32 * 1024 * 1024
 WIDTH, HEIGHT, DPR = 1280, 800, 2
 NAVIGATION = ("go", "sample", "back", "forward", "reload")
-KEYS = {
-    "Enter": "\ue007",
-    "Tab": "\ue004",
-    "Escape": "\ue00c",
-    "ArrowDown": "\ue015",
-    "ArrowUp": "\ue013",
-}
+KEYS = ("Enter", "Tab", "Escape", "ArrowDown", "ArrowUp", " ")
 
 
 def address(url):
@@ -89,7 +83,7 @@ def command(d):
         return q
     if op in ("point", "drag", "range", "wheel", "hover"):
         q.update(x=number("x", WIDTH - 1), v=number("v", HEIGHT - 1))
-    if op in ("point", "wheel", "edit", "paste", "key"):
+    if op in ("point", "wheel", "edit", "paste"):
         q.update(id=number("id", positive=True))
     if op in ("drag", "range"):
         q.update(endX=number("endX", WIDTH - 1), endY=number("endY", HEIGHT - 1))
@@ -124,7 +118,9 @@ def command(d):
     if op == "key":
         if d["key"] not in KEYS:
             raise ValueError()
-        q.update(key=d["key"])
+        if d["key"] != "Tab" or "id" in d:
+            q.update(id=number("id", positive=True))
+        q.update(key=d["key"], shift=d["key"] == "Tab" and d.get("shift") is True)
     return q
 
 

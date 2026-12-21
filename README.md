@@ -34,6 +34,7 @@ Open [localhost:57119](http://localhost:57119/) in a regular tab. It starts with
 
 - Scroll the article quickly, reverse direction and follow a link. Use the viewer’s back button to return. Home and End jump to the beginning and end of the document.
 - Turn on **+120 ms** to add a nominal 60 ms before each request and 60 ms after the response. The footer reports the last image update, including transfer and decode. Local scroll frames and keystrokes have their own timing.
+- Press Tab or Shift+Tab to move through the page’s controls. Enter follows a focused link or activates a button. Space activates a focused button. Escape clears the keyboard highlight, then Shift+Tab returns to the viewer toolbar.
 - Use the magnifier or Ctrl/⌘+F to find text. Enter and Shift+Enter move through matches. Drag across text and use Ctrl/⌘+C to copy plain text.
 - Choose **Próba**. Paste multiple lines into the notes field or type in the search box. **Przesuń treść** inserts and removes a banner. The two buttons that trade places on hover exercise the stale-click check.
 
