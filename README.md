@@ -54,6 +54,6 @@ The viewer binds to IPv4 loopback and checks Host and Origin. The host speaks a 
 
 Use an isolated, trusted host. The browser has a private profile and a filtering proxy for public HTTPS destinations on port 443. These controls do not replace OS isolation or a network policy. Marionette runs with privileged system access inside this disposable browser. Never point it at a personal profile or expose the viewer or control channel to a network.
 
-The Linux host was exercised with the official Firefox 162.0.1 binary. No engine patches or browser binaries are included. Keep Firefox updated through its normal distribution. Run the tests on upgrades because the privileged Gecko interfaces can change.
+The same Linux host and viewer tests passed on Mozilla’s stock Firefox 153.9.0 ESR, 162.0.1 and 163.0b6 binaries. No engine patches or browser binaries are included. Use an up-to-date release and run the tests on upgrades because the privileged Gecko interfaces can change.
 
 The prototype targets reading, links and ordinary text, search, URL, telephone and multiline fields. Passwords and file inputs are excluded. Embedded documents, complex rich-text editors, native dialogs, video, audio and passkeys are outside this version. Search covers up to 500 matches in the main document flow. Sticky surfaces and hover predictions can briefly lag on highly dynamic layouts. A fast jump beyond prefetched content still needs a network round trip.

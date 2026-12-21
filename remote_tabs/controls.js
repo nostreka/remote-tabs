@@ -69,6 +69,11 @@ function editable(el) {
       (el.localName === 'input' && ['search', 'text', 'url', 'tel'].includes(el.type)))
   )
 }
+function multiline(el) {
+  // A single-row search widget can use a textarea for autosizing. Its
+  // Enter key belongs to the site, just as it does in an input[type=search].
+  return el.localName === 'textarea' && !(el.rows === 1 && el.enterKeyHint === 'search')
+}
 function action(el) {
   for (let node = el; node; node = node.getRootNode()?.host) {
     const target = node.closest(selector)
@@ -152,7 +157,7 @@ function field(bind) {
   const focus = {
     id,
     box,
-    multi: el.localName === 'textarea',
+    multi: multiline(el),
     value: el.value,
     start: el.selectionStart,
     end: el.selectionEnd,
@@ -270,7 +275,12 @@ async function key(q) {
   if (!dispatchKey(q.key, q.shift)) return { refused: 'focus' }
   // Autocomplete widgets often update their input in a microtask.
   if (q.key === 'ArrowDown' || q.key === 'ArrowUp') await settled()
-  if (tab && !document.hasFocus()) return { exited: true }
+  if (tab && !document.hasFocus()) {
+    // When the viewer toolbar takes over, start the next forward traversal
+    // at the document boundary. Otherwise a caret can skip the first field.
+    window.getSelection()?.collapse(document.body || root, 0)
+    return { exited: true }
+  }
   return { focus: field(true), tabstop: tabstop() }
 }
 
@@ -308,7 +318,7 @@ function hit(x, v) {
     id: identity(owner),
     box: box ? rect(box) : null,
     field: editable(owner),
-    multi: owner.localName === 'textarea',
+    multi: multiline(owner),
     active: !!target,
     url,
     cursor: getComputedStyle(el).cursor,

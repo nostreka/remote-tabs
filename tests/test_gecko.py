@@ -195,6 +195,29 @@ class Interaction(unittest.TestCase):
         reply = self.send("paste", id=notes["id"], value="", text=lines, start=0, end=0)
         self.assertEqual(reply["value"], lines)
 
+    def test_single_row_search(self):
+        """A search textarea must receive Enter instead of a locally inserted newline."""
+        self.browser.content("""
+            const el = document.getElementById('notes')
+            el.rows = 1
+            el.enterKeyHint = 'search'
+            el.addEventListener('keydown', e => {
+                if (e.key === 'Enter' && e.isTrusted) {
+                    e.preventDefault()
+                    el.value = 'submitted'
+                }
+            })
+        """)
+        scene = self.send("sync", force=True)
+        x, v = self.coords("#notes")
+        target = self.target(x, v, scene)
+        self.assertIn(1, [b[5] for b in scene["boxes"] if b[0] == target])
+        self.assertFalse(self.send("hover", x=x, v=v)["hit"]["multi"])
+        field = self.send("point", x=x, v=v, id=target)["focus"]
+        self.assertFalse(field["multi"])
+        self.send("key", key="Enter", id=target)
+        self.assertEqual(self.browser.content("return document.activeElement.value"), "submitted")
+
     def test_tick_does_not_hide_an_unrelated_paint(self):
         """A narrow animation must not leave the rest of the viewport stale after it stops."""
         self.browser.content("document.getElementById('nested').style.scrollbarWidth='none'")

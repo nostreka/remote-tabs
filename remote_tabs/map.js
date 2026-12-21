@@ -194,7 +194,7 @@ function map(q) {
         )
           continue
       }
-      const kind = editable(target) ? (target.localName === 'textarea' ? 2 : 1) : 0
+      const kind = editable(target) ? (multiline(target) ? 2 : 1) : 0
       entries.push([id, l, t - delta, right - l, bottom - t, kind, panel])
     }
   }
