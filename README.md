@@ -1,2 +1,57 @@
-# remote-tabs
-A remote Gecko tab with local scrolling, hit testing and input feedback.
+# Remote Tabs
+
+A browser tab runs in stock Firefox on Linux. A local web page handles scrolling, cursor feedback and text editing. Firefox owns the document, executes site code and checks the target before each click. The viewer receives lossless images and interaction geometry. It never loads the remote site’s HTML or scripts.
+
+This is a single-user experiment for public pages. Keep credentials, private data and account sessions out of it.
+
+## Run it
+
+Use the same revision on both machines. The viewer needs Python 3.11 or later and a current desktop browser. The host also needs Linux, an up-to-date Mozilla Firefox build, a C11 compiler, Make, libdeflate headers and library, and the LZ4 runtime (`liblz4.so.1`). The only extra dependency for tests is Pillow.
+
+On a Debian-family host the native packages are `build-essential libdeflate-dev liblz4-1`. From the repository root on the host, build the image encoder and check the installed browser.
+
+```sh
+make
+FIREFOX=/opt/firefox/firefox make test
+FIREFOX=/opt/firefox/firefox make bench
+```
+
+On the viewer machine, run the following from the repository root. Replace the SSH host and paths with your own. SSH should already work without an interactive prompt. Keep remote stdout reserved for the binary channel.
+
+```sh
+python3 -m remote_tabs.viewer -- ssh -T browser-host 'cd /srv/remote-tabs && exec python3 -m remote_tabs.host --firefox /opt/firefox/firefox'
+```
+
+For a single Linux machine the equivalent command is shorter.
+
+```sh
+python3 -m remote_tabs.viewer -- python3 -m remote_tabs.host --firefox /opt/firefox/firefox
+```
+
+Open [localhost:57119](http://localhost:57119/) in a regular tab. It starts with a Polish Wikipedia article. [Start on the fixture](http://localhost:57119/#sample) to try the controls without fetching a public page. Use `--port` and `--idle` before `--` to change the viewer port and session idle timeout in seconds. Stop the viewer with Ctrl+C.
+
+## Try it
+
+- Scroll the article quickly, reverse direction and follow a link. Use the viewer’s back button to return.
+- Turn on **+120 ms** to add a nominal 60 ms before each request and 60 ms after the response. The footer reports the last image update, including transfer and decode. Local scroll frames and keystrokes have their own timing.
+- Use the magnifier or Ctrl/⌘+F to find text. Enter and Shift+Enter move through matches. Drag across text and use Ctrl/⌘+C to copy plain text.
+- Choose **Próba**. Paste multiple lines into the notes field or type in the search box. **Przesuń treść** inserts and removes a banner. The two buttons that trade places on hover exercise the stale-click check.
+
+## How it works
+
+- **Capture.** A disposable headless Firefox renders a 1280 × 800 CSS viewport at 2× density. Fixed Marionette scripts call Gecko’s snapshot and hit-testing APIs. A raw BGRA buffer stays on the host. A small C library finds changed pixels and encodes PNG patches with libdeflate.
+- **Scrolling.** The viewer moves local canvases with the browser’s native scroller. Nearby document strips, fixed and sticky regions, and a verified viewport share CSS coordinates. The host follows long gestures so lazy loading can begin. At rest it corrects the visible result against acknowledged pixels. After a layout shift, it can reuse displaced rows and compare every pixel before sending the remainder.
+- **Interaction.** A local target map provides immediate feedback. Firefox moves the pointer, lets hover handlers run and checks the document, scroll offset and target again before dispatch. A changed target requires another click. A local editor buffers early input until Firefox confirms focus. A paste uses text supplied by that gesture and Firefox’s native editor. The host system clipboard is never used.
+- **Resources.** The viewer keeps up to five decoded document strips, in addition to the live viewport and pinned regions. Each side caps its compressed strip history at 20 entries and 24 MiB. There is no continuous video stream. Unchanged pages skip capture, and the host marks the browser inactive after eight seconds of silence.
+
+`make bench` runs the bundled fixture through the host without an external site. It reports elapsed time and encoded response bytes for first view, hover, click, prefetch, scroll correction and stationary polling. It excludes browser startup, network time and client display. Compare builds on the same machine and Firefox version.
+
+## Boundaries
+
+The viewer binds to IPv4 loopback and checks Host and Origin. The host speaks a framed protocol over trusted standard input and output. Use SSH between machines. A new viewer takes over the single session. Closing the page requests shutdown, with a ten-minute idle timeout by default. The profile, downloads and capture files are temporary.
+
+Use an isolated, trusted host. The browser has a private profile and a filtering proxy for public HTTPS destinations on port 443. These controls do not replace OS isolation or a network policy. Marionette runs with privileged system access inside this disposable browser. Never point it at a personal profile or expose the viewer or control channel to a network.
+
+The Linux host was exercised with the official Firefox 162.0.1 binary. No engine patches or browser binaries are included. Keep Firefox updated through its normal distribution. Run the tests on upgrades because the privileged Gecko interfaces can change.
+
+The prototype targets reading, links and ordinary text, search, URL, telephone and multiline fields. Passwords and file inputs are excluded. Embedded documents, complex rich-text editors, native dialogs, video, audio and passkeys are outside this version. Search covers up to 500 matches in the main document flow. Sticky surfaces and hover predictions can briefly lag on highly dynamic layouts. A fast jump beyond prefetched content still needs a network round trip.
