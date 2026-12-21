@@ -85,6 +85,10 @@ class Page:
         self.jxl = False
         self.used = 0
 
+    def trim(self, now):
+        if self.used and now - self.used > 8:
+            self.forget_pixels()
+
     def forget_pixels(self):
         if self.tab:
             # Discard image references without expiring a focused input or
@@ -181,8 +185,7 @@ class Home(socketserver.ThreadingUnixStreamServer):
                 self.encoder.release()
                 self.scratch_at = None
             for page in list(self.pages.values()):
-                if page.used and now - page.used > 8:
-                    page.forget_pixels()
+                page.trim(now)
         finally:
             self.lock.release()
 

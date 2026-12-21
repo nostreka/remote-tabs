@@ -79,6 +79,29 @@ def origin(url):
     return f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}"
 
 
+class SharedPage(Page):
+    """One Firefox window, with independent frame acknowledgements per viewer."""
+
+    def __init__(self, scope):
+        super().__init__(scope)
+        self.viewers = {}
+
+    def viewer(self, peer, browser, encoder):
+        if peer not in self.viewers:
+            view = Page(self.scope)
+            view.handle, view.key = self.handle, self.key
+            view.tab = Tab(browser, encoder)
+            view.tab.thread = True
+            view.tab.rev = self.tab.rev
+            self.viewers[peer] = view
+        return self.viewers[peer]
+
+    def trim(self, now):
+        super().trim(now)
+        for view in self.viewers.values():
+            view.trim(now)
+
+
 class Job:
     """Queued Gecko work, or a reply that must wait until the work before it is done."""
 
@@ -380,7 +403,7 @@ class Service(Home):
         # Without an address it stays blank until an explicit go creates it.
         tab = str(uuid.uuid4())
         entry["tab"] = tab
-        page = self.pages[tab] = Page(self.scope)
+        page = self.pages[tab] = SharedPage(self.scope)
         page.key = binding(who)
         self.records[tab] = self.touch(
             dict(
@@ -583,6 +606,8 @@ class Service(Home):
                     self.destroy(page)
                     meta, data = {"closed": True}, b""
                 else:
+                    if job.who["role"] == "owner" and page.handle:
+                        page = page.viewer(job.who["peer"], self.browser, self.encoder)
                     meta, data = self.perform(page, page.key, job.q)
                     if not page.handle and meta.get("refused") == "expired":
                         meta["refused"] = "empty"  # A blank tab: only go can act.

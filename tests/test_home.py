@@ -228,6 +228,21 @@ class HomeTest(unittest.TestCase):
             self.assertTrue(view["reset"])
             self.assertIn("Count 1", view["text"])
             self.assertTrue(self.data)
+            # Attaching a second client must not evict the first client's delta base.
+            desktop = {"role": "owner", "peer": "desktop"}
+            second = command(desktop, tab, op="attach", jxl=True)
+            self.assertTrue(second["reset"])
+            for who, frame in ((owner, view), (desktop, second)):
+                sync = command(
+                    who,
+                    tab,
+                    op="sync",
+                    frame=frame["frame"],
+                    y=frame["y"],
+                    rev=frame["rev"],
+                    force=True,
+                )
+                self.assertEqual(sync["base"], "frame")
             self.assertTrue(call("close", tab=tab, generation=2, **{"as": owner})["closed"])
             self.assertEqual(command(owner, tab, op="inspect")["refused"], "expired")
             self.assertEqual(len(call("catalog")["catalog"]["tabs"]), 2)
