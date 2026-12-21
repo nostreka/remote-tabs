@@ -209,7 +209,11 @@ export class Surface {
     const saved = this.archive.get(top)
     const dy = copyFrame ? (this.scene.y - top) * D : 0
     let layers = base ? null : parts
-    if (base && saved?.id === base) {
+    if (!parts && this.stripReference(top)?.copyFrame) {
+      // The top strip was repainted from the live canvas. Replay its late
+      // photos too, otherwise a return to the top restores the placeholders.
+      layers = saved.parts.concat(this.correction.parts)
+    } else if (base && saved?.id === base) {
       layers = saved.parts.slice()
       // The decoded strip can copy from the live canvas. Its compressed
       // history must replay the same correction after the canvas is gone.
@@ -334,7 +338,10 @@ export class Surface {
     live.style.top = css(r.y)
     live.hidden = false
     for (const top of r.stale || []) this.invalidate(top, r.frame)
-    if (r.strip) this.remember(0, r.strip, r.base ? [live] : images, r.boxes, r.base ? null : parts)
+    if (r.strip) {
+      this.remember(0, r.strip, r.base ? [live] : images, r.boxes, r.base ? null : parts)
+      this.correction = { bases: [r.strip], parts: [] }
+    }
     this.updatePins(r, images)
     live.style.clipPath = Math.abs(this.y - r.y) > 0.5 ? this.movingClip : 'none'
     return true
