@@ -158,7 +158,9 @@ class Viewer(unittest.TestCase):
 
     def test_thread(self):
         """Snapshot actions must reach the pictured tab and never click a hover replacement."""
-        self.assertFalse(self.viewer.content("return !!document.querySelector('#projection button')"))
+        self.assertFalse(
+            self.viewer.content("return !!document.querySelector('#projection button')")
+        )
         # Substitute the bundled document only on the trusted side of the test
         # bridge. The viewer still has to request a thread with an HTTPS address.
         exchange = self.bridge.exchange
@@ -188,3 +190,11 @@ class Viewer(unittest.TestCase):
             self.wait("document.querySelector('#edit.confirmed')")
             self.viewer.content("document.execCommand('insertText', false, 'Zażółć')")
             self.wait("document.querySelector('#projection p').textContent.includes('Zażółć')")
+            # A fresh viewer must not reload the initial URL and lose the draft.
+            owner = self.bridge.owner
+            self.viewer.navigate("go", "about:blank")
+            self.viewer.navigate("go", f"http://127.0.0.1:{self.server.server_port}/")
+            self.wait("document.querySelector('#projection p')?.textContent.includes('Zażółć')")
+            self.assertNotEqual(owner, self.bridge.owner)
+            self.bridge.release(owner)
+            self.assertIsNotNone(self.bridge.owner)

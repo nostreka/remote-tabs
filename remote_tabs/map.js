@@ -112,7 +112,15 @@ function map(q) {
     through = new Set(),
     clips = new Map()
   const controls = screen && q.thread ? new Map() : null
-  if (screen) store.thread = !!q.thread
+  if (screen) {
+    store.thread = !!q.thread
+    // Resolve a remounted search field before assigning any hit points.
+    if (store.editing) {
+      const prev = store.editing.id
+      const f = field(false)
+      if (f && f.id === prev) state.field = { id: f.id, box: f.box, font: f.font, pad: f.pad }
+    }
+  }
   const page = [0, delta, innerWidth, delta + innerHeight]
   const fallback = [],
     fixedNodes = []
@@ -335,11 +343,6 @@ function map(q) {
     if (store.pointer) {
       const { x, v } = store.pointer
       state.pointer = { x, v, ...hit(x, v) }
-    }
-    if (store.editing) {
-      const prev = store.editing.id
-      const f = field(false)
-      if (f && f.id === prev) state.field = { id: f.id, box: f.box, font: f.font, pad: f.pad }
     }
   }
   if (!screen || state.y === 0) {

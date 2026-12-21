@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MPL-2.0
-"""A single disposable Firefox process with a private Marionette connection."""
+"""A dedicated Firefox process with a private Marionette connection."""
 
 import contextlib
 import json
@@ -103,6 +103,9 @@ class Browser:
         self.platform = res["capabilities"]["platformName"]
         self.driver("Marionette:AcceptConnections", value=False)
         self.driver("WebDriver:SetTimeouts", pageLoad=20000, script=10000)
+        self.fit()
+
+    def fit(self):
         # Bound the actual content area. Window decoration can add half a CSS pixel.
         self.chrome(
             """
@@ -181,20 +184,29 @@ class Browser:
 
 
 @contextlib.contextmanager
-def firefox(binary="firefox"):
+def firefox(binary="firefox", *, state=None):
     exe = shutil.which(binary)
     if not exe:
         raise FileNotFoundError("Firefox executable not found")
     with gateway() as proxy, tempfile.TemporaryDirectory(prefix="remote-tabs-") as directory:
         base = Path(directory)
-        profile = base / "profile"
-        profile.mkdir()
+        profile = (state or base) / "profile"
+        profile.mkdir(mode=0o700, exist_ok=state is not None)
+        prefs = preferences(base, proxy.server_port)
+        if state is not None:
+            # One dedicated, locked home. Never use a user's desktop profile.
+            prefs.update(
+                {
+                    "browser.privatebrowsing.autostart": False,
+                    "privacy.userContext.enabled": True,
+                    "browser.sessionstore.resume_from_crash": False,
+                    "browser.sessionstore.max_tabs_undo": 0,
+                }
+            )
+            (profile / "MarionetteActivePort").unlink(missing_ok=True)
         (base / "runtime").mkdir(mode=0o700)
         (profile / "user.js").write_text(
-            "".join(
-                f'user_pref("{k}", {json.dumps(v)});\n'
-                for k, v in preferences(base, proxy.server_port).items()
-            )
+            "".join(f'user_pref("{k}", {json.dumps(v)});\n' for k, v in prefs.items())
         )
         env = {
             "PATH": "/usr/bin:/bin",
@@ -245,7 +257,16 @@ def firefox(binary="firefox"):
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 browser = Browser(sock, Path(scratch))
                 with browser.reader:
-                    yield browser
+                    try:
+                        yield browser
+                    finally:
+                        if state is not None and process.poll() is None:
+                            # Let Gecko flush container definitions and persistent site data.
+                            with contextlib.suppress(
+                                BrowserError, OSError, subprocess.TimeoutExpired
+                            ):
+                                browser.driver("Marionette:Quit", flags=["eForceQuit"])
+                                process.wait(timeout=8)
         finally:
             if process.poll() is None:
                 process.terminate()

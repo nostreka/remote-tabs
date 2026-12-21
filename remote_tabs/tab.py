@@ -72,10 +72,10 @@ def with_underlay(answer, data, meta):
 
 
 class Tab:
-    def __init__(self, browser):
+    def __init__(self, browser, encoder=None):
         self.b = browser
         self.gecko = Gecko(browser)
-        self.encode = Encoder(WIDTH * DPR, HEIGHT * DPR)
+        self.encode = encoder or Encoder(WIDTH * DPR, HEIGHT * DPR)
         self.serial = 0
         self.thread = False
         self.clear()
@@ -191,7 +191,18 @@ class Tab:
         return self.band if outside(self.state["boxes"]) == outside(meta["boxes"]) else None
 
     def viewport(self, q, *, reset=False):
-        allow_extra = True
+        if q.get("metadataOnly"):
+            # Agent actions do not consume the viewer's next delta. Keep its
+            # acknowledged pixels until the viewer asks to see this change.
+            meta = self.inspect()
+            if reset or meta["rev"] != self.rev:
+                self.clear()
+                self.rev = meta["rev"]
+                meta["reset"] = True
+            self.partial = True
+            return meta, b""
+        # A watch-only viewer follows Firefox and cannot use a second screen.
+        allow_extra = not q.get("viewportOnly")
         refresh_top = False
         for attempt in range(2):
             meta = self.inspect(
@@ -345,6 +356,13 @@ class Tab:
 
     def request(self, q):
         op = q["op"]
+        if op == "attach":
+            # The new viewer has no acknowledged pixels. Read the current
+            # document without navigating, scrolling or replaying an action.
+            if not self.thread:
+                return {"refused": "expired"}, b""
+            self.encode.jxl = q["jxl"]
+            return self.viewport(q, reset=True)
         if op not in ("go", "sample") and q["rev"] != self.rev:
             # A reset may have been lost during a redirect. A stale sync can
             # recover the view, but may never scroll or replay an interaction.
@@ -374,10 +392,11 @@ class Tab:
             elif (
                 not q["force"]
                 and not self.partial
+                and self.raw is not None
                 and q["frame"] == self.frame
                 and all(
                     self.state[k] == s[k]
-                    for k in ("paint", "loads", "height", "locked", "y", "url", "loading")
+                    for k in ("paint", "loads", "height", "locked", "y", "url", "title", "loading")
                 )
             ):
                 return dict(unchanged=True, rev=self.rev), b""

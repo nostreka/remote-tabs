@@ -123,6 +123,37 @@ class Interaction(unittest.TestCase):
         self.assertNotEqual(self.browser.content("return document.activeElement.id"), "query")
         self.assertEqual(enter()["refused"], "focus")
 
+    def test_thread_search_hydration(self):
+        """A search widget can replace its input on focus, but an unrelated form must not receive the draft."""
+        self.browser.content("""
+            const input = document.querySelector('#query')
+            const form = document.createElement('form')
+            form.action = 'https://example.test/search'
+            input.name = 'search'
+            input.before(form)
+            form.append(input)
+            this.hydrate = (action) => {
+              const old = document.activeElement
+              const next = old.cloneNode()
+              next.removeAttribute('id')
+              next.value = old.value
+              old.replaceWith(next)
+              next.form.action = action
+              next.focus()
+            }
+        """)
+        self.tab.thread = True
+        self.first = self.send("sync", force=True)
+        target = self.click("#query")["focus"]["id"]
+        self.browser.content("this.hydrate('https://example.test/search')")
+        updated = self.send("sync", force=True)
+        self.assertIn(target, [t["id"] for t in updated["controls"] if t["field"]])
+        self.assertTrue(self.send("edit", id=target, value="Ślęża", start=5, end=5)["edited"])
+        self.browser.content("this.hydrate('https://example.test/other')")
+        self.assertEqual(
+            self.send("edit", id=target, value="Test", start=4, end=4)["refused"], "focus"
+        )
+
     def test_keyboard_navigation(self):
         """Tab must follow Firefox's focus order and never activate a replaced or retargeted control."""
 

@@ -1,0 +1,290 @@
+# SPDX-License-Identifier: MPL-2.0
+"""A dedicated Firefox shared by trusted Seszat backends over a private Unix socket."""
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import signal
+import socketserver
+import threading
+import time
+from pathlib import Path
+
+from .browser import BrowserError, firefox
+from .host import send
+from .pixels import Encoder
+from .protocol import DPR, HEIGHT, MAX_COMMAND, WIDTH, command, json_bytes
+from .tab import Tab
+
+
+def select(browser, handle):
+    browser.switch("content")
+    browser.driver("WebDriver:SwitchToWindow", handle=handle, focus=True)
+
+
+def open_tab(browser, owner, scope):
+    # The reserved initial window keeps Firefox alive after the last close.
+    browser.switch("content")
+    before = browser.driver("WebDriver:GetWindowHandles")
+    name = "remote-tabs-" + hashlib.sha256(json_bytes(owner)).hexdigest()
+    context = browser.chrome(
+        """
+        const [name, shared] = arguments
+        const ids = w.ContextualIdentityService
+        const id = shared ? 0 : (ids.getPublicIdentities().find(x => x.name === name)
+          || ids.create(name, "fingerprint", "blue")).userContextId
+        w.gBrowser.addTab("about:blank", {
+          userContextId: id, triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal()
+        })
+        return id
+    """,
+        name,
+        scope == "shared",
+    )
+    browser.switch("content")
+    after = browser.driver("WebDriver:GetWindowHandles")
+    (handle,) = set(after).difference(before)
+    select(browser, handle)
+    if browser.chrome("return w.gBrowser.selectedTab.userContextId") != context:
+        raise BrowserError("container")
+    browser.fit()
+    return handle
+
+
+class Page:
+    def __init__(self, scope):
+        self.scope = scope
+        self.handle = None
+        self.tab = None
+        self.client = None
+        self.jxl = False
+        self.used = 0
+
+    def forget_pixels(self):
+        if self.tab:
+            # Discard image references without expiring a focused input or
+            # the agent's current document after a long pause.
+            rev = self.tab.rev
+            self.tab.clear()
+            self.tab.rev = rev
+        self.used = 0
+
+    def inspect(self, snapshot):
+        tab = self.tab
+        state = tab.inspect("map", previous=tab.rev, thread=True)
+        if state["rev"] != tab.rev:
+            tab.clear()
+            tab.rev = state["rev"]
+        info = {
+            k: state[k]
+            for k in ("rev", "url", "title", "height", "y", "loading", "controls", "text")
+        }
+        if not snapshot:
+            return info, b""
+        raw = tab.gecko.image(tab.rev)
+        return info, tab.encode.patches(raw, single_png=True)[1]
+
+
+class Home(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+
+    def __init__(self, state, browser):
+        self.browser = browser
+        browser.switch("content")
+        self.start = browser.driver("WebDriver:GetWindowHandles")[0]
+        self.pages = {}
+        self.stopping = False
+        self.lock = threading.Lock()
+        self.encoder = Encoder(WIDTH * DPR, HEIGHT * DPR)
+        self.preference = state / "new-tabs"
+        self.scope = "thread"
+        if self.preference.exists() and self.preference.read_text() == "shared":
+            self.scope = "shared"
+        self.scratch_at = None
+        path = state / "gecko.sock"
+        if path.is_socket():
+            path.unlink()  # Exclusive state lock held through shutdown.
+        super().__init__(str(path), Client)
+        path.chmod(0o600)
+
+    def bind(self, key, client):
+        with self.lock:
+            if self.stopping:
+                raise ConnectionError("stopping")
+            page = self.pages.setdefault(key, Page(self.scope))
+            page.client = client
+            return page
+
+    def disconnect(self, page, client):
+        with self.lock:
+            if page.client is client:
+                page.client = None
+                page.forget_pixels()
+
+    def service_actions(self):
+        # One shared encoder and scratch file. Do not select or wake hidden
+        # tabs to trim them, and do not hold up accepts during a navigation.
+        if not self.lock.acquire(False):
+            return
+        try:
+            now = time.monotonic()
+            if self.scratch_at and now - self.scratch_at > 1:
+                (self.browser.scratch / "frame.bgra").unlink(missing_ok=True)
+                self.encoder.release()
+                self.scratch_at = None
+            for page in self.pages.values():
+                if page.used and now - page.used > 8:
+                    page.forget_pixels()
+        finally:
+            self.lock.release()
+
+    def exchange(self, page, key, client, q):
+        # Marionette selects a window for both content and chrome commands.
+        # Hold the selection for the entire operation, never for a socket write.
+        with self.lock:
+            if self.stopping or page.client is not client or self.pages.get(key) is not page:
+                raise ConnectionError("superseded")
+            start = time.monotonic()
+            try:
+                meta, data = self.dispatch(page, key, q)
+            except (TypeError, ValueError, KeyError, AttributeError):
+                meta, data = {"refused": "request"}, b""
+            except BrowserError as exc:
+                reason = (
+                    "changed"
+                    if exc.args[0] in ("changed", "no such window", "no such frame")
+                    else "render"
+                )
+                meta, data = {"refused": reason}, b""
+            meta.update(
+                loginScope=page.scope,
+                newTabScope=self.scope,
+                ms=round((time.monotonic() - start) * 1000, 1),
+            )
+            return meta, data
+
+    def dispatch(self, page, key, q):
+        op = q["op"]
+        if op == "profile":
+            if q["scope"] not in ("thread", "shared"):
+                raise ValueError()
+            tmp = self.preference.with_suffix(".tmp")
+            tmp.write_text(q["scope"])
+            tmp.replace(self.preference)
+            self.scope = q["scope"]
+            return {}, b""
+        if op == "close":
+            if page.handle:
+                select(self.browser, page.handle)
+                self.browser.driver("WebDriver:CloseWindow")
+                select(self.browser, self.start)
+            del self.pages[key]
+            return {"closed": True}, b""
+        if op not in ("inspect", "snapshot"):
+            metadata_only = q.get("metadataOnly") is True
+            viewport_only = q.get("viewportOnly") is True
+            q = command(q)
+            if viewport_only and op in ("attach", "sync"):
+                q["viewportOnly"] = True
+            if metadata_only and op in ("go", "point", "key", "sync"):
+                q["metadataOnly"] = True
+        if op == "sample":
+            raise ValueError()
+        if not page.handle:
+            if op == "inspect":
+                return dict(
+                    rev=0, url="", title="", y=0, height=HEIGHT, text="", controls=[], loading=False
+                ), b""
+            if op == "attach":
+                return {"empty": True}, b""
+            if op != "go":
+                return {"refused": "expired"}, b""
+            page.handle = open_tab(self.browser, key[:2], page.scope)
+            page.tab = Tab(self.browser, self.encoder)
+        else:
+            select(self.browser, page.handle)
+        if op == "go":
+            q["thread"] = True
+        if op in ("go", "attach"):
+            page.jxl = q["jxl"]
+        self.encoder.jxl = page.jxl
+        try:
+            if op in ("inspect", "snapshot"):
+                return page.inspect(op == "snapshot")
+            return page.tab.request(q)
+        finally:
+            page.used = time.monotonic()
+            if (self.browser.scratch / "frame.bgra").exists():
+                self.scratch_at = page.used
+
+
+class Client(socketserver.StreamRequestHandler):
+    def receive(self):
+        line = self.rfile.readline(MAX_COMMAND + 1)
+        if len(line) > MAX_COMMAND or not line.endswith(b"\n"):
+            raise ConnectionError("invalid command")
+        value = json.loads(line)
+        if not isinstance(value, dict):
+            raise ValueError()
+        return value
+
+    def handle(self):
+        try:
+            binding = self.receive()
+            key = tuple(binding[k] for k in ("environment", "thread", "tab"))
+            if binding["op"] != "bind" or not all(
+                isinstance(k, str) and 0 < len(k) <= 512 for k in key
+            ):
+                return
+            page = self.server.bind(key, self)
+            try:
+                while True:
+                    meta, data = self.server.exchange(page, key, self, self.receive())
+                    send(self.wfile, meta, data)
+                    del data
+                    if meta.get("closed"):
+                        return
+            finally:
+                self.server.disconnect(page, self)
+        except (OSError, KeyError, ValueError, RecursionError):
+            return
+
+
+@contextlib.contextmanager
+def serve(state, binary):
+    state = state.absolute()
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if state.is_symlink() or state.stat().st_uid != os.getuid() or state.stat().st_mode & 0o077:
+        raise PermissionError("use a dedicated owner-only state directory")
+    with (state / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with firefox(binary, state=state) as browser, Home(state, browser) as home:
+            try:
+                yield home
+            finally:
+                with home.lock:
+                    home.stopping = True
+                    Path(home.server_address).unlink(missing_ok=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--firefox", default="firefox")
+    parser.add_argument("--state", required=True, type=Path)
+    args = parser.parse_args()
+
+    def stop(*_):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, stop)
+    with serve(args.state, args.firefox) as server:
+        print("Gecko ready", flush=True)
+        with contextlib.suppress(KeyboardInterrupt):
+            server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

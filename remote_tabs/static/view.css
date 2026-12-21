@@ -508,6 +508,9 @@ footer {
   }
 }
 
+[data-watch] #view {
+  overflow: hidden;
+}
 [data-thread] main {
   width: min(100vw, calc((100dvh - 76px) * 1.6));
 }

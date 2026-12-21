@@ -132,7 +132,7 @@ class Encoder:
             return self.output[offset:end]
         return self.rows[offset:end]
 
-    def patches(self, data, base=None, *, offset=0):
+    def patches(self, data, base=None, *, offset=0, single_png=False):
         h, rest = divmod(len(data), self.width * 4)
         if rest or not 1 <= h <= self.height or (base is not None and len(base) != len(data)):
             raise ValueError("invalid frame size")
@@ -153,7 +153,7 @@ class Encoder:
             elif sum(c.area() for c in cells) < self.width * h * 0.72:
                 mask = base
         # Split a large first paint so it can also decode in parallel.
-        if base is None and h >= 256 and self.width * h >= 1_000_000:
+        if not single_png and base is None and h >= 256 and self.width * h >= 1_000_000:
             middle = h // 2
             rects = [Rect(0, 0, self.width, middle), Rect(0, middle, self.width, h - middle)]
 
@@ -171,7 +171,7 @@ class Encoder:
             start = worker * cap
             rows = c.byref(self.rows, worker * (len(self.rows) // 2))
             args = (self.width, h, r, rows, c.byref(self.output, start), cap)
-            if self.jxl and self.photo and mask is None and r.area() >= 65536:
+            if not single_png and self.jxl and self.photo and mask is None and r.area() >= 65536:
                 n = self.photo(data, *args)
                 if n:
                     return self.output[start : start + n]

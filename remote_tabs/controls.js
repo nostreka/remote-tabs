@@ -117,6 +117,7 @@ function status() {
   return {
     rev: revision(),
     url: location.href,
+    title: document.title.slice(0, 512),
     height,
     y: scrollY,
     locked: !!locked,
@@ -136,14 +137,19 @@ function field(bind) {
   const el = activeElement()
   if (!editable(el) || el.value.length > 16000) return null
   const previous = store.editing
+  // A search form may replace its focused input when autocomplete loads.
+  // Match its submission target and field, not just its screen position.
+  const search = el.type === 'search' && el.name && el.form
+    ? JSON.stringify([el.form.action, el.form.method, el.name, el.getAttribute('aria-label'), el.placeholder])
+    : null
   const box = rect(el.getBoundingClientRect())
   if (!box[2] || !box[3]) return null
   // Search widgets sometimes replace the field when the suggestion bundle arrives.
   if (
     !bind &&
-    !store.thread &&
     previous &&
     previous.el !== el &&
+    (!store.thread || (search && search === previous.search && !previous.el.isConnected)) &&
     (!previous.el.isConnected || !previous.el.getClientRects().length) &&
     el.type === previous.type &&
     el.value === previous.value &&
@@ -154,7 +160,7 @@ function field(bind) {
     store.ids.get(el).id = previous.id
   }
   const id = identity(el)
-  store.editing = { el, id, type: el.type, box, value: el.value }
+  store.editing = { el, id, type: el.type, box, value: el.value, search }
   const style = getComputedStyle(el)
   const focus = {
     id,

@@ -39,6 +39,8 @@ def command(d):
     if type(d) is not dict:
         raise ValueError()
     op = d["op"]
+    if op == "attach":
+        return dict(op=op, jxl=d.get("jxl") is True)
     if op in ("go", "sample"):
         q = dict(op=op, jxl=d.get("jxl") is True)
         if op == "go":
