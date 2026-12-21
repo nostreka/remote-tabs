@@ -55,9 +55,36 @@ function underlay(nodes) {
   return images
 }
 
+// A snapshot crosses process boundaries. A banner can move a link after
+// measurement, even when neither the scroll offset nor page height changes.
+// Check just the rectangles that contributed to local interaction, so an
+// unrelated animation or caret blink never forces a second capture.
+function movedTargets() {
+  const targets = store.targets
+  store.targets = null
+  if (!targets) return false
+  for (const [node, before] of targets) {
+    const after = node.getClientRects()
+    if (before.length !== after.length) return true
+    for (let i = 0; i < before.length; i++) {
+      const a = before[i],
+        b = after[i]
+      if (
+        Math.abs(a.x - b.x) > 1 ||
+        Math.abs(a.y - b.y) > 1 ||
+        Math.abs(a.width - b.width) > 1 ||
+        Math.abs(a.height - b.height) > 1
+      )
+        return true
+    }
+  }
+  return false
+}
+
 // Geometry is a prediction for local cursor feedback. Only interact() authorizes clicks.
 function map(q) {
   const state = status()
+  if (!q.ahead || !store.targets) store.targets = []
   const origin = q.top ?? state.y
   const screen = q.top == null
   const delta = origin - state.y
@@ -168,7 +195,9 @@ function map(q) {
     seen.add(node)
     const clip = clips.get(parent(node)) || page
     const entries = target.matches(selector) ? boxes : fallback
-    for (const r of node.getClientRects()) {
+    const rects = node.getClientRects()
+    const previous = entries.length
+    for (const r of rects) {
       if (emitted.size >= 1500) break
       const l = Math.max(clip[0], edge(r.left)),
         t = Math.max(clip[1], edge(r.top))
@@ -200,6 +229,7 @@ function map(q) {
       const kind = editable(target) ? (multiline(target) ? 2 : 1) : 0
       entries.push([id, l, t - delta, right - l, bottom - t, kind, panel])
     }
+    if (entries.length > previous) store.targets.push([node, rects])
   }
 
   for (const node of nodes) {

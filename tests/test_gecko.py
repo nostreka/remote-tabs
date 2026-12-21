@@ -5,6 +5,7 @@ import io
 import os
 import time
 import unittest
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -81,6 +82,28 @@ class Interaction(unittest.TestCase):
         left, width = next((b[1], b[3]) for b in boxes if b[0] == target)
         self.assertTrue(540 < left <= 541)
         self.assertTrue(580 < left + width <= 581)
+
+    def test_link_moves_during_capture(self):
+        """A reflow between measurement and capture must move the hit box with the image."""
+        self.browser.content("""
+            const link = document.createElement('a')
+            link.id = 'moving'
+            link.href = '#moving'
+            link.style = 'position:absolute;left:540px;top:340px;width:160px;height:60px;z-index:99'
+            document.body.append(link)
+        """)
+        image = self.tab.gecko.image
+
+        def move(*args, **kwargs):
+            self.browser.content("document.getElementById('moving').style.left = '845px'")
+            return image(*args, **kwargs)
+
+        with patch.object(self.tab.gecko, "image", side_effect=move) as snapshot:
+            scene = self.send("sync", force=True)
+        self.assertEqual(snapshot.call_count, 2)
+        link = self.send("hover", x=860, v=360)["hit"]["id"]
+        self.assertEqual(self.target(860, 360, scene), link)
+        self.assertTrue(all(b[1] == 845 for b in scene["boxes"] if b[0] == link))
 
     def test_text_focus(self):
         """Unicode editing and selection must reach the intended control and stop when it loses focus."""

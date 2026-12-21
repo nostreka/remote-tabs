@@ -377,6 +377,7 @@ function run(q) {
   root = document.scrollingElement || document.documentElement
   if (!root || (!document.body && document.readyState === 'loading')) return null
   if (q.op === 'state') return status()
+  if (q.op === 'verify') return { ...status(), moved: movedTargets() }
   if (q.op === 'map') return map(q)
   return interact(q)
 }

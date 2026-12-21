@@ -178,17 +178,20 @@ class Tab:
         return self.band if outside(self.state["boxes"]) == outside(meta["boxes"]) else None
 
     def viewport(self, q, *, reset=False):
+        allow_extra = True
+        refresh_top = False
         for attempt in range(2):
-            meta = self.inspect("map", previous=0 if reset else self.rev)
+            meta = self.inspect("map", previous=0 if reset or refresh_top else self.rev)
             rev, y = meta["rev"], meta["y"]
             reset = reset or rev != self.rev
+            refresh_top = not y and (reset or refresh_top or 0 in meta["stale"])
             band = self.animation_band(q, meta) if not (attempt or reset) else None
             top, h = band or (0, HEIGHT)
             extra = None
             # At the origin one document snapshot can also cover the next screen.
             # Share its capture cost and avoid a round trip on the first scroll.
-            if not attempt and reset and not y and not meta["locked"] and meta["height"] > HEIGHT:
-                extra = self.inspect("map", top=HEIGHT)
+            if allow_extra and reset and not y and not meta["locked"] and meta["height"] > HEIGHT:
+                extra = self.inspect("map", top=HEIGHT, ahead=True)
                 if extra["rev"] != rev or extra["height"] <= HEIGHT:
                     extra = None
                 else:
@@ -197,10 +200,16 @@ class Tab:
                 raw = self.gecko.image(rev, top, h, viewport=not extra)
             except BrowserError as exc:
                 if exc.args[0] in ("changed", "capture") and not attempt:
+                    allow_extra = False
                     continue
                 raise
-            after = self.inspect()
+            after = self.inspect("verify")
             if after["rev"] != rev or after["y"] != y:
+                continue
+            # One retry is enough for a layout shift. Carousels can move
+            # continuously, so send the second frame and check again on poll.
+            moved = after["moved"] or after["locked"] != meta["locked"] or after["height"] < h
+            if moved and not attempt:
                 continue
             if reset:
                 self.clear()
@@ -209,7 +218,7 @@ class Tab:
                 raw, ahead = raw[:split], raw[split:]
             base, source = self.reference(q, y)
             shift = 0
-            self.partial = bool(band)
+            self.partial = bool(band) or moved
             if band:
                 a = top * DPR * ROW
                 b = a + len(raw)
@@ -248,7 +257,7 @@ class Tab:
                     return {back:!!back,forward:w.gBrowser.canGoForward}
                 """)
                 )
-            if y == 0 and (reset or 0 in meta["stale"]):
+            if refresh_top:
                 answer.update(strip=self.remember(0, raw, meta["height"]))
             if extra:
                 ahead_patches, payload = self.encode.patches(ahead, offset=HEIGHT * DPR)
@@ -270,13 +279,19 @@ class Tab:
         # while it is happening. Never move a newer viewport for an old strip.
         if "follow" in q and q["frame"] == self.frame:
             self.gecko.run("scroll", rev=self.rev, y=q["follow"], immediate=True)
-        meta = self.inspect("map", top=top)
-        if meta["rev"] != self.rev:
-            return {"refused": "changed"}, b""
-        h = min(HEIGHT, meta["height"] - top)
-        if h <= 0:
-            return {"refused": "range"}, b""
-        raw = self.gecko.image(self.rev, top, h, viewport=False)
+        for _ in range(2):
+            meta = self.inspect("map", top=top)
+            if meta["rev"] != self.rev:
+                return {"refused": "changed"}, b""
+            h = min(HEIGHT, meta["height"] - top)
+            if h <= 0:
+                return {"refused": "range"}, b""
+            raw = self.gecko.image(self.rev, top, h, viewport=False)
+            after = self.inspect("verify")
+            if after["rev"] != self.rev:
+                return {"refused": "changed"}, b""
+            if not after["moved"] and h == min(HEIGHT, after["height"] - top):
+                break
         # A late image or banner invalidates the region, but often changes
         # only a small fraction of its pixels. Use the exact acknowledged
         # strip as a base, including its length on a growing or shrinking page.
