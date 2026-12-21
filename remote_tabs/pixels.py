@@ -7,6 +7,12 @@ import struct
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import NamedTuple
+
+
+class Block(NamedTuple):
+    data: bytes
+    planar: bool
 
 
 class Rect(c.Structure):
@@ -69,8 +75,12 @@ class Encoder:
             c.c_size_t,
         ]
         self.lib.encode.restype = c.c_size_t
+        self.lib.separate.argtypes = [c.c_void_p, c.c_void_p, c.c_size_t]
+        self.lib.combine.argtypes = [*self.lib.separate.argtypes, c.c_size_t, c.c_size_t]
+        self.lib.separate.restype = c.c_int
+        self.lib.combine.restype = None
         self.lz4 = c.CDLL("liblz4.so.1")
-        block_args = [c.c_char_p, c.c_void_p, c.c_int, c.c_int]
+        block_args = [c.c_void_p, c.c_void_p, c.c_int, c.c_int]
         self.lz4.LZ4_compress_fast.argtypes = [*block_args, c.c_int]
         self.lz4.LZ4_decompress_safe.argtypes = block_args
         self.worker = ThreadPoolExecutor(max_workers=1)
@@ -87,16 +97,27 @@ class Encoder:
     def pack(self, raw):
         # The network PNG is optimized for bandwidth. Here we want a fast,
         # bounded, private reference cache, using the same two work buffers.
-        n = self.lz4.LZ4_compress_fast(raw, self.output, len(raw), len(self.output), 3)
+        if not raw or len(raw) > self.width * self.height * 4 or len(raw) % 4:
+            raise ValueError("invalid strip size")
+        planar = bool(self.lib.separate(raw, self.rows, len(raw) // 4))
+        source = self.rows if planar else raw
+        n = self.lz4.LZ4_compress_fast(source, self.output, len(raw), len(self.output), 3)
         if n <= 0:
             raise RuntimeError("could not cache strip")
-        return self.output[:n]
+        return Block(self.output[:n], planar)
 
     def unpack(self, block, offset, count):
-        n = self.lz4.LZ4_decompress_safe(block, self.rows, len(block), len(self.rows))
-        if n <= 0:
+        n = self.lz4.LZ4_decompress_safe(block.data, self.rows, len(block.data), len(self.rows))
+        if n <= 0 or n % 4:
             raise RuntimeError("invalid strip")
-        return self.rows[offset : min(n, offset + count)]
+        end = min(n, offset + count)
+        if offset < 0 or end <= offset:
+            return b""
+        if block.planar:
+            # Only restore rows needed for the current viewport.
+            self.lib.combine(self.rows, self.output, n // 4, offset // 4, (end + 3) // 4)
+            return self.output[offset:end]
+        return self.rows[offset:end]
 
     def patches(self, data, base=None, *, offset=0):
         h, rest = divmod(len(data), self.width * 4)

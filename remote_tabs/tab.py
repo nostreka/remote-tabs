@@ -9,7 +9,7 @@ from typing import NamedTuple
 
 from .browser import BrowserError
 from .gecko import Gecko
-from .pixels import Encoder
+from .pixels import Block, Encoder
 from .protocol import DPR, HEIGHT, NAVIGATION, WIDTH, address
 
 ROW = WIDTH * DPR * 4
@@ -18,7 +18,7 @@ MAX_STRIP_BYTES = 24 * 1024 * 1024
 
 class Strip(NamedTuple):
     top: int
-    pixels: bytes
+    pixels: Block
     height: int
 
 
@@ -115,7 +115,7 @@ class Tab:
         self.strips[self.serial] = Strip(y, self.encode.pack(raw), height)
         while (
             len(self.strips) > 20
-            or sum(len(v.pixels) for v in self.strips.values()) > MAX_STRIP_BYTES
+            or sum(len(v.pixels.data) for v in self.strips.values()) > MAX_STRIP_BYTES
         ):
             del self.strips[next(iter(self.strips))]
         return self.serial

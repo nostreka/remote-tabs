@@ -10,6 +10,36 @@ typedef struct {
     int x, y, width, height;
 } Rect;
 
+// On photographs the colour channels often change together. Keep green
+// and two reversible differences in separate planes for LZ4. Text and flat
+// backgrounds already compress well and skip both transforms.
+int separate(const uint8_t *restrict bgra, uint8_t *restrict planes, size_t count) {
+    size_t detail = 0;
+    for (size_t i = 1; i < count; i += 1013)
+        detail += bgra[4*i+1] != bgra[4*i-3];
+    if (detail * 1013 * 8 < count) return 0;
+
+    for (size_t i = 0; i < count; i++) {
+        uint8_t g = bgra[4*i+1];
+        planes[i] = g;
+        planes[count+i] = bgra[4*i] - g;
+        planes[2*count+i] = bgra[4*i+2] - g;
+        planes[3*count+i] = bgra[4*i+3];
+    }
+    return 1;
+}
+
+void combine(const uint8_t *restrict planes, uint8_t *restrict bgra, size_t count,
+             size_t first, size_t end) {
+    for (size_t i = first; i < end; i++) {
+        uint8_t g = planes[i];
+        bgra[4*i] = planes[count+i] + g;
+        bgra[4*i+1] = g;
+        bgra[4*i+2] = planes[2*count+i] + g;
+        bgra[4*i+3] = planes[3*count+i];
+    }
+}
+
 // Compare 128px cells and return their exact dirty bounds, including partial edges.
 int changed(const uint8_t *pixels, const uint8_t *base, int width, int height,
             Rect *out, int capacity) {

@@ -44,6 +44,16 @@ class ImageTransport(unittest.TestCase):
             self.assertTrue(target.tobytes() == image.tobytes())
             raw = data
 
+    def test_cached_channels(self):
+        """Reusing a photograph or flat strip must preserve every channel at partial row boundaries."""
+        encoder = Encoder(1003, 83)
+        rng = random.Random(7)
+        for raw in (bytes(1003 * 81 * 4), rng.randbytes(1003 * 81 * 4)):
+            packed = encoder.pack(raw)
+            self.assertTrue(encoder.unpack(packed, 0, len(raw) + 1) == raw)
+            self.assertTrue(encoder.unpack(packed, 4013, 5506) == raw[4013:9519])
+            self.assertEqual(encoder.unpack(packed, len(raw), 1), b"")
+
     def test_scattered_changes(self):
         """Unchanged pixels must survive a transparent overlay spanning many distant widgets."""
         size = (1280, 1280)

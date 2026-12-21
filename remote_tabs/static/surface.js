@@ -186,9 +186,12 @@ export class Surface {
     }
   }
   stripBase(top) {
-    // Limit the number of decodes after a long scroll back to an old strip.
+    // A single photo update can contain 24 small patches. Bound the total
+    // pixels to decode on return as well as the number of image decoders.
     const saved = this.archive.get(top)
-    if (saved && saved.id === this.strips.get(top)?.id && saved.parts.length <= 12) return saved.id
+    if (!saved || saved.id !== this.strips.get(top)?.id || saved.parts.length > 32) return
+    const pixels = saved.parts.reduce((n, p) => n + (p.blob ? p.w * p.h : 0), 0)
+    if (pixels <= 2 * W * H * D * D) return saved.id
   }
   remember(top, id, images, boxes, parts, base) {
     const previous = this.strips.get(top)
