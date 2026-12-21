@@ -21,10 +21,11 @@ const jxl = (async () => {
 
 const view = crypto.randomUUID()
 const decoder = new TextDecoder()
+// Gecko can interrupt JSON or Blob construction during pagehide when
+// the tab closes. Prepare the payload while the document is active.
+const closeBody = new Blob([JSON.stringify({ view })], { type: 'application/json' })
 window.addEventListener('pagehide', e => {
-  if (!e.persisted) {
-    navigator.sendBeacon('/close', new Blob([JSON.stringify({ view })], { type: 'application/json' }))
-  }
+  if (!e.persisted) navigator.sendBeacon('/close', closeBody)
 })
 export const simulatedRTT = 120
 const delay = () => new Promise(resolve => setTimeout(resolve, simulatedRTT / 2))

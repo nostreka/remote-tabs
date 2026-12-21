@@ -17,6 +17,7 @@ class Viewer(unittest.TestCase):
         binary = os.environ.get("FIREFOX", "firefox")
         cmd = [sys.executable, "-m", "remote_tabs.host", "--firefox", binary]
         server = self.enterContext(LocalServer(0, lambda: child(cmd), 60))
+        self.bridge = server.bridge
         threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
         self.addCleanup(server.shutdown)
 
@@ -146,3 +147,10 @@ class Viewer(unittest.TestCase):
             "this.el('edit')?.tagName === 'TEXTAREA' && this.el('edit').classList.contains('confirmed')"
         )
         self.assertEqual(viewer.content("return this.el('edit').value"), "Błatnia")
+
+    def test_release(self):
+        """Leaving the viewer must release the host before the idle timeout."""
+        released = threading.Event()
+        self.bridge.session.callback(released.set)
+        self.viewer.navigate("go", "about:blank")
+        self.assertTrue(released.wait(3), "Viewer did not release its session")
