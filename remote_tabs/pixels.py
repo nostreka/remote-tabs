@@ -78,7 +78,11 @@ class Encoder:
         self.width = width
         self.height = height
         self.rects = (Rect * (((width + 127) // 128) * ((height + 127) // 128)))()
-        self.rows = workspace((width * 4 + 1) * height)
+        self.reset_buffers()
+
+    def reset_buffers(self):
+        # Dropping the old mappings returns dirty pages immediately on idle.
+        self.rows = workspace((self.width * 4 + 1) * self.height)
         self.output = workspace(len(self.rows) + len(self.rows) // 100 + 4096)
 
     def pack(self, raw):

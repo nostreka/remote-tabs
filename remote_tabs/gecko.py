@@ -31,7 +31,13 @@ class Gecko:
         return json.loads(reply)
 
     def active(self, visible):
-        self.b.chrome("w.gBrowser.selectedBrowser.docShellIsActive = arguments[0]", visible)
+        self.b.chrome(
+            """w.gBrowser.selectedBrowser.docShellIsActive = arguments[0]
+            if (!arguments[0]) this.bytes = null""",
+            visible,
+        )
+        if not visible:
+            self.raw.unlink(missing_ok=True)
 
     def image(self, rev, top=0, height=HEIGHT, *, viewport=True):
         result = self.b.chrome(

@@ -646,10 +646,17 @@ view.addEventListener('keydown', e => {
     hint.hidden = true
   }
 })
+let trimTimer
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) {
+  clearTimeout(trimTimer)
+  if (document.hidden) {
+    trimTimer = setTimeout(() => surface.trim(), 3000)
+  } else {
     activity()
-    schedule()
+    if (valid()) {
+      for (const top of surface.wanted(true)) if (surface.archive.has(top)) prefetch(top)
+      askFrame()
+    }
   }
 })
 $('address').onsubmit = e => {

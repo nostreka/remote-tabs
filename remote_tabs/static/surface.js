@@ -150,6 +150,17 @@ export class Surface {
     // images in lazy-loaded cards must not outrank missing page regions.
     return near.filter(top => this.strips.get(top)?.stale)
   }
+  // Keep the viewport and a small margin ready for a gesture on the first
+  // frame after returning to this tab. The rest can come from the PNG cache.
+  trim() {
+    const y = this.y
+    for (const [top, strip] of this.strips) {
+      if (top + H > y - 192 && top < y + H + 192) continue
+      if (this.archive.get(top)?.id !== strip.id) continue
+      dispose(strip.canvas)
+      this.strips.delete(top)
+    }
+  }
   // Keep the last few full PNGs even after releasing their Retina canvases.
   // A direction change can then reuse pixels without another round trip.
   async recall(top) {

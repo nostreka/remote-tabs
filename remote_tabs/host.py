@@ -20,16 +20,14 @@ def serve(tab, source, sink):
     while True:
         inactive = tab.rev and not channel.poll(8000)
         if inactive:
-            tab.gecko.active(False)
+            tab.active(False)
         line = source.readline(MAX_COMMAND + 1)
         if len(line) > MAX_COMMAND or not line.endswith(b"\n"):
             return
         start = time.monotonic()
         try:
             if inactive:
-                tab.gecko.active(True)
-                tab.state["paint"] = -1
-                tab.band = None
+                tab.active(True)
             q = command(json.loads(line))
             meta, pixels = tab.request(q)
         except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
@@ -44,6 +42,7 @@ def serve(tab, source, sink):
         meta["ms"] = round(1000 * (time.monotonic() - start), 1)
         sink.write(packet(meta, pixels))
         sink.flush()
+        del pixels, meta, line
 
 
 def main():

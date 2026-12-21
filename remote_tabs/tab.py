@@ -82,6 +82,14 @@ class Tab:
         self.full_at = 0.0
         self.partial = False
 
+    def active(self, visible):
+        self.gecko.active(visible)
+        if not visible:
+            self.encode.reset_buffers()
+        else:
+            self.state["paint"] = -1
+            self.band = None
+
     def inspect(self, op="state", **args):
         # A redirect can briefly leave Marionette between two documents.
         # Only inspection may be retried, never a click or an edit.
