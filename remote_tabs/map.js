@@ -111,6 +111,8 @@ function map(q) {
   const emitted = new Set(),
     through = new Set(),
     clips = new Map()
+  const controls = screen && q.thread ? new Map() : null
+  if (screen) store.thread = !!q.thread
   const page = [0, delta, innerWidth, delta + innerHeight]
   const fallback = [],
     fixedNodes = []
@@ -241,6 +243,14 @@ function map(q) {
       }
       const kind = editable(target) ? (multiline(target) ? 2 : 1) : 0
       entries.push([id, l, t - delta, right - l, bottom - t, kind, panel])
+      if (controls && !controls.has(id) && controls.size < 130) {
+        const x = Math.floor((l + right) / 2),
+          v = Math.floor((t + bottom) / 2)
+        if (match(x, v)) {
+          const item = projectedControl(target, id, x, v)
+          if (item) controls.set(id, item)
+        }
+      }
     }
     if (entries.length > previous) store.targets.push([node, rects])
   }
@@ -296,6 +306,10 @@ function map(q) {
     if (el !== target) emit(el, target, panel)
   }
   boxes.push(...fallback)
+  if (controls) {
+    state.controls = Array.from(controls.values()).sort((a, b) => a.v - b.v || a.x - b.x)
+    state.text = viewportText(nodes)
+  }
   if (screen) {
     store.fixed = fixedNodes
     // A late banner or font swap can invalidate prefetched strips even if

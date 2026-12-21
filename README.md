@@ -30,6 +30,28 @@ python3 -m remote_tabs.viewer -- python3 -m remote_tabs.host --firefox /opt/fire
 
 Open [localhost:57119](http://localhost:57119/) in a regular tab. It starts with a Polish Wikipedia article. You can also start on [Onet](http://localhost:57119/#onet), [MDN](http://localhost:57119/#mdn) or the [offline fixture](http://localhost:57119/#sample). The footer shows the remote browser version and platform. Use `--port` and `--idle` before `--` to change the viewer port and session idle timeout in seconds. Stop the viewer with Ctrl+C.
 
+## Open one tab in a thread
+
+Use the working environment's own loopback port. Start a separate viewer per thread from the repository root, with the same revision on the Linux host. An ephemeral port keeps the demo undisturbed.
+
+```sh
+python3 -m remote_tabs.viewer --thread --port 0 -- python3 -m remote_tabs.host --firefox /opt/firefox/firefox
+```
+
+For a separate Linux host, keep the viewer in the working environment and replace the command after `--` with the SSH command above. To open a public HTTPS page immediately, add `--url-stdin` before `--` and supply one URL line on standard input. This keeps the destination out of process arguments and the preview URL. The viewer serves it to the local page, where it is visible in the address bar and shared snapshots. Never supply credentials or private URLs.
+
+Use `preview_open` in the same thread with the printed port substituted for `57120` below. Keep the existing browser grant and the same preview tab for both participants. A second viewer session would replace the first.
+
+```json
+{"target":{"kind":"environment-port","protocol":"http","port":57120,"path":"/"},"reuseExistingTab":false}
+```
+
+Without an initial URL the host starts only after someone submits **Adres strony HTTPS**. The thread viewer ignores shortcuts and fragments. The owner can scroll, select, copy, paste, use Find and navigate as in the demo. The canvas fits the available width with the same 1280 × 800 remote viewport and local scaling.
+
+With the owner's existing permission, use `preview_snapshot` for text and controls, then `preview_act` with the returned `aria-ref`. Use **Przewiń w dół** or **Przewiń w górę** to move the inner scroller. To type, click **Edytuj: …**, wait for **Tekst w zdalnym polu**, then take a fresh snapshot and type into that editor. Enter works in ordinary single-line fields. Check the next snapshot for the result. If the target changed or focus was lost, inspect again before acting. A successful local click alone does not confirm a remote action.
+
+Only this mode sends a bounded text sample and up to 130 named controls from the current viewport. Overlapping, partially clipped, unlabeled, embedded or custom controls and complex text may be missing. The projection uses the same checked clicks and editor as the canvas. It adds no script execution interface, profile sharing or new listener. Stop the viewer with Ctrl+C after closing the preview.
+
 ## Try it
 
 - Scroll the article quickly, reverse direction and follow a link. Use the viewer’s back button to return. Home and End jump to the beginning and end of the document.
@@ -53,7 +75,7 @@ Open [localhost:57119](http://localhost:57119/) in a regular tab. It starts with
 
 ## Boundaries
 
-The viewer binds to IPv4 loopback and checks Host and Origin. The host speaks a framed protocol over trusted standard input and output. Use SSH between machines. A new viewer takes over the single session. Closing the page requests shutdown, with a ten-minute idle timeout by default. The profile, downloads and capture files are temporary.
+The viewer binds to IPv4 loopback and checks Host and Origin. The host speaks a framed protocol over trusted standard input and output. Use SSH between machines. A new viewer takes over the single session. Closing the page requests shutdown. An attached thread viewer checks in every two minutes to keep the live tab between turns without requesting frames. After ten minutes without requests or check-ins the host releases the browser by default. The profile, downloads and capture files are temporary.
 
 Use an isolated, trusted host. The browser has a private profile and a filtering proxy for public HTTPS destinations on port 443. These controls do not replace OS isolation or a network policy. Marionette runs with privileged system access inside this disposable browser. Never point it at a personal profile or expose the viewer or control channel to a network.
 

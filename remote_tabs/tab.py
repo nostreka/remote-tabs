@@ -77,6 +77,7 @@ class Tab:
         self.gecko = Gecko(browser)
         self.encode = Encoder(WIDTH * DPR, HEIGHT * DPR)
         self.serial = 0
+        self.thread = False
         self.clear()
 
     def clear(self):
@@ -193,7 +194,9 @@ class Tab:
         allow_extra = True
         refresh_top = False
         for attempt in range(2):
-            meta = self.inspect("map", previous=0 if reset or refresh_top else self.rev)
+            meta = self.inspect(
+                "map", previous=0 if reset or refresh_top else self.rev, thread=self.thread
+            )
             rev, y = meta["rev"], meta["y"]
             reset = reset or rev != self.rev
             refresh_top = not y and (reset or refresh_top or 0 in meta["stale"])
@@ -351,6 +354,7 @@ class Tab:
         if op in NAVIGATION:
             if op in ("go", "sample"):
                 self.encode.jxl = q.get("jxl", False)
+                self.thread = q.get("thread", False)
             try:
                 self.b.navigate(
                     "go" if op == "sample" else op, sample() if op == "sample" else q.get("url")

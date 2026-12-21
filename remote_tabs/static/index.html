@@ -76,6 +76,7 @@
             <div id="pins"></div>
             <svg id="range" aria-hidden="true"><path id="drag" /></svg>
             <div id="hint" hidden></div>
+            <section id="projection" aria-label="Treść zdalnej karty" hidden></section>
           </div>
         </div>
         <section id="find" aria-label="Wyszukiwanie w treści strony" hidden>
@@ -110,6 +111,14 @@
         <span id="status" role="status"></span>
         <span id="privacy">Sesja testowa · bez logowania i danych prywatnych</span>
         <span id="meter" title="Czas odpowiedzi i rozmiar ostatniej aktualizacji obrazu"></span>
+        <div id="pages" hidden>
+          <button id="up" aria-label="Przewiń w górę" title="Przewiń w górę">
+            <svg viewBox="0 0 24 24"><path d="m6 15 6-6 6 6" /></svg>
+          </button>
+          <button id="down" aria-label="Przewiń w dół" title="Przewiń w dół">
+            <svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></svg>
+          </button>
+        </div>
       </footer>
     </main>
   </body>

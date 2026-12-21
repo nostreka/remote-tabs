@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-// Geometry only for previews and searches. Return text exclusively on a
-// completed selection, never an editor value or a document transcript.
+// Previews and searches are geometry only. Thread mode separately projects
+// a bounded reading sample from the current viewport, never form values.
 function readable(node) {
   const el = node?.parentElement
   return (
@@ -10,6 +10,81 @@ function readable(node) {
     !el.closest('input,textarea,select,button,[contenteditable]') &&
     getComputedStyle(el).userSelect !== 'none'
   )
+}
+
+function exposed(el) {
+  return (
+    !el.closest('[hidden],[inert],[aria-hidden=true],[contenteditable]') &&
+    el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
+  )
+}
+
+function projectedControl(el, id, x, v) {
+  if (!exposed(el) || protectedField(at(x, v))) return null
+  const field = editable(el)
+  const link = el.matches('a[href],[role=link]')
+  const label = el.labels?.[0]
+  // A label or clickable container may wrap other form controls. Don't
+  // include their contents, even when the wrapper itself is readable.
+  const caption = node => {
+    if (!node || node.matches('input,textarea,select') || node.querySelector('textarea,[contenteditable]'))
+      return ''
+    return node.innerText
+  }
+  const name = (
+    el.getAttribute('aria-label') ||
+    (label && exposed(label) && caption(label)) ||
+    el.getAttribute('placeholder') ||
+    caption(el) ||
+    el.getAttribute('title') ||
+    el.querySelector('img[alt]')?.alt ||
+    ''
+  ).trim().replace(/\s+/g, ' ').slice(0, 160).toWellFormed()
+  if (!name) return null
+  return { id, x, v, name, link, field }
+}
+
+function viewportText(nodes) {
+  const seen = new Set()
+  const lines = []
+  const range = document.createRange()
+  let remaining = 12000
+  for (const node of nodes) {
+    if (remaining <= 0 || seen.size >= 3200) break
+    const el = node.nodeType === 1 ? node : node.parentElement
+    if (!el || seen.has(el)) continue
+    seen.add(el)
+    for (const child of el.childNodes) {
+      if (remaining <= 0) break
+      if (!readable(child) || !child.data.trim() || !exposed(el)) continue
+      range.selectNodeContents(child)
+      const rects = range.getClientRects()
+      for (const r of rects) {
+        if (remaining <= 0) break
+        const l = Math.max(0, r.left),
+          t = Math.max(0, r.top)
+        const right = Math.min(innerWidth, r.right),
+          bottom = Math.min(innerHeight, r.bottom)
+        const y = (t + bottom) / 2
+        if (right <= l || bottom <= t || at((l + right) / 2, y) !== el) continue
+        let part = child.data
+        if (rects.length > 1 || l !== r.left || right !== r.right) {
+          const a = document.caretPositionFromPoint(l + 0.1, y)
+          const b = document.caretPositionFromPoint(right - 0.1, y)
+          if (a?.offsetNode !== child || b?.offsetNode !== child) continue
+          part = part.substring(a.offset, b.offset)
+        }
+        const text = part.trim().slice(0, Math.min(remaining, 1000)).toWellFormed()
+        if (!text) continue
+        lines.push({ x: l, y: t, text })
+        remaining -= text.length + 1
+      }
+    }
+  }
+  return lines
+    .sort((a, b) => a.y - b.y || a.x - b.x)
+    .map(line => line.text)
+    .join(' ')
 }
 
 function caret(x, y) {
