@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from remote_tabs import browser, protocol, tab
+from remote_tabs import browser, protocol, service, tab
 from remote_tabs.home import serve
 
 
@@ -53,7 +53,7 @@ class HomeTest(unittest.TestCase):
                 lambda base, port: prefs(base, port) | {"network.proxy.no_proxies_on": "127.0.0.1"},
             )
         )
-        for module in (protocol, tab):
+        for module in (protocol, tab, service):
             self.enterContext(patch.object(module, "address", self.only_fixture))
 
     def only_fixture(self, url):
@@ -158,3 +158,76 @@ class HomeTest(unittest.TestCase):
                 image.verify()
             self.assertTrue(current("close")["closed"])
             self.assertTrue(connect("a", "1")("attach")["empty"])
+
+    def test_service(self):
+        """One broker must drive real tabs: containers per host and thread, agent input, owner takeover with pixels and close."""
+        with (
+            serve(self.state, os.getenv("FIREFOX", "firefox"), service=True) as home,
+            ExitStack() as stack,
+        ):
+            threading.Thread(target=home.serve_forever, args=(0.05,), daemon=True).start()
+            stack.callback(home.shutdown)
+            sock = stack.enter_context(socket.socket(socket.AF_UNIX))
+            sock.settimeout(30)
+            sock.connect(home.server_address)
+            source = stack.enter_context(sock.makefile("rb"))
+            ids = iter(range(1000))
+
+            def call(op, **params):
+                rid = next(ids)
+                sock.sendall(protocol.json_bytes(dict(params, id=rid, op=op)) + b"\n")
+                packet = protocol.read_reply(source)
+                end = 4 + int.from_bytes(packet[:4], "big")
+                self.data = packet[end:]
+                reply = json.loads(packet[4:end])
+                self.assertEqual(reply["id"], rid)
+                return reply
+
+            self.assertEqual(call("hello", protocol=1, role="broker")["lastId"], 0)
+
+            def agent(host, thread):
+                run = call("run", peer=host, environment="env", thread=thread, run="r")
+                who = dict(role="executor", peer=host, environment="env", thread=thread)
+                return dict(who, generation=run["generation"])
+
+            def command(who, tab, generation=None, **q):
+                return call("command", tab=tab, generation=generation, command=q, **{"as": who})
+
+            first = agent("host", "a")
+            opened = call("open", url=self.url, **{"as": first})
+            tab = opened["tab"]
+            self.assertEqual((opened["title"], opened["record"]["state"]), ("Fixture", "live"))
+            self.assertFalse(self.data)
+            scene = command(first, tab, op="inspect")
+            target = next(x for x in scene["controls"] if x["name"] == "Increment")
+            click = dict(op="point", rev=scene["rev"], y=scene["y"], frame=0, metadataOnly=True)
+            click.update({k: target[k] for k in ("x", "v", "id")})
+            self.assertEqual(command(first, tab, 1, **click)["outcome"], "done")
+            self.assertIn("Count 1", command(first, tab, op="inspect")["text"])
+
+            # The same thread shares its container; the same thread ID on another host does not.
+            blank = call("open", **{"as": first})
+            self.assertTrue(blank["empty"])
+            go = dict(op="go", url=self.url, metadataOnly=True)
+            self.assertEqual(command(first, blank["tab"], 1, **go)["title"], "Fixture")
+            self.assertIn("Count 1", command(first, blank["tab"], op="inspect")["text"])
+            other = agent("other-host", "a")
+            elsewhere = call("open", url=self.url, **{"as": other})["tab"]
+            self.assertIn("Count 0", command(other, elsewhere, op="inspect")["text"])
+            self.assertEqual(command(other, tab, op="inspect")["refused"], "expired")
+
+            owner = dict(role="owner", peer="phone")
+            self.assertEqual(
+                call("control", tab=tab, controller="owner", **{"as": owner})["record"][
+                    "generation"
+                ],
+                2,
+            )
+            self.assertEqual(command(first, tab, 1, **click)["refused"], "controller")
+            view = command(owner, tab, op="attach", viewportOnly=True)
+            self.assertTrue(view["reset"])
+            self.assertIn("Count 1", view["text"])
+            self.assertTrue(self.data)
+            self.assertTrue(call("close", tab=tab, generation=2, **{"as": owner})["closed"])
+            self.assertEqual(command(owner, tab, op="inspect")["refused"], "expired")
+            self.assertEqual(len(call("catalog")["catalog"]["tabs"]), 2)

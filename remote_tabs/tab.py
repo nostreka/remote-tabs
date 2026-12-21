@@ -78,6 +78,9 @@ class Tab:
         self.encode = encoder or Encoder(WIDTH * DPR, HEIGHT * DPR)
         self.serial = 0
         self.thread = False
+        # Whether the last request reached the document. A later failure or
+        # refusal then leaves its outcome unknown rather than refused.
+        self.acted = False
         self.clear()
 
     def clear(self):
@@ -304,6 +307,7 @@ class Tab:
         # Let IntersectionObserver and lazy-loaded images see a long gesture
         # while it is happening. Never move a newer viewport for an old strip.
         if "follow" in q and q["frame"] == self.frame:
+            self.acted = True
             self.gecko.run("scroll", rev=self.rev, y=q["follow"], immediate=True)
         for _ in range(2):
             meta = self.inspect("map", top=top)
@@ -356,6 +360,7 @@ class Tab:
 
     def request(self, q):
         op = q["op"]
+        self.acted = False
         if op == "attach":
             # The new viewer has no acknowledged pixels. Read the current
             # document without navigating, scrolling or replaying an action.
@@ -373,6 +378,7 @@ class Tab:
             if op in ("go", "sample"):
                 self.encode.jxl = q.get("jxl", False)
                 self.thread = q.get("thread", False)
+            self.acted = True
             try:
                 self.b.navigate(
                     "go" if op == "sample" else op, sample() if op == "sample" else q.get("url")
@@ -388,6 +394,7 @@ class Tab:
             if s["rev"] != self.rev:
                 return self.viewport(q, reset=True)
             if q["scroll"] and abs(s["y"] - q["y"]) > 0.25:
+                self.acted = True
                 self.gecko.run("scroll", rev=self.rev, y=q["y"])
             elif (
                 not q["force"]
@@ -417,6 +424,7 @@ class Tab:
                     return {"refused": "moved"}, b""
                 q = dict(q, y=pos["y"])
         result = self.gecko.run(**q)
+        self.acted = "refused" not in result
         if result.get("exited"):
             # Firefox sent focus into its own toolbar. The viewer takes over
             # at the boundary. Keep content ready for a later return.

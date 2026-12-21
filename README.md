@@ -44,6 +44,30 @@ The socket (`0600`) trusts the broker to authenticate callers, enforce control a
 
 By default each environment and thread pair gets a Firefox container. The owner can choose shared site storage for new tabs across threads. Changing this preference leaves open tabs in their original containers. The profile, persistent site data and preference survive a clean restart. Live documents, drafts and history survive a viewer disconnect while Firefox keeps running. After a short interruption the embedded viewer reconnects to the existing tab. It never replays input or navigation. Restarting Firefox does not reopen those tabs. Stop the host with Ctrl+C.
 
+## Browser service
+
+Add `--service` to serve one trusted Browser broker instead of per-tab connections. The broker authenticates peers, binds runs and fans out to viewers. The worker owns the live tab catalog, controllers, run fencing and a ledger of operation outcomes. All of them live in the worker process beside the Firefox handles, so a broker restart loses none of them. A restarted worker reports a new `worker` ID, and every earlier tab is gone. The state directory holds `.lock`, `gecko.sock`, the Firefox `profile` and `new-tabs`, which stores the default scope and its revision as JSON.
+
+```sh
+python3 -m remote_tabs.home --state "$HOME/.local/state/remote-tabs" --firefox /opt/firefox/firefox --service
+```
+
+Each request is one JSON line. Each gets exactly one reply frame: a big-endian `u32` with the length of the rest, a `u32` JSON length, the JSON with the request `id`, then any image data. Replies can arrive out of order. Firefox runs one operation at a time in request order. The first line selects the connection.
+
+- `{"op":"maintenance","action":"status|drain|release|shutdown","tabSet":"…"}` gets one reply `{liveTabs, pendingOpens, tabSet, draining}` and then the connection closes. `tabSet` is a digest of the live tab IDs. `drain` stops new opens only if no open is pending and either the worker is idle or `tabSet` still matches. Existing tabs keep working. `shutdown` replies, then quits Firefox cleanly.
+- `{"id":0,"op":"hello","protocol":1,"role":"broker"}` replaces the previous broker. That connection closes, its queued work is refused and every run binding ends. The reply follows any operation still running in Gecko. It includes `worker`, `lastId`, `settings`, `admission` and the `catalog`.
+
+After `hello`, every broker request `id` must be an integer greater than `lastId`, or it is refused as `sequence`. An optional `ref` names the originating request, and a repeated `ref` is refused as `duplicate` with the recorded outcome. The ledger holds the last 16,384 changes and never stores input or page content. Tab operations name a caller in `as`: `{"role":"executor","peer","environment","thread","generation"}` or `{"role":"owner","peer"}`.
+
+- `run {peer, environment, thread, run}` returns a fresh execution `generation`. `run: null` ends it, and `disconnect {peer}` ends all of that peer's runs. Their queued work is refused. The reply follows the operation already in Gecko.
+- `open {as, url}` reserves a UUID tab and freezes its storage partition before navigation. A tab opened without `url` stays blank until a `go`. Executors only.
+- `command {tab, as, generation, command}` runs one Gecko command from the protocol above, or `inspect` or `snapshot`. `inspect`, `snapshot`, `attach`, `sync` without `scroll` and `strip` without `follow` are reads. Any owner device and the executor of the tab's thread may read, but only the owner device holding a private tab can see it. Every other command needs the current controller `generation`, from the current controller.
+- `control {tab, as, controller, private, generation}` lets any owner device take over, optionally in private. Only the device holding the tab can hand it back to the thread. The change applies at once. The reply follows the operation already in Gecko. A disconnected owner keeps control.
+- `close {tab, as, generation}` is open to any owner device. An executor can close only while it controls the tab.
+- `settings {scope, revision}` is owner-only and conditional on the revision. `catalog` and `outcome {of | ref}` complete the set.
+
+A tab record holds its `tab`, host `peer`, `environment`, `thread`, storage `partition`, `controller`, `owner`, `private`, `generation`, `state`, `origin`, `title` and catalog `version`. It never holds a path or query. Refusals name the reason: `revoked`, `controller`, `private`, `stale`, `expired`, `empty`, `busy`, `updating`, `sequence`, `duplicate`, `request`, or a Gecko check. Changes also report `outcome`: `done`, `refused` or `unknown`. An unknown outcome means Firefox may have acted, and the worker never retries it.
+
 ## Open a standalone viewer in a thread
 
 Use the working environment's own loopback port. Start a separate viewer per thread from the repository root, with the same revision on the Linux host. An ephemeral port keeps the demo undisturbed.
