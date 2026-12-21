@@ -20,11 +20,15 @@ export class Editor {
     el.spellcheck = false
     el.remoteId = f.id
     el.confirmed = false
+    el.oncompositionstart = () => {
+      el.composing = true
+    }
     el.oninput = e => {
       el.dirty = true
       if (!e.isComposing && el.confirmed) this.send(this.edit(el))
     }
     el.oncompositionend = () => {
+      el.composing = false
       if (el.confirmed) this.send(this.edit(el))
     }
     el.onpaste = e => {
@@ -126,14 +130,35 @@ export class Editor {
     if (el.pending) commands.push(el.pending)
     return commands
   }
-  pasted(q, r) {
-    // A site may cancel a paste or transform its text. Respect its editor result.
-    const expected = q.value.slice(0, q.start) + q.text + q.value.slice(q.end)
-    if (this.el?.remoteId === q.id && this.el.value === expected && r.value !== expected) {
-      this.el.value = r.value
-      this.el.setSelectionRange(r.start, r.end)
-      this.report('Strona zmieniła wklejony tekst.')
+  update(id, result) {
+    const el = this.el
+    if (!el?.confirmed || el.remoteId !== id || el.composing || el.value === result.value) return
+    el.value = result.value
+    el.setSelectionRange(result.start, result.end)
+  }
+  pasted(q, r, queue) {
+    // A site may cancel a paste or transform its text. A queued edit is a
+    // full value, so blindly sending it would restore the rejected text.
+    const left = q.value.slice(0, q.start) + q.text
+    const right = q.value.slice(q.end)
+    if (r.value === left + right) return
+    let result = r
+    const next = queue[0]
+    if (next?.op === 'edit' && next.id === q.id) {
+      // Preserve typing at the paste caret, now relative to the site's value.
+      if (
+        next.value.startsWith(left) &&
+        next.value.endsWith(right) &&
+        next.value.length >= left.length + right.length
+      ) {
+        const extra = next.value.slice(left.length, next.value.length - right.length)
+        next.value = r.value.slice(0, r.start) + extra + r.value.slice(r.end)
+        next.start = next.end = r.start + extra.length
+        result = next
+      } else queue.shift()
     }
+    this.update(q.id, result)
+    this.report('Strona zmieniła wklejony tekst.')
   }
   position() {
     if (!this.el) return

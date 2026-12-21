@@ -255,7 +255,7 @@ function tabstop() {
   return { id: identity(el), space: !el.matches('a[href],[role="link"]') }
 }
 
-function key(q) {
+async function key(q) {
   const tab = q.key === 'Tab'
   if (q.id) {
     const current = field(false)
@@ -268,6 +268,8 @@ function key(q) {
     }
   } else if (!tab) return { refused: 'focus' }
   if (!dispatchKey(q.key, q.shift)) return { refused: 'focus' }
+  // Autocomplete widgets often update their input in a microtask.
+  if (q.key === 'ArrowDown' || q.key === 'ArrowUp') await settled()
   if (tab && !document.hasFocus()) return { exited: true }
   return { focus: field(true), tabstop: tabstop() }
 }

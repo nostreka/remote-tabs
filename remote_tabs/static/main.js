@@ -365,6 +365,9 @@ async function perform(q, foreground, draft) {
         editor.open(r.focus)
       }
       if (!r.frame) askFrame(60)
+    } else if (q.op === 'key' && (q.key === 'ArrowDown' || q.key === 'ArrowUp')) {
+      if (r.focus?.id === q.id && !queue.some(a => a.id === q.id)) editor.update(q.id, r.focus)
+      askFrame()
     } else if (q.op === 'key' && canFocus && !r.reset) {
       if (r.exited) (q.shift ? $('delay') : id).focus()
       else if (r.focus && q.key === 'Tab') editor.open(r.focus)
@@ -373,7 +376,7 @@ async function perform(q, foreground, draft) {
         highlight()
       }
     } else if (q.op === 'edit' || q.op === 'paste') {
-      if (q.op === 'paste') editor.pasted(q, r)
+      if (q.op === 'paste') editor.pasted(q, r, queue)
       askFrame(q.op === 'paste' ? 0 : 85)
     } else if (q.op === 'drag' && q.selectionId === selectionId) {
       selection = r.selection || ''
@@ -388,7 +391,7 @@ async function perform(q, foreground, draft) {
     }
     if (q.op === 'point' || q.op === 'key') {
       checkAt = Math.min(checkAt, now() + 90)
-      if (!r.reset && pointer) hoverSoon()
+      if (!r.reset && pointer && !editor.el) hoverSoon()
     }
   } catch (e) {
     if (!current()) return
