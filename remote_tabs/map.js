@@ -81,6 +81,18 @@ function movedTargets() {
   return false
 }
 
+// An offscreen photo can replace a complete placeholder without a paint
+// or a layout change. Keep no image bytes or URLs in the interaction map.
+function loadedPhoto(event) {
+  if (!event.isTrusted || event.target.localName !== 'img') return
+  for (const strip of store.strips.values()) {
+    if (!strip.loaded && strip.images.has(event.target)) {
+      strip.loaded = true
+      store.loads++
+    }
+  }
+}
+
 // Geometry is a prediction for local cursor feedback. Only interact() authorizes clicks.
 function map(q) {
   const state = status()
@@ -95,6 +107,7 @@ function map(q) {
     owners = new Map(),
     seen = new Set()
   const anchors = new Map()
+  const images = new WeakSet()
   const emitted = new Set(),
     through = new Set(),
     clips = new Map()
@@ -244,6 +257,12 @@ function map(q) {
       /^(a|p|img|h[1-6]|article|li|picture|section)$/.test(el.localName)
     ) {
       const r = el.getBoundingClientRect()
+      if (el.localName === 'img' && r.width >= 30 && r.height >= 12) {
+        images.add(el)
+        // Load does not cross a shadow boundary. The same listener on
+        // the same root is registered only once by the browser.
+        el.getRootNode().addEventListener('load', loadedPhoto, true)
+      }
       const band = Math.floor((r.top - delta) / 120)
       if (
         r.width >= 30 &&
@@ -257,7 +276,6 @@ function map(q) {
           y: round(r.top + state.y),
           x: round(r.x),
           width: round(r.width),
-          image: el.localName === 'img' && !el.complete,
         })
       }
     }
@@ -283,9 +301,8 @@ function map(q) {
     // A late banner or font swap can invalidate prefetched strips even if
     // the total page height stays constant. Keep only a handful of anchors.
     state.stale = []
-    for (const [top, records] of store.strips) {
-      let moved = 0,
-        loaded = false
+    for (const [top, { records, loaded }] of store.strips) {
+      let moved = 0
       for (const a of records) {
         if (!a.el.isConnected) {
           moved++
@@ -298,7 +315,6 @@ function map(q) {
           Math.abs(r.width - a.width) > 3
         )
           moved++
-        if (a.image && a.el.complete && a.el.naturalWidth) loaded = true
       }
       if (loaded || (moved && moved >= records.length / 3)) state.stale.push(top)
     }
@@ -312,9 +328,9 @@ function map(q) {
       if (f && f.id === prev) state.field = { id: f.id, box: f.box, font: f.font, pad: f.pad }
     }
   }
-  if ((!screen || state.y === 0) && anchors.size) {
+  if (!screen || state.y === 0) {
     store.strips.delete(origin)
-    store.strips.set(origin, Array.from(anchors.values()))
+    store.strips.set(origin, { records: Array.from(anchors.values()), images, loaded: false })
     if (store.strips.size > 20) store.strips.delete(store.strips.keys().next().value)
   }
   if (origin === 0 && (!screen || q.previous !== state.rev || state.stale.includes(0))) {

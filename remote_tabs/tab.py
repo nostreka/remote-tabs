@@ -349,7 +349,7 @@ class Tab:
                 and q["frame"] == self.frame
                 and all(
                     self.state[k] == s[k]
-                    for k in ("paint", "height", "locked", "y", "url", "loading")
+                    for k in ("paint", "loads", "height", "locked", "y", "url", "loading")
                 )
             ):
                 return dict(unchanged=True, rev=self.rev), b""

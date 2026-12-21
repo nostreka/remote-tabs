@@ -200,6 +200,30 @@ class Interaction(unittest.TestCase):
         self.send("strip", y=800)
         self.assertNotIn(800, self.send("sync", force=True)["stale"])
 
+    def test_lazy_photo(self):
+        """Replacing a complete placeholder must invalidate a prefetched strip without a reflow."""
+        self.browser.content("""
+            const img = document.createElement('img')
+            const host = document.createElement('div')
+            document.body.appendChild(host)
+            img.style = 'position:absolute;top:950px;left:40px;width:180px;height:90px'
+            host.attachShadow({mode:'open'}).appendChild(img)
+            this.loadPhoto = (colour, done) => {
+              const c = document.createElement('canvas')
+              c.width = c.height = 2
+              const ctx = c.getContext('2d')
+              ctx.fillStyle = colour
+              ctx.fillRect(0, 0, 2, 2)
+              img.addEventListener('load', () => done(true), { once: true })
+              img.src = c.toDataURL()
+            }
+        """)
+        for colour in ("blue", "orange"):
+            self.send("strip", y=800)
+            self.assertNotIn(800, self.send("sync", force=True)["stale"])
+            self.browser.content("this.loadPhoto(...arguments)", colour, async_=True)
+            self.assertIn(800, self.send("sync").get("stale", []))
+
     def test_paste(self):
         """Pasting must fire one trusted paste and insertFromPaste in the bound field, including emoji."""
         field = self.click("#query")["focus"]

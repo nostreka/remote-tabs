@@ -29,7 +29,7 @@ const selector = [
 ].join(',')
 
 if (!this.state || this.state.doc !== document) {
-  this.state = { doc: document, serial: 0, ids: new WeakMap(), strips: new Map() }
+  this.state = { doc: document, serial: 0, ids: new WeakMap(), strips: new Map(), loads: 0 }
 }
 const store = this.state
 function identity(el) {
@@ -121,6 +121,7 @@ function status() {
     y: scrollY,
     locked: !!locked,
     paint: utils.paintCount,
+    loads: store.loads,
     loading: document.readyState !== 'complete',
   }
 }
