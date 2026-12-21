@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from remote_tabs import browser
+from remote_tabs.protocol import packet
 from remote_tabs.viewer import LocalServer, child
 
 
@@ -164,10 +165,14 @@ class Viewer(unittest.TestCase):
         # Substitute the bundled document only on the trusted side of the test
         # bridge. The viewer still has to request a thread with an HTTPS address.
         exchange = self.bridge.exchange
+        settled = threading.Event()
 
         def offline(owner, q):
             if q["op"] == "go":
                 q = dict(op="sample", thread=q.get("thread"))
+            if q["op"] == "sync" and q["scroll"] and q["y"] == 0:
+                settled.set()
+                return packet(dict(rev=q["rev"], unchanged=True))[4:]
             return exchange(owner, q)
 
         self.server.thread = True
@@ -175,6 +180,14 @@ class Viewer(unittest.TestCase):
         with patch.object(self.bridge, "exchange", offline):
             self.viewer.navigate("go", f"http://127.0.0.1:{self.server.server_port}/index.html")
             self.wait("document.querySelector('#projection p')?.textContent.includes('Gotowe')")
+            # Returning to the original position must restore the controls even with no new pixels.
+            self.viewer.content("""
+                const view = document.getElementById("view")
+                view.addEventListener("scroll", () => { view.scrollTop = 0 }, {once: true})
+                view.scrollTop = 100
+            """)
+            self.assertTrue(settled.wait(3))
+            self.wait("document.querySelector('#projection button')")
             self.viewer.content("""
                 this.click = name => document.querySelector('#projection [aria-label="'+name+'"]').click()
                 this.click('Przycisk A')

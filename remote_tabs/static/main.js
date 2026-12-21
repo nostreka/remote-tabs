@@ -379,6 +379,13 @@ async function perform(q, foreground, draft) {
       activity()
     }
     if (!r.reset && r.rev !== surface.rev) return
+    // A quick reversal can land on the same frame Firefox already confirmed.
+    // Finish this gesture even when the host has no pixels to send.
+    if (r.unchanged && q.scroll && q.stamp === scrollStamp && q.frame === surface.frame) {
+      scrolling = false
+      project(surface.scene)
+      if (pointer) hoverSoon(35)
+    }
     if (q.op === 'strip' && !r.reset) {
       // Predict the next uncached delivery, even if Firefox had already
       // prepared this one or the user toggled the simulated delay in flight.
