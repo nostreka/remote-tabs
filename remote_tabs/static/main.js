@@ -203,7 +203,7 @@ function askFrame(ms = 0) {
 }
 function prefetch(top) {
   if (inflight.has(top)) return inflight.get(top)
-  const q = { op: 'strip', rev: surface.rev, y: top, strip: surface.stripBase(top) }
+  const q = { op: 'strip', rev: surface.rev, y: top, ...surface.stripReference(top) }
   if (
     !working &&
     scrolling &&
@@ -275,7 +275,7 @@ async function perform(q, foreground, draft) {
     const lag = $('delay').checked
     response = await exchange(q, lag, current)
     if (!response) return
-    const { r, images, strip, ms, bytes } = response
+    const { r, images, parts, ms, bytes } = response
     if (r.reset) {
       if (!loading && r.frame <= surface.frame) return
       epoch++
@@ -313,12 +313,12 @@ async function perform(q, foreground, draft) {
       // Predict the next uncached delivery, even if Firefox had already
       // prepared this one or the user toggled the simulated delay in flight.
       if (!r.base && !scrolling) surface.delivery = ms + (r.preparedMs || 0) - (lag ? simulatedRTT : 0)
-      surface.draw(q, r, images, strip)
+      surface.draw(q, r, images, parts)
       return
     }
     if (r.frame && (r.reset || r.frame > surface.frame)) {
       const resize = r.height !== surface.height
-      if (!surface.draw(q, r, images, strip)) {
+      if (!surface.draw(q, r, images, parts)) {
         askFrame()
         return
       }

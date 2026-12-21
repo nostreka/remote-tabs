@@ -70,19 +70,18 @@ export async function exchange(q, lag, valid) {
   const r = JSON.parse(decoder.decode(new Uint8Array(raw, 4, size)))
   if (r.refused) throw Error(r.refused)
   let pos = 4 + size
-  const strip = r.strip && (r.top !== undefined || !r.base) ? [] : null
-  if (strip && r.shift) strip.push({ shift: r.shift })
+  const parts = r.shift ? [{ shift: r.shift }] : []
   const patches = r.patches || []
-  const parts = patches.concat(r.under || []).map(([x, y, n, w, h], i) => {
+  const decoding = patches.concat(r.under || []).map(([x, y, n, w, h], i) => {
     const blob = new Blob([new Uint8Array(raw, pos, n)])
     pos += n
-    if (strip && i < patches.length) strip.push({ x, y, w, h, blob })
+    if (i < patches.length) parts.push({ x, y, w, h, blob })
     return decode(blob)
   })
-  const images = await Promise.all(parts)
+  const images = await Promise.all(decoding)
   if (!valid()) {
     for (const img of images) img.close()
     return
   }
-  return { r, images, strip, bytes: raw.byteLength, ms: performance.now() - started }
+  return { r, images, parts, bytes: raw.byteLength, ms: performance.now() - started }
 }

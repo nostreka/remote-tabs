@@ -22,25 +22,32 @@ class Strip(NamedTuple):
     height: int
 
 
-def align(raw, base, old_height, height):
-    # A new banner often moves all content below it by the growth of the page.
-    # Sample the green channel at a stride unrelated to the row width to decide
-    # if moving the old pixels is worthwhile. The encoder still compares every
-    # pixel afterwards, so a bad prediction cannot change the image.
-    dy = (height - old_height) * DPR
-    offset = dy * ROW
-    if not dy or abs(offset) >= len(raw):
-        return base, 0
-    start, end = max(offset, 0), len(raw) + min(offset, 0)
+def improve_base(raw, base, candidate, offset):
+    # Compare sampled rows before copying the overlap. The encoder still
+    # compares every pixel, so a bad prediction cannot change the image.
+    start, end = max(offset, 0), min(len(raw), len(candidate) + offset)
+    if start >= end:
+        return base
     step = 1013 * 4
     sample = raw[start + 1 : end : step]
     previous = base[start + 1 : end : step]
-    shifted = base[start - offset + 1 : end - offset : step]
+    shifted = candidate[start - offset + 1 : end - offset : step]
     gain = sum((x == b) - (x == a) for x, a, b in zip(sample, previous, shifted))
-    if gain < len(sample) * 0.1:
-        return base, 0
+    if gain < len(raw) / step * 0.1:
+        return base
     data = memoryview(base)
-    return b"".join((data[:start], data[start - offset : end - offset], data[end:])), dy
+    return b"".join(
+        (data[:start], memoryview(candidate)[start - offset : end - offset], data[end:])
+    )
+
+
+def align(raw, base, old_height, height):
+    # A new banner often moves all content below it by the growth of the page.
+    dy = (height - old_height) * DPR
+    if not dy:
+        return base, 0
+    moved = improve_base(raw, base, base, dy * ROW)
+    return moved, dy if moved is not base else 0
 
 
 @functools.cache
@@ -303,6 +310,16 @@ class Tab:
             candidate = self.encode.unpack(cached.pixels, 0, len(raw) + 1)
             if len(candidate) == len(raw):
                 base, shift = align(raw, candidate, cached.height, meta["height"])
+        # Photos loaded during a scroll may already have crossed the link
+        # in a viewport correction. Copy the overlap only if both versions
+        # still match, then patch any differences such as pinned controls.
+        overlay = None
+        if base is not None and not shift and q.get("copyFrame") == self.frame:
+            offset = round((self.state["y"] - top) * DPR) * ROW
+            better = improve_base(raw, base, self.raw, offset)
+            if better is not base:
+                overlay = self.frame
+                base = better
         patches, data = self.encode.patches(raw, base)
         answer = dict(
             strip=self.remember(top, raw, meta["height"]),
@@ -314,6 +331,8 @@ class Tab:
             height=meta["height"],
             patches=patches,
         )
+        if overlay:
+            answer["copyFrame"] = overlay
         return with_underlay(answer, data, meta)
 
     def request(self, q):

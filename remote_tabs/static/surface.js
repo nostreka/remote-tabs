@@ -32,6 +32,15 @@ function dispose(c) {
   c.width = c.height = 0
 }
 
+// A photo update can contain many small images. Bound both the number
+// of decoders and the amount of work required to replay the patches.
+function canReplay(parts, screens) {
+  return (
+    parts.length <= 32 &&
+    parts.reduce((n, p) => n + (p.blob ? p.w * p.h : 0), 0) <= screens * W * H * D * D
+  )
+}
+
 export class Surface {
   constructor() {
     this.scale = 1
@@ -55,6 +64,7 @@ export class Surface {
     this.frame = 0
     this.rev = 0
     this.scene = null
+    this.correction = null
     this.destination = null
     this.height = H
     this.direction = 1
@@ -156,6 +166,7 @@ export class Surface {
   // Keep the viewport and a small margin ready for a gesture on the first
   // frame after returning to this tab. The rest can come from the compressed cache.
   trim() {
+    this.correction = null
     const y = this.y
     for (const [top, strip] of this.strips) {
       if (top + H > y - 192 && top < y + H + 192) continue
@@ -185,19 +196,31 @@ export class Surface {
       if (strip && strip.id < frame) strip.stale = true
     }
   }
-  stripBase(top) {
-    // A single photo update can contain 24 small patches. Bound the total
-    // pixels to decode on return as well as the number of image decoders.
+  stripReference(top) {
     const saved = this.archive.get(top)
-    if (!saved || saved.id !== this.strips.get(top)?.id || saved.parts.length > 32) return
-    const pixels = saved.parts.reduce((n, p) => n + (p.blob ? p.w * p.h : 0), 0)
-    if (pixels <= 2 * W * H * D * D) return saved.id
+    if (!saved || saved.id !== this.strips.get(top)?.id || !canReplay(saved.parts, 2)) return
+    const copyFrame = this.correction?.bases.includes(saved.id) ? this.frame : undefined
+    return { strip: saved.id, copyFrame }
   }
-  remember(top, id, images, boxes, parts, base) {
+  remember(top, id, images, boxes, parts, base, copyFrame) {
     const previous = this.strips.get(top)
     if (previous?.id >= id || (base && previous?.id !== base)) return
+    if (copyFrame && (copyFrame !== this.frame || !this.correction?.bases.includes(base))) return
     const saved = this.archive.get(top)
-    const layers = base ? (saved?.id === base ? [...saved.parts, ...parts] : null) : parts
+    const dy = copyFrame ? (this.scene.y - top) * D : 0
+    let layers = base ? null : parts
+    if (base && saved?.id === base) {
+      layers = saved.parts.slice()
+      // The decoded strip can copy from the live canvas. Its compressed
+      // history must replay the same correction after the canvas is gone.
+      if (copyFrame) {
+        for (const patch of this.correction.parts) {
+          const y = patch.y + dy
+          if (y + patch.h > 0 && y < H * D) layers.push({ ...patch, y })
+        }
+      }
+      layers.push(...parts)
+    }
     if (layers) {
       this.archive.delete(top)
       const size = layers.reduce((sum, p) => sum + (p.blob?.size || 0), 0)
@@ -216,7 +239,10 @@ export class Surface {
     let c = previous?.canvas
     const height = !parts
       ? images[0].height
-      : parts.reduce((max, p) => (p.blob ? Math.max(max, p.y + p.h) : max), 0)
+      : Math.min(
+          H * D,
+          parts.reduce((max, p) => (p.blob ? Math.max(max, p.y + p.h) : max), 0)
+        )
     if (!base && c?.height !== height) {
       if (c) dispose(c)
       c = canvas(W, height / D)
@@ -224,6 +250,7 @@ export class Surface {
       $('strips').append(c)
     }
     const group = c.getContext('2d', { alpha: false })
+    if (copyFrame) group.drawImage(live, 0, dy)
     if (!parts) group.drawImage(images[0], 0, 0)
     else {
       let i = 0
@@ -259,7 +286,7 @@ export class Surface {
   draw(q, r, images, parts) {
     if (r.top !== undefined) {
       if (r.rev === this.rev) {
-        this.remember(r.top, r.strip, images, r.boxes, parts, r.base)
+        this.remember(r.top, r.strip, images, r.boxes, parts, r.base, r.copyFrame)
         if (r.under && this.strips.get(0)?.id === r.strip) this.backdrop(r, images)
       }
       return true
@@ -293,6 +320,12 @@ export class Surface {
       const [x, y] = r.patches[i]
       ctx.drawImage(images[i], x, y)
     }
+    // Only a viewport assembled from these exact strip IDs can lend
+    // pixels back to them. Drop the history on a shift or a full repaint.
+    if (Array.isArray(r.base)) this.correction = { bases: r.base, parts }
+    else if (this.correction && r.base === 'frame' && !r.shift) this.correction.parts.push(...parts)
+    else this.correction = null
+    if (this.correction && !canReplay(this.correction.parts, 1)) this.correction = null
     this.frame = r.frame
     this.rev = r.rev
     this.scene = r
@@ -301,7 +334,7 @@ export class Surface {
     live.style.top = css(r.y)
     live.hidden = false
     for (const top of r.stale || []) this.invalidate(top, r.frame)
-    if (r.strip) this.remember(0, r.strip, parts ? images : [live], r.boxes, parts)
+    if (r.strip) this.remember(0, r.strip, r.base ? [live] : images, r.boxes, r.base ? null : parts)
     this.updatePins(r, images)
     live.style.clipPath = Math.abs(this.y - r.y) > 0.5 ? this.movingClip : 'none'
     return true

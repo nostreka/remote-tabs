@@ -75,6 +75,8 @@ def command(d):
             raise ValueError()
         if "strip" in d:
             q["strip"] = number("strip", positive=True)
+            if "copyFrame" in d:
+                q["copyFrame"] = number("copyFrame", positive=True)
         if "follow" in d:
             q.update(
                 follow=number("follow", 34_000_000, fraction=True),

@@ -402,6 +402,24 @@ class Interaction(unittest.TestCase):
         short = self.tab.remember(0, self.tab.raw[: ROW * 1400], 700)
         self.assertIsNone(self.tab.reference({"strips": [short, replacement["strip"]]}, 250)[0])
 
+    def test_strip_uses_current_view(self):
+        """A repair can copy a new photo from an acknowledged viewport but never from a later frame."""
+        ids = [self.send("strip", y=y)["strip"] for y in (800, 1600)]
+        self.browser.content("""
+            const photo=document.createElement("div")
+            photo.style="position:absolute;left:0;top:1280px;width:1200px;height:650px;background:teal;z-index:5"
+            document.body.append(photo)
+        """)
+        visible = self.send("sync", y=1200.5, scroll=True, force=True, strips=ids)
+        self.assertEqual(visible["base"], ids)
+        frame = visible["frame"]
+        repaired = self.send("strip", y=800, strip=ids[0], copyFrame=frame)
+        self.assertEqual(repaired["copyFrame"], frame)
+        self.send("sync", y=1200.5, force=True)
+        stale = self.send("strip", y=1600, strip=ids[1], copyFrame=frame)
+        self.assertNotIn("copyFrame", stale)
+        self.assertTrue(stale["patches"])
+
     def test_banner_moves_pixels(self):
         """A banner must reuse the displaced strip in both directions and patch its newly exposed edge."""
         strip = self.send("strip", y=800)
