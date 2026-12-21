@@ -43,6 +43,92 @@ export async function previewSelection(surface, start, end, valid) {
   }
 }
 
+// Keep the in-flight selection separate from local focus. The user can
+// request Copy and move to a new field before the selection arrives.
+export class PageSelection {
+  constructor(editor, report) {
+    Object.assign(this, { editor, report })
+    // Firefox may dispatch Copy to a previously selected toolbar node.
+    document.addEventListener('copy', e => this.copy(e))
+    document.addEventListener('cut', () => this.cancelCopy())
+    document.addEventListener('paste', e => this.paste(e), true)
+    window.addEventListener('blur', () => this.cancelCopy())
+  }
+  clear() {
+    this.current = null
+    paintSelection()
+  }
+  reset() {
+    this.cancelCopy()
+    this.clear()
+  }
+  start() {
+    this.current = {}
+    return this.current
+  }
+  finish(gesture, result, origin) {
+    gesture.text = result?.selection || ''
+    if (this.pending?.source === gesture) this.pending.resolve(gesture.text)
+    if (gesture !== this.current || !result) return
+    paintSelection(result.rects, origin)
+    this.report(gesture.text ? 'Zaznaczono tekst · ⌘C lub Ctrl+C' : '')
+  }
+  cancelCopy() {
+    clearTimeout(this.timeout)
+    this.pending?.resolve('')
+    this.pending = null
+  }
+  async copy(e) {
+    if (e.isTrusted) this.cancelCopy()
+    const source = this.current
+    if (!source || document.activeElement !== view) return
+    if (source.text) {
+      e.preventDefault()
+      e.clipboardData.setData('text/plain', source.text)
+      this.report('Skopiowano zaznaczenie')
+      return
+    }
+    if (!e.isTrusted || source.text === '') return
+    e.preventDefault()
+    const copy = { source, ...Promise.withResolvers() }
+    this.pending = copy
+    this.timeout = setTimeout(() => this.cancelCopy(), 2000)
+    // Start the write within the user's Copy gesture. A new copy,
+    // a navigation or leaving this window invalidates a delayed reply.
+    try {
+      if (!navigator.clipboard?.write || !window.ClipboardItem) throw Error()
+      const content = copy.promise.then(text => {
+        if (!text || this.pending !== copy || !document.hasFocus()) throw Error()
+        return new Blob([text], { type: 'text/plain' })
+      })
+      await navigator.clipboard.write([new ClipboardItem({ 'text/plain': content })])
+      if (this.pending !== copy) return
+      this.cancelCopy()
+      this.report('Skopiowano zaznaczenie')
+    } catch {
+      if (this.pending === copy) this.report('Skopiuj ponownie po zaznaczeniu tekstu.', true)
+    }
+  }
+  async paste(e) {
+    const copy = this.pending,
+      el = document.activeElement
+    if (!copy || !e.isTrusted || !el.matches('input,textarea')) return
+    // A very fast Paste still carries the old system clipboard. Never send
+    // that value to the site. Wait for the text the user just requested.
+    e.preventDefault()
+    e.stopPropagation()
+    const { value, selectionStart, selectionEnd } = el
+    const text = await copy.promise
+    if (!text || this.pending !== copy || el !== document.activeElement || !document.hasFocus()) return
+    if (el.value !== value || el.selectionStart !== selectionStart || el.selectionEnd !== selectionEnd) {
+      this.report('Pole się zmieniło. Wklej tekst ponownie.', true)
+      return
+    }
+    if (el === this.editor.el) this.editor.paste(el, text)
+    else if (el === $('query') || el === $('url')) document.execCommand('insertText', false, text)
+  }
+}
+
 export class Finder {
   constructor(surface, send, report, activity) {
     Object.assign(this, { surface, send, report, activity })

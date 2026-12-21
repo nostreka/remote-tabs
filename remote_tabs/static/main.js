@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import { $, view, place, Surface, H } from './surface.js'
 import { Editor } from './editor.js'
-import { Finder, paintSelection, previewSelection } from './text.js'
+import { Finder, PageSelection, paintSelection, previewSelection } from './text.js'
 import { exchange } from './transport.js'
 
 const sites = {
@@ -20,6 +20,7 @@ const errors = {
 }
 const surface = new Surface()
 const editor = new Editor(surface, enqueue, report)
+const selection = new PageSelection(editor, report)
 const finder = new Finder(surface, enqueue, report, activity)
 const id = $('url'),
   hint = $('hint')
@@ -35,8 +36,7 @@ let sceneURL,
   keyboard = null,
   pointer = null,
   exact = null,
-  down = null,
-  selection = ''
+  down = null
 let timer,
   due = Infinity,
   lastUser = now(),
@@ -54,13 +54,10 @@ let notice = '',
   failedStrips = new Map()
 let lastWheel = null,
   frameErrors = 0,
-  clearNotice,
-  selectionId = 0
+  clearNotice
 
-function clearSelection() {
-  selectionId++
-  selection = ''
-  paintSelection()
+function selectText(params) {
+  enqueue({ op: 'drag', ...params, gesture: selection.start() })
 }
 
 function report(text = '', warn = false, duration = 3200) {
@@ -100,7 +97,7 @@ function stop(message) {
   surface.clear()
   editor.close()
   finder.reset()
-  clearSelection()
+  selection.reset()
   $('lookup').disabled = true
   loading = false
   $('back').disabled = $('forward').disabled = $('reload').disabled = true
@@ -123,7 +120,7 @@ function navigate(q) {
   loading = true
   finder.reset()
   $('lookup').disabled = true
-  clearSelection()
+  selection.reset()
   hint.hidden = true
   failedStrips.clear()
   activity()
@@ -152,9 +149,10 @@ async function pump() {
   working = true
   try {
     while (queue.length) {
-      const { draft, ...q } = queue.shift()
+      const { draft, gesture, ...q } = queue.shift()
       if (q.op === 'sync' && q.scroll && !(await prepareJump(q))) continue
-      await perform({ ...q, ...surface.references }, true, draft)
+      const result = await perform({ ...q, ...surface.references }, true, draft)
+      if (gesture) selection.finish(gesture, result, q.y)
     }
   } finally {
     working = false
@@ -286,7 +284,7 @@ async function perform(q, foreground, draft) {
       idle = 0
       editor.close()
       finder.reset()
-      clearSelection()
+      selection.reset()
       $('lookup').disabled = false
       move++
       keyboard = pointer = down = exact = null
@@ -320,7 +318,7 @@ async function perform(q, foreground, draft) {
         return
       }
       if (resize && !r.reset) finder.reflow()
-      if (!down && selection) paintSelection()
+      if (!down && selection.current?.text) paintSelection()
       if (r.reset || (q.stamp === scrollStamp && (!scrolling || q.scroll || foreground))) {
         scrolling = false
         if (Math.abs(r.y - surface.y) > 0.5 || r.reset) surface.jump(r.y)
@@ -384,11 +382,9 @@ async function perform(q, foreground, draft) {
     } else if (q.op === 'edit' || q.op === 'paste') {
       if (q.op === 'paste') editor.pasted(q, r, queue)
       askFrame(q.op === 'paste' ? 0 : 85)
-    } else if (q.op === 'drag' && q.selectionId === selectionId) {
-      selection = r.selection || ''
-      paintSelection(r.rects, q.y)
-      report(selection ? 'Zaznaczono tekst · ⌘C lub Ctrl+C' : '')
+    } else if (q.op === 'drag') {
       askFrame()
+      return r
     } else if (q.op === 'wheel' && !queue.some(it => it.op === 'wheel')) lastWheel = null
     if (r.frame || q.op === 'sync') {
       idle = r.unchanged || !images.length ? Math.min(idle + 1, 5) : 0
@@ -539,7 +535,7 @@ view.addEventListener('pointerdown', e => {
   e.preventDefault()
   editor.close()
   keyboard = null
-  clearSelection()
+  selection.clear()
   view.focus({ preventScroll: true })
   view.setPointerCapture(e.pointerId)
   track(e)
@@ -550,7 +546,7 @@ view.addEventListener('pointerdown', e => {
 })
 view.addEventListener('pointercancel', () => {
   down = null
-  clearSelection()
+  selection.clear()
   hint.classList.remove('down')
 })
 function activate(start, end) {
@@ -560,7 +556,7 @@ function activate(start, end) {
   }
   const { x, v, y, id, target } = start
   if (start.drag) {
-    enqueue({ op: 'drag', x, v, y, endX: end.x, endY: end.v, selectionId })
+    selectText({ x, v, y, endX: end.x, endY: end.v })
   } else if (id) {
     const draft = target?.field ? editor.start(target) : null
     enqueue({ op: 'point', x, v, y, id, draft })
@@ -582,13 +578,13 @@ view.addEventListener('click', e => {
   const target = aim()
   if (target) activate({ ...pointer, target, id: target.id, y: surface.y }, pointer)
 })
-// Firefox may dispatch Copy to a previously selected toolbar node when the selection
-// belongs to a remote canvas. Leave native form selections alone.
-document.addEventListener('copy', e => {
-  if (!selection || document.activeElement !== view) return
+view.addEventListener('dblclick', e => {
+  if (!valid() || e.button !== 0 || e.target === editor.el || e.pointerType === 'touch') return
+  const { x, v } = surface.location(e)
+  if (surface.target(x, v) || exact?.active || exact?.blocked) return
   e.preventDefault()
-  e.clipboardData.setData('text/plain', selection)
-  report('Skopiowano zaznaczenie')
+  selection.clear()
+  selectText({ x, v, y: surface.y, word: true })
 })
 view.addEventListener(
   'wheel',
@@ -639,7 +635,7 @@ view.addEventListener('keydown', e => {
     move++
     keyboard = pointer = exact = null
     hint.hidden = true
-    clearSelection()
+    selection.clear()
     enqueue({ op: 'key', key: 'Tab', shift: e.shiftKey })
   } else if (keyboard && (e.key === 'Enter' || (e.key === ' ' && keyboard.space))) {
     e.preventDefault()
@@ -650,7 +646,7 @@ view.addEventListener('keydown', e => {
   }
   if (e.key === 'Escape' && finder.box.hidden) {
     keyboard = null
-    clearSelection()
+    selection.clear()
     enqueue({ op: 'escape' })
     hint.hidden = true
   }

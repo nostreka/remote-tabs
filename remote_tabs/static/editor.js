@@ -33,23 +33,7 @@ export class Editor {
     }
     el.onpaste = e => {
       e.preventDefault()
-      const text = e.clipboardData.getData('text/plain')
-      if (!text) return
-      const insert = f.multi ? text.replace(/\r\n?/g, '\n') : text.replace(/[\n\r]/g, '')
-      if (!insert) return
-      const available = el.maxLength - el.value.length + el.selectionEnd - el.selectionStart
-      if (insert.length > available) {
-        this.report('W tym polu zmieści się jeszcze ' + available + ' znaków.', true)
-        return
-      }
-      const value = el.value,
-        start = el.selectionStart,
-        end = el.selectionEnd
-      el.setRangeText(insert, start, end, 'end')
-      el.dirty = true
-      const action = { op: 'paste', id: el.remoteId, value, start, end, text: insert }
-      if (el.confirmed) this.send(action)
-      else (el.pastes ??= []).push(action)
+      this.paste(el, e.clipboardData.getData('text/plain'))
     }
     el.onkeydown = e => {
       if (e.isComposing || e.altKey) return
@@ -75,6 +59,24 @@ export class Editor {
     this.position()
     el.focus({ preventScroll: true })
     return el
+  }
+  paste(el, text) {
+    if (!text) return
+    const insert = el.field.multi ? text.replace(/\r\n?/g, '\n') : text.replace(/[\n\r]/g, '')
+    if (!insert) return
+    const available = el.maxLength - el.value.length + el.selectionEnd - el.selectionStart
+    if (insert.length > available) {
+      this.report('W tym polu zmieści się jeszcze ' + available + ' znaków.', true)
+      return
+    }
+    const value = el.value,
+      start = el.selectionStart,
+      end = el.selectionEnd
+    el.setRangeText(insert, start, end, 'end')
+    el.dirty = true
+    const action = { op: 'paste', id: el.remoteId, value, start, end, text: insert }
+    if (el.confirmed) this.send(action)
+    else (el.pastes ??= []).push(action)
   }
   open(f) {
     this.confirm(this.start(f), f)

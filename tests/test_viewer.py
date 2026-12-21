@@ -13,8 +13,7 @@ from remote_tabs.viewer import LocalServer, child
 
 
 class Viewer(unittest.TestCase):
-    def test_copy_from_find_and_paste(self):
-        """A copied search result must survive two immediate pastes before the first field gets focus."""
+    def setUp(self):
         binary = os.environ.get("FIREFOX", "firefox")
         cmd = [sys.executable, "-m", "remote_tabs.host", "--firefox", binary]
         server = self.enterContext(LocalServer(0, lambda: child(cmd), 60))
@@ -26,10 +25,14 @@ class Viewer(unittest.TestCase):
         defaults = browser.preferences
 
         def local(base, port):
-            return defaults(base, port) | {"network.proxy.no_proxies_on": "127.0.0.1"}
+            return defaults(base, port) | {
+                "network.proxy.no_proxies_on": "127.0.0.1",
+                "dom.events.asyncClipboard.enabled": True,
+            }
 
         with patch.object(browser, "preferences", local):
             viewer = self.enterContext(browser.firefox(binary))
+        self.viewer = viewer
         self.assertTrue(
             viewer.chrome("""
             return Services.appinfo.OS === 'Linux' &&
@@ -38,31 +41,10 @@ class Viewer(unittest.TestCase):
         )
         viewer.navigate("go", f"http://127.0.0.1:{server.server_port}/#sample")
 
-        def wait(expr):
-            start = time.monotonic()
-            while not viewer.content("return " + expr):
-                if time.monotonic() - start > 10:
-                    self.fail(f"Timed out waiting for {expr}")
-                time.sleep(0.03)
-
-        def shortcut(letter):
-            keys = [
-                ("keyDown", "\ue009"),
-                ("keyDown", letter),
-                ("keyUp", letter),
-                ("keyUp", "\ue009"),
-            ]
-            viewer.driver(
-                "WebDriver:PerformActions",
-                actions=[
-                    dict(type="key", id="kb", actions=[dict(type=k, value=v) for k, v in keys])
-                ],
-            )
-
         viewer.content("""
             this.el = id => document.getElementById(id)
-            this.mouse = (type,x,y,buttons) => window.synthesizeMouseEvent(type,x,y,{
-                button:0,buttons,clickCount:1,identifier:window.windowUtils.DEFAULT_MOUSE_POINTER_ID,
+            this.mouse = (type,x,y,buttons,clickCount=1) => window.synthesizeMouseEvent(type,x,y,{
+                button:0,buttons,clickCount,identifier:window.windowUtils.DEFAULT_MOUSE_POINTER_ID,
                 inputSource:window.MouseEvent.MOZ_SOURCE_MOUSE
             },{toWindow:true})
             this.clickAt = (fraction, row = .045) => {
@@ -73,13 +55,67 @@ class Viewer(unittest.TestCase):
                 this.mouse('mouseup',x,y,0)
             }
         """)
-        wait("document.body.dataset.ready")
+        self.wait("document.body.dataset.ready")
+        viewer.content("this.el('delay').click()")
+
+    def wait(self, expr):
+        start = time.monotonic()
+        while not self.viewer.content("return " + expr):
+            if time.monotonic() - start > 10:
+                self.fail(f"Timed out waiting for {expr}")
+            time.sleep(0.03)
+
+    def shortcut(self, letter):
+        keys = [
+            ("keyDown", "\ue009"),
+            ("keyDown", letter),
+            ("keyUp", letter),
+            ("keyUp", "\ue009"),
+        ]
+        self.viewer.driver(
+            "WebDriver:PerformActions",
+            actions=[dict(type="key", id="kb", actions=[dict(type=k, value=v) for k, v in keys])],
+        )
+
+    def test_copy_while_selecting(self):
+        """A paste before the word selection arrives must never send the old clipboard to the site."""
+        viewer = self.viewer
         viewer.content("""
-            this.el('delay').click()
+            this.el('lookup').click()
+            document.execCommand('insertText',false,'Previous')
+            this.el('query').select()
+        """)
+        self.shortcut("c")
+        viewer.content("document.execCommand('insertText',false,'Gotowe')")
+        self.wait("this.el('count').textContent === '1/1'")
+        viewer.content("""
+            const r = this.el('found').getBoundingClientRect()
+            this.el('dismiss').click()
+            const x = r.left + r.width/2, y = r.top + r.height/2
+            this.mouse('mousemove',x,y,0)
+            for (const n of [1,2]) {
+                this.mouse('mousedown',x,y,1,n)
+                this.mouse('mouseup',x,y,0,n)
+            }
+        """)
+        self.shortcut("c")
+        viewer.content("this.clickAt(.21)")
+        self.shortcut("v")
+        self.wait(
+            "this.el('edit')?.classList.contains('confirmed') && this.el('edit').value !== ''"
+        )
+        viewer.content("this.clickAt(.38); this.clickAt(.21)")
+        self.wait("this.el('edit')?.classList.contains('confirmed')")
+        self.assertEqual(viewer.content("return this.el('edit').value"), "Gotowe")
+
+    def test_copy_from_find_and_paste(self):
+        """A copied search result must survive two immediate pastes before the first field gets focus."""
+        viewer = self.viewer
+        viewer.content("""
             this.el('lookup').click()
             document.execCommand('insertText',false,'Błatnia')
         """)
-        wait("this.el('count').textContent === '1/20'")
+        self.wait("this.el('count').textContent === '1/20'")
         viewer.content("""
             const r=this.el('found').getBoundingClientRect()
             this.el('dismiss').click()
@@ -89,24 +125,24 @@ class Viewer(unittest.TestCase):
             this.mouse('mousemove',r.right,y,1)
             this.mouse('mouseup',r.right,y,0)
         """)
-        wait("this.el('status').textContent.includes('Zaznaczono')")
-        shortcut("c")
+        self.wait("this.el('status').textContent.includes('Zaznaczono')")
+        self.shortcut("c")
         viewer.content("this.clickAt(.21)")
-        shortcut("v")
+        self.shortcut("v")
         # Transfer focus while the first paste is still waiting for acknowledgement.
         viewer.content("this.clickAt(.067,.914)")
-        shortcut("v")
-        wait(
+        self.shortcut("v")
+        self.wait(
             "this.el('edit')?.tagName === 'TEXTAREA' && this.el('edit').value === 'Błatnia' && this.el('edit').classList.contains('confirmed')"
         )
         # Discard the local field and read both values back from the host.
         viewer.content("this.clickAt(.38)")
-        wait("!this.el('edit')")
+        self.wait("!this.el('edit')")
         viewer.content("this.clickAt(.21)")
-        wait("this.el('edit')?.classList.contains('confirmed')")
+        self.wait("this.el('edit')?.classList.contains('confirmed')")
         self.assertEqual(viewer.content("return this.el('edit').value"), "Błatnia")
         viewer.content("this.clickAt(.067,.914)")
-        wait(
+        self.wait(
             "this.el('edit')?.tagName === 'TEXTAREA' && this.el('edit').classList.contains('confirmed')"
         )
         self.assertEqual(viewer.content("return this.el('edit').value"), "Błatnia")

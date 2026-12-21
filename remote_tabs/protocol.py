@@ -85,6 +85,8 @@ def command(d):
         q.update(x=number("x", WIDTH - 1), v=number("v", HEIGHT - 1))
     if op in ("point", "wheel", "edit", "paste"):
         q.update(id=number("id", positive=True))
+    if op == "drag" and d.get("word") is True:
+        return dict(q, word=True)
     if op in ("drag", "range"):
         q.update(endX=number("endX", WIDTH - 1), endY=number("endY", HEIGHT - 1))
     if op == "wheel":

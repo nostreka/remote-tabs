@@ -42,22 +42,45 @@ function caret(x, y) {
   return distance <= 16 ? best : pos
 }
 
+// A caret can fall on either edge of a letter. Inspect both neighbors,
+// but only accept a word whose painted box contains the actual pointer.
+function wordAt(pos, x, y) {
+  const node = pos.offsetNode
+  const words = new Intl.Segmenter(undefined, { granularity: 'word' }).segment(node.data)
+  const range = document.createRange()
+  for (const index of [pos.offset, pos.offset - 1]) {
+    const part = words.containing(index)
+    if (!part?.isWordLike) continue
+    range.setStart(node, part.index)
+    range.setEnd(node, part.index + part.segment.length)
+    for (const r of range.getClientRects()) {
+      if (x >= r.left && x < r.right && y >= r.top && y < r.bottom) return range
+    }
+  }
+}
+
 function selection(q) {
   const start = caret(q.x, q.v)
-  const end = caret(q.endX, q.endY)
+  const end = q.word ? start : caret(q.endX, q.endY)
   if (
     !readable(start?.offsetNode) ||
     !readable(end?.offsetNode) ||
     protectedField(at(q.x, q.v)) ||
-    protectedField(at(q.endX, q.endY))
+    (q.word ? action(at(q.x, q.v)) : protectedField(at(q.endX, q.endY)))
   )
     return { rects: [], selection: '' }
-  const range = document.createRange()
-  range.setStart(start.offsetNode, start.offset)
-  range.setEnd(end.offsetNode, end.offset)
-  if (range.collapsed) {
-    range.setStart(end.offsetNode, end.offset)
-    range.setEnd(start.offsetNode, start.offset)
+  let range
+  if (q.word) {
+    range = wordAt(start, q.x, q.v)
+    if (!range) return { rects: [], selection: '' }
+  } else {
+    range = document.createRange()
+    range.setStart(start.offsetNode, start.offset)
+    range.setEnd(end.offsetNode, end.offset)
+    if (range.collapsed) {
+      range.setStart(end.offsetNode, end.offset)
+      range.setEnd(start.offsetNode, start.offset)
+    }
   }
   const rects = []
   for (const r of range.getClientRects()) {
@@ -68,7 +91,10 @@ function selection(q) {
   // A pair of synthesized mouse moves may be coalesced by Gecko. Use its
   // actual caret boundaries instead, without activating a link mid-drag.
   const selected = window.getSelection()
-  selected.setBaseAndExtent(start.offsetNode, start.offset, end.offsetNode, end.offset)
+  if (q.word) {
+    selected.removeAllRanges()
+    selected.addRange(range)
+  } else selected.setBaseAndExtent(start.offsetNode, start.offset, end.offsetNode, end.offset)
   return {
     rects,
     selection: selected
