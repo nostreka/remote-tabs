@@ -297,7 +297,8 @@ async function perform(q, foreground, draft) {
       displayURL(r.url)
       id.value = r.url
       id.placeholder = r.url ? 'Wpisz adres strony' : 'Strona testowa'
-      $('engine').textContent = 'Firefox ' + r.version
+      const platform = r.platform === 'linux' ? 'Linux' : r.platform
+      $('engine').textContent = 'Firefox ' + r.version + ' · ' + platform
       $('splash').hidden = true
       $('progress').hidden = true
       $('reload').disabled = false
@@ -700,4 +701,11 @@ $('delay').onchange = () => {
   activity()
   report($('delay').checked ? 'Dodano po 60 ms w obie strony' : 'Bez dodatkowego opóźnienia')
 }
-navigate(location.hash === '#sample' ? { op: 'sample' } : { op: 'go', url: sites.wiki })
+// Share only the built-in shortcuts. Never take a destination URL from a link to this viewer.
+function openShortcut() {
+  const name = location.hash.slice(1)
+  if (name === 'sample') navigate({ op: 'sample' })
+  else navigate({ op: 'go', url: Object.hasOwn(sites, name) ? sites[name] : sites.wiki })
+}
+window.addEventListener('hashchange', openShortcut)
+openShortcut()

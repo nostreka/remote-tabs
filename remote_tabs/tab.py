@@ -247,7 +247,7 @@ class Tab:
             self.state = meta
             answer = dict(meta, frame=self.frame, patches=patches, base=source, shift=shift)
             if reset:
-                answer.update(reset=True, version=self.b.version)
+                answer.update(reset=True, version=self.b.version, platform=self.b.platform)
             if reset or route_changed:
                 answer.update(
                     self.b.chrome("""

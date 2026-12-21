@@ -100,6 +100,7 @@ class Browser:
         if res["capabilities"]["pageLoadStrategy"] != "eager":
             raise BrowserError("unexpected page load strategy")
         self.version = res["capabilities"]["browserVersion"]
+        self.platform = res["capabilities"]["platformName"]
         self.driver("Marionette:AcceptConnections", value=False)
         self.driver("WebDriver:SetTimeouts", pageLoad=20000, script=10000)
         # Bound the actual content area. Window decoration can add half a CSS pixel.
