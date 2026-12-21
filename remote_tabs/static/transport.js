@@ -28,6 +28,7 @@ window.addEventListener('pagehide', e => {
   if (!e.persisted) navigator.sendBeacon('/close', closeBody)
 })
 export const simulatedRTT = 120
+export let fastLink = false
 const delay = () => new Promise(resolve => setTimeout(resolve, simulatedRTT / 2))
 // The host can process one command while sending the previous reply. Keep
 // extra requests here so clicks can go ahead of speculative renders.
@@ -43,6 +44,7 @@ async function request(q, valid, before) {
     // A queued strip may outlive the gesture that requested it. Never drag
     // Firefox back to an old position after the next interaction.
     if (before !== interaction) delete q.follow
+    const sent = performance.now()
     const res = await fetch('/call', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -50,7 +52,8 @@ async function request(q, valid, before) {
       signal: AbortSignal.timeout(45000),
     })
     if (!res.ok) throw Error('connection')
-    return await res.arrayBuffer()
+    const raw = await res.arrayBuffer()
+    return { raw, elapsed: performance.now() - sent }
   } finally {
     const next = actions.shift() || prefetch.shift()
     if (next) next()
@@ -63,13 +66,21 @@ export async function exchange(q, lag, valid) {
   const before = interaction
   if (lag) await delay()
   if (q.op === 'go' || q.op === 'sample') q.jxl = await jxl
-  const raw = await request(q, valid, before)
-  if (!raw) return
+  const transfer = await request(q, valid, before)
+  if (!transfer) return
+  const { raw, elapsed } = transfer
   if (lag) await delay()
   if (!valid()) return
   const size = new DataView(raw).getUint32(0)
   const r = JSON.parse(decoder.decode(new Uint8Array(raw, 4, size)))
   if (r.refused) throw Error(r.refused)
+  // Use real transfers, excluding our queue, simulated RTT and host render.
+  // A 2 MB strip needs about 170 ms at 12 MB/s. Leave headroom before
+  // switching back to avoid oscillating on consecutive photo updates.
+  if (!r.reset && raw.byteLength >= 256 * 1024) {
+    const rate = raw.byteLength / Math.max(1, elapsed - r.ms)
+    fastLink = rate > (fastLink ? 8000 : 12000)
+  }
   let pos = 4 + size
   const parts = r.shift ? [{ shift: r.shift }] : []
   const patches = r.patches || []

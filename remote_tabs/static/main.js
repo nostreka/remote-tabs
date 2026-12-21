@@ -2,7 +2,7 @@
 import { $, view, place, Surface, H } from './surface.js'
 import { Editor } from './editor.js'
 import { Finder, PageSelection, paintSelection, previewSelection } from './text.js'
-import { exchange, simulatedRTT } from './transport.js'
+import { exchange, fastLink, simulatedRTT } from './transport.js'
 
 const sites = {
   wiki: 'https://pl.wikipedia.org/wiki/Beskid_%C5%9Al%C4%85ski',
@@ -208,7 +208,10 @@ function prefetch(top) {
     !working &&
     scrolling &&
     surface.destination == null &&
-    Math.abs(surface.y - surface.scene.y) > H / 2
+    // On constrained links let the text arrive first. Still approach the
+    // end of a feed so the site can extend it before the gesture finishes.
+    (fastLink || surface.height - surface.y < 2 * H) &&
+    Math.abs(surface.y - surface.scene.y) > H / 4
   ) {
     q.follow = surface.y
     q.frame = surface.frame

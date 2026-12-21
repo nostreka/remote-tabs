@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // The native scroller owns motion. A verified viewport, document strips and
 // sticky surfaces all use the same CSS coordinate system, including half pixels.
-import { decode, simulatedRTT } from './transport.js'
+import { decode, fastLink, simulatedRTT } from './transport.js'
 
 export const $ = id => document.getElementById(id)
 export const view = $('view')
@@ -138,16 +138,22 @@ export class Surface {
     if (!this.scene || this.scene.locked) return []
     const y = this.destination ?? this.y
     const first = Math.floor(y / H) * H
-    const fast = this.speed > 1.4 && performance.now() - this.when < 180
-    // Keep at least a screen and a half ahead of a reader. On a slow
-    // connection, use the spare fifth slot even before that boundary.
-    const slow = this.delivery + ($('delay').checked ? simulatedRTT : 0) > 240
+    const fling = this.speed > 1.4 && performance.now() - this.when < 180
+    const delay = this.delivery + ($('delay').checked ? simulatedRTT : 0)
+    const slow = delay > 240
     let order
     if (this.destination != null) order = [0, 1, -1, 2]
     else if (this.direction > 0 || !first) {
-      order = fast ? [0, 1, 2, 3, 4] : [0, 1, 2, -1]
-      if (!fast && (slow || y - first >= H / 2)) order.push(3)
-    } else order = fast || slow ? [0, 1, -1, -2, -3] : [0, 1, -1, -2]
+      const halfway = y - first >= H / 2
+      // Spend the fifth canvas ahead if a delivery could take a full screen
+      // of motion. Otherwise keep one behind for an immediate reversal.
+      const forward = fling ? !fastLink || this.speed * delay >= H : !fastLink && slow && halfway
+      if (forward) order = [0, 1, 2, 3, 4]
+      else {
+        order = [0, 1, 2, -1]
+        if (fling || slow || halfway) order.push(3)
+      }
+    } else order = fling || slow ? [0, 1, -1, -2, -3] : [0, 1, -1, -2]
     return order.map(n => first + n * H).filter(top => top >= 0 && top < this.height)
   }
   wanted(scrolling) {
