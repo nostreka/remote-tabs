@@ -14,7 +14,7 @@ from remote_tabs.viewer import LocalServer, child
 
 class Viewer(unittest.TestCase):
     def test_copy_from_find_and_paste(self):
-        """Copy can target the closed Find toolbar even when the canvas has focus, losing a real Ctrl+V."""
+        """A copied search result must survive two immediate pastes before the first field gets focus."""
         binary = os.environ.get("FIREFOX", "firefox")
         cmd = [sys.executable, "-m", "remote_tabs.host", "--firefox", binary]
         server = self.enterContext(LocalServer(0, lambda: child(cmd), 60))
@@ -65,9 +65,9 @@ class Viewer(unittest.TestCase):
                 button:0,buttons,clickCount:1,identifier:window.windowUtils.DEFAULT_MOUSE_POINTER_ID,
                 inputSource:window.MouseEvent.MOZ_SOURCE_MOUSE
             },{toWindow:true})
-            this.clickAt = fraction => {
+            this.clickAt = (fraction, row = .045) => {
                 const r=this.el('stage').getBoundingClientRect()
-                const x=r.left+r.width*fraction, y=r.top+r.height*.045
+                const x=r.left+r.width*fraction, y=r.top+r.height*row
                 this.mouse('mousemove',x,y,0)
                 this.mouse('mousedown',x,y,1)
                 this.mouse('mouseup',x,y,0)
@@ -93,12 +93,20 @@ class Viewer(unittest.TestCase):
         shortcut("c")
         viewer.content("this.clickAt(.21)")
         shortcut("v")
+        # Transfer focus while the first paste is still waiting for acknowledgement.
+        viewer.content("this.clickAt(.067,.914)")
+        shortcut("v")
         wait(
-            "this.el('edit')?.value === 'Błatnia' && this.el('edit').classList.contains('confirmed')"
+            "this.el('edit')?.tagName === 'TEXTAREA' && this.el('edit').value === 'Błatnia' && this.el('edit').classList.contains('confirmed')"
         )
-        # Discard the local field and read the value back from the host.
+        # Discard the local field and read both values back from the host.
         viewer.content("this.clickAt(.38)")
         wait("!this.el('edit')")
         viewer.content("this.clickAt(.21)")
         wait("this.el('edit')?.classList.contains('confirmed')")
+        self.assertEqual(viewer.content("return this.el('edit').value"), "Błatnia")
+        viewer.content("this.clickAt(.067,.914)")
+        wait(
+            "this.el('edit')?.tagName === 'TEXTAREA' && this.el('edit').classList.contains('confirmed')"
+        )
         self.assertEqual(viewer.content("return this.el('edit').value"), "Błatnia")

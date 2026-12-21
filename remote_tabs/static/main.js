@@ -151,9 +151,9 @@ async function pump() {
   working = true
   try {
     while (queue.length) {
-      const q = queue.shift()
+      const { draft, ...q } = queue.shift()
       if (q.op === 'sync' && q.scroll && !(await prepareJump(q))) continue
-      await perform({ ...q, ...surface.references }, true)
+      await perform({ ...q, ...surface.references }, true, draft)
     }
   } finally {
     working = false
@@ -260,7 +260,7 @@ async function refresh() {
   }
 }
 
-async function perform(q, foreground) {
+async function perform(q, foreground, draft) {
   const gen = epoch
   const current = () =>
     gen === epoch && (q.op !== 'strip' || Math.abs(q.y - (surface.destination ?? surface.y)) < H * 4)
@@ -346,15 +346,24 @@ async function perform(q, foreground) {
       }
     }
     if (q.op === 'point') {
-      if (r.focus && (!editor.el || editor.el.remoteId === q.id)) {
-        if (editor.el && r.focus.id !== q.id) {
+      if (draft) {
+        if (r.focus?.id === q.id && r.focus.multi === (draft.tagName === 'TEXTAREA')) {
+          // Send the text before any later click can transfer remote focus.
+          const commands = editor.confirm(draft, r.focus)
+          queue.unshift(...commands.map(action => ({ ...action, rev: q.rev, stamp: q.stamp })))
+          if (editor.el === draft) report('Edycja tekstu')
+        } else if (editor.el === draft) {
           editor.close()
           report(errors.focus, true)
-        } else {
-          editor.open(r.focus)
-          report('Edycja tekstu')
         }
-      } else if (editor.el?.remoteId === q.id) editor.close()
+      } else if (
+        r.focus &&
+        !editor.el &&
+        document.activeElement === view &&
+        !queue.some(a => a.op === 'point')
+      ) {
+        editor.open(r.focus)
+      }
       if (!r.frame) askFrame(60)
     } else if (q.op === 'key' && r.focus && q.key === 'Tab') {
       editor.open(r.focus)
@@ -400,9 +409,10 @@ async function perform(q, foreground) {
         scrolling = false
       }
     } else {
-      if (['point', 'edit', 'paste', 'key'].includes(q.op)) {
-        editor.close()
-        queue.splice(0, queue.length, ...queue.filter(a => !['edit', 'paste', 'key'].includes(a.op)))
+      if (q.op === 'point' && draft && editor.el === draft) editor.close()
+      if (['edit', 'paste', 'key'].includes(q.op)) {
+        if (editor.el?.remoteId === q.id && editor.el.confirmed) editor.close()
+        while (queue[0]?.id === q.id && ['edit', 'paste', 'key'].includes(queue[0].op)) queue.shift()
       }
       exact = null
       report(errors[reason] || errors.render, true)
@@ -528,8 +538,8 @@ function activate(start, end) {
   if (start.drag) {
     enqueue({ op: 'drag', x, v, y, endX: end.x, endY: end.v, selectionId })
   } else if (id) {
-    if (target?.field) editor.start(target)
-    enqueue({ op: 'point', x, v, y, id })
+    const draft = target?.field ? editor.start(target) : null
+    enqueue({ op: 'point', x, v, y, id, draft })
   } else {
     if (exact?.blocked) report(errors.protected, true)
     hoverSoon(0)

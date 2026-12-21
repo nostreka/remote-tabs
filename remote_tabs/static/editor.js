@@ -11,118 +11,119 @@ export class Editor {
     this.el?.remove()
     this.el = null
   }
-  start(target) {
+  start(f) {
     this.close()
-    this.open(
-      { id: target.id, multi: target.multi, box: [target.x, target.y, target.w, target.h] },
-      true
-    )
-  }
-  open(f, optimistic = false) {
-    const prior = this.el
-    const reuse = prior && f.id === prior.remoteId
-    const early = reuse && prior.dirty
-    const compatible = reuse && !!f.multi === (prior.tagName === 'TEXTAREA')
-    if (!compatible) {
-      this.close()
-      const el = document.createElement(f.multi ? 'textarea' : 'input')
-      el.id = 'edit'
-      el.setAttribute('aria-label', 'Tekst w zdalnym polu')
-      el.autocomplete = 'off'
-      el.spellcheck = false
-      el.remoteId = f.id
-      el.confirmed = false
-      el.oninput = e => {
-        el.dirty = true
-        if (!e.isComposing && el.confirmed) this.commit()
-      }
-      el.oncompositionend = () => {
-        if (el.confirmed) this.commit()
-      }
-      el.onpaste = e => {
-        e.preventDefault()
-        const text = e.clipboardData.getData('text/plain')
-        if (!text) return
-        const insert = f.multi ? text.replace(/\r\n?/g, '\n') : text.replace(/[\n\r]/g, '')
-        const available = el.maxLength - el.value.length + el.selectionEnd - el.selectionStart
-        if (insert.length > available) {
-          this.report('W tym polu zmieści się jeszcze ' + available + ' znaków.', true)
-          return
-        }
-        const value = el.value,
-          start = el.selectionStart,
-          end = el.selectionEnd
-        el.setRangeText(insert, start, end, 'end')
-        el.dirty = true
-        const action = { op: 'paste', id: el.remoteId, value, start, end, text: insert }
-        if (el.confirmed) this.send(action)
-        else (el.pastes ??= []).push(action)
-      }
-      el.onkeydown = e => {
-        if (e.isComposing || e.altKey) return
-        if (e.ctrlKey || e.metaKey) {
-          if (e.key.toLowerCase() === 'a' && !el.confirmed) el.replaceAll = true
-          return
-        }
-        if (
-          ['Escape', 'Tab'].includes(e.key) ||
-          (!f.multi && ['Enter', 'ArrowDown', 'ArrowUp'].includes(e.key))
-        ) {
-          e.preventDefault()
-          if (el.confirmed) this.key(e.key)
-          else el.pending = e.key
-        }
-      }
-      $('paper').append(el)
-      this.el = el
+    const el = document.createElement(f.multi ? 'textarea' : 'input')
+    el.id = 'edit'
+    el.setAttribute('aria-label', 'Tekst w zdalnym polu')
+    el.autocomplete = 'off'
+    el.spellcheck = false
+    el.remoteId = f.id
+    el.confirmed = false
+    el.oninput = e => {
+      el.dirty = true
+      if (!e.isComposing && el.confirmed) this.send(this.edit(el))
     }
-    const el = this.el
-    el.maxLength = f.limit ?? 16000
-    el.confirmed = !optimistic
+    el.oncompositionend = () => {
+      if (el.confirmed) this.send(this.edit(el))
+    }
+    el.onpaste = e => {
+      e.preventDefault()
+      const text = e.clipboardData.getData('text/plain')
+      if (!text) return
+      const insert = f.multi ? text.replace(/\r\n?/g, '\n') : text.replace(/[\n\r]/g, '')
+      if (!insert) return
+      const available = el.maxLength - el.value.length + el.selectionEnd - el.selectionStart
+      if (insert.length > available) {
+        this.report('W tym polu zmieści się jeszcze ' + available + ' znaków.', true)
+        return
+      }
+      const value = el.value,
+        start = el.selectionStart,
+        end = el.selectionEnd
+      el.setRangeText(insert, start, end, 'end')
+      el.dirty = true
+      const action = { op: 'paste', id: el.remoteId, value, start, end, text: insert }
+      if (el.confirmed) this.send(action)
+      else (el.pastes ??= []).push(action)
+    }
+    el.onkeydown = e => {
+      if (e.isComposing || e.altKey) return
+      if (e.ctrlKey || e.metaKey) {
+        if (e.key.toLowerCase() === 'a' && !el.confirmed) el.replaceAll = true
+        return
+      }
+      if (
+        ['Escape', 'Tab'].includes(e.key) ||
+        (!f.multi && ['Enter', 'ArrowDown', 'ArrowUp'].includes(e.key))
+      ) {
+        e.preventDefault()
+        if (el.confirmed) this.send(this.key(el, e.key))
+        else el.pending = e.key
+      }
+    }
+    $('paper').append(el)
+    this.el = el
+
+    el.field = f.box ? f : { ...f, box: [f.x, f.y, f.w, f.h] }
+    el.maxLength = 16000
+    this.position()
+    el.focus({ preventScroll: true })
+    return el
+  }
+  open(f) {
+    this.confirm(this.start(f), f)
+  }
+  // The next field can already own focus. Finish this specific draft even
+  // if its local element was removed before Firefox answered the click.
+  confirm(el, f) {
+    const commands = []
+    const typed = el.value,
+      anchor = el.selectionStart,
+      caret = el.selectionEnd
+    const start = el.replaceAll ? 0 : f.start
+    const end = el.replaceAll ? f.value.length : f.end
+    el.maxLength = f.limit
+    el.confirmed = true
     el.field = f
-    el.classList.toggle('confirmed', el.confirmed)
-    if (el.confirmed) {
+    if (el === this.el) {
+      el.classList.add('confirmed')
       el.style.backgroundColor = f.background || 'white'
       el.style.color = f.color
       el.style.textAlign = f.align
       el.style.direction = f.direction
       el.style.lineHeight = f.line ? Math.min(f.line, 64) + 'px' : 'normal'
       el.style.borderRadius = Math.min(f.radius || 0, 40) + 'px'
+      this.position()
     }
-    this.position()
-    el.focus({ preventScroll: true })
-    if (optimistic) return
-    const start = prior?.replaceAll ? 0 : f.start
-    const end = prior?.replaceAll ? f.value.length : f.end
-    const typed = early ? prior.value : ''
-    const pastes = early ? prior.pastes || [] : []
     el.value = f.value
     el.setSelectionRange(start, end)
-    if (early) {
-      el.setRangeText(typed, start, end, 'end')
-      if (el.value.length > el.maxLength) {
-        el.value = f.value
+    if (el.dirty) {
+      if (f.value.length - (end - start) + typed.length > el.maxLength) {
         this.report('Wpisany tekst przekracza limit pola.', true)
       } else {
+        el.setRangeText(typed, start, end, 'end')
+        el.setSelectionRange(start + anchor, start + caret)
         let remote = f.value
-        // A paste may beat the focus acknowledgement. Translate provisional
-        // offsets into the original selection, preserving the native paste event.
+        // Translate provisional offsets into the original selection, keeping
+        // the native paste event separate from ordinary typing.
         const prefix = f.value.slice(0, start),
           suffix = f.value.slice(end)
-        for (const paste of pastes) {
-          const original = paste === pastes[0] && !paste.value
+        for (const paste of el.pastes || []) {
+          const original = paste === el.pastes[0] && !paste.value
           const value = original ? f.value : prefix + paste.value + suffix
           const from = original ? start : start + paste.start
           const to = original ? end : start + paste.end
-          if (remote !== value) this.send({ op: 'edit', id: f.id, value, start: from, end: to })
-          this.send({ ...paste, id: f.id, value, start: from, end: to })
+          if (remote !== value) commands.push({ op: 'edit', id: f.id, value, start: from, end: to })
+          commands.push({ ...paste, id: f.id, value, start: from, end: to })
           remote = value.slice(0, from) + paste.text + value.slice(to)
         }
-        if (remote !== el.value) this.commit()
-        el.pastes = []
+        if (remote !== el.value) commands.push(this.edit(el))
+        el.pastes = null
       }
     }
-    if (reuse && prior.pending) this.key(prior.pending)
+    if (el.pending) commands.push(this.key(el, el.pending))
+    return commands
   }
   pasted(q, r) {
     // A site may cancel a paste or transform its text. Respect its editor result.
@@ -150,23 +151,20 @@ export class Editor {
       .map((n, i) => Math.min(i === 3 ? (f.pad ?? n) : n, (i % 2 ? w : h) / 2) + 'px')
       .join(' ')
   }
-  commit() {
-    const el = this.el
-    if (!el?.confirmed) return
-    this.send({
+  edit(el) {
+    return {
       op: 'edit',
       id: el.remoteId,
       value: el.value,
       start: el.selectionStart,
       end: el.selectionEnd,
-    })
+    }
   }
-  key(key) {
-    const id = this.el.remoteId
-    if (['Escape', 'Tab', 'Enter'].includes(key)) {
+  key(el, key) {
+    if (el === this.el && ['Escape', 'Tab', 'Enter'].includes(key)) {
       this.close()
       view.focus({ preventScroll: true })
     }
-    this.send({ op: 'key', id, key })
+    return { op: 'key', id: el.remoteId, key }
   }
 }
