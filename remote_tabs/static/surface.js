@@ -35,6 +35,7 @@ export class Surface {
     this.scale = 1
     this.strips = new Map()
     this.pins = new Map()
+    this.under = []
     this.archive = new Map()
     this.clear()
     this.fit()
@@ -43,6 +44,8 @@ export class Surface {
   clear() {
     for (const entry of this.strips.values()) dispose(entry.canvas)
     this.strips.clear()
+    this.under.forEach(dispose)
+    this.under = []
     this.archive.clear()
     for (const pin of this.pins.values()) dispose(pin.image)
     this.pins.clear()
@@ -220,20 +223,40 @@ export class Surface {
       this.strips.delete(far)
     }
   }
+  backdrop(r, images) {
+    this.under.forEach(dispose)
+    this.under = r.under.map(([x, y], i) => {
+      const img = images[r.patches.length + i]
+      const c = canvas(img.width / D, img.height / D)
+      c.style.left = css(x / D)
+      c.style.top = css(y / D)
+      c.getContext('2d', { alpha: false }).drawImage(img, 0, 0)
+      c.className = 'backdrop'
+      live.before(c)
+      return c
+    })
+  }
   draw(q, r, images, parts) {
     if (r.top !== undefined) {
-      if (r.rev === this.rev) this.remember(r.top, r.strip, images, r.boxes, parts, r.base)
+      if (r.rev === this.rev) {
+        this.remember(r.top, r.strip, images, r.boxes, parts, r.base)
+        if (r.under && this.strips.get(0)?.id === r.strip) this.backdrop(r, images)
+      }
       return true
     }
     if (!r.frame || (r.frame <= this.frame && !r.reset)) return true
     if (r.reset) this.clear()
+    if (r.base === 'frame' && this.frame !== q.frame) return false
+    if (r.under) {
+      this.backdrop(r, images)
+      images = images.slice(0, r.patches.length)
+    }
     // A cold start at the top carries two independent PNGs, one per strip.
     if (r.ahead) {
       this.remember(H, r.ahead.id, [images[1]], r.ahead.boxes, [{ ...parts[1], y: 0 }])
       parts = [parts[0]]
       images = [images[0]]
     }
-    if (r.base === 'frame' && this.frame !== q.frame) return false
     if (Array.isArray(r.base)) {
       const tiles = r.base.map(id => [...this.strips].find(([, tile]) => tile.id === id))
       if (tiles.some(tile => !tile)) return false

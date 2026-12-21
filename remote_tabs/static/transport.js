@@ -27,10 +27,11 @@ export async function exchange(q, lag, valid) {
   let pos = 4 + size
   const strip = r.strip && (r.top !== undefined || !r.base) ? [] : null
   if (strip && r.shift) strip.push({ shift: r.shift })
-  const parts = (r.patches || []).map(([x, y, n]) => {
+  const patches = r.patches || []
+  const parts = patches.concat(r.under || []).map(([x, y, n], i) => {
     const blob = new Blob([new Uint8Array(raw, pos, n)], { type: 'image/png' })
     pos += n
-    if (strip) strip.push({ x, y, blob })
+    if (strip && i < patches.length) strip.push({ x, y, blob })
     return createImageBitmap(blob)
   })
   const images = await Promise.all(parts)

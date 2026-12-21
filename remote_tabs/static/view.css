@@ -215,6 +215,7 @@ svg {
   inset: 0;
 }
 #strips,
+.backdrop,
 #pins,
 #hint,
 #live,
@@ -223,6 +224,7 @@ svg {
   pointer-events: none;
 }
 #strips canvas,
+.backdrop,
 #live,
 #hint,
 .pin,

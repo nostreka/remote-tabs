@@ -49,6 +49,21 @@ def sample():
     return "data:text/html;base64," + base64.b64encode(data).decode()
 
 
+def with_underlay(answer, data, meta):
+    under = meta.pop("under", None)
+    if under is None:
+        return answer, data
+    # Keep occluded areas separate from the exact frames used for future deltas.
+    regions = []
+    payload = [data]
+    for x, y, encoded in under:
+        png = base64.b64decode(encoded, validate=True)
+        regions.append([x, y, len(png)])
+        payload.append(png)
+    answer["under"] = regions
+    return answer, b"".join(payload)
+
+
 class Tab:
     def __init__(self, browser):
         self.b = browser
@@ -156,7 +171,7 @@ class Tab:
 
     def viewport(self, q, *, reset=False):
         for attempt in range(2):
-            meta = self.inspect("map")
+            meta = self.inspect("map", previous=0 if reset else self.rev)
             rev, y = meta["rev"], meta["y"]
             reset = reset or rev != self.rev
             band = self.animation_band(q, meta) if not (attempt or reset) else None
@@ -238,7 +253,7 @@ class Tab:
                 # A document snapshot can differ from the actual viewport even
                 # at y=0. Always reconcile it once, including on static pages.
                 self.partial = True
-            return answer, data
+            return with_underlay(answer, data, meta)
         return {"refused": "moved"}, b""
 
     def strip(self, q):
@@ -266,7 +281,7 @@ class Tab:
             if len(candidate) == len(raw):
                 base, shift = align(raw, candidate, cached.height, meta["height"])
         patches, data = self.encode.patches(raw, base)
-        return dict(
+        answer = dict(
             strip=self.remember(top, raw, meta["height"]),
             base=source if base is not None else None,
             shift=shift,
@@ -275,7 +290,8 @@ class Tab:
             boxes=meta["boxes"],
             height=meta["height"],
             patches=patches,
-        ), data
+        )
+        return with_underlay(answer, data, meta)
 
     def request(self, q):
         op = q["op"]

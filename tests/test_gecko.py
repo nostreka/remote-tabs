@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: MPL-2.0
 """Offline integration tests against an isolated, unmodified Firefox."""
 
+import io
 import os
 import time
 import unittest
+
+from PIL import Image
 
 from remote_tabs.browser import BrowserError, firefox
 from remote_tabs.protocol import command
@@ -207,6 +210,32 @@ class Interaction(unittest.TestCase):
         reply = self.send("point", x=465, v=465, id=box[0])
         self.assertEqual(reply["focus"]["id"], box[0])
         self.assertTrue(reply["focus"]["multi"])
+
+    def test_floating_button(self):
+        """A floating button must expose its real backdrop for scroll, without mutating the page."""
+        self.browser.content("""
+          const style = 'top:620px;left:1030px;width:80px;height:60px;z-index:50;'
+          const behind = document.createElement('div')
+          behind.style = style + 'position:absolute;background:blue'
+          const button = document.createElement('button')
+          button.style = style + 'position:fixed;background:red;z-index:51'
+          document.body.append(behind,button)
+          this.mutations = 0
+          this.observe = new MutationObserver(list=>this.mutations+=list.length)
+          this.observe.observe(document.body, {subtree:true,attributes:true,childList:true})
+        """)
+        scene = self.send("sync", rev=self.rev + 1)
+        self.assertTrue(scene["reset"])
+        ((x, y, size),) = scene["under"]
+        self.assertEqual((x, y), (2060, 1240))
+        image = Image.open(io.BytesIO(self.data[-size:])).convert("RGB")
+        self.assertEqual(image.getpixel((40, 40)), (0, 0, 255))
+        self.assertEqual(
+            self.browser.content(
+                "return [this.mutations,document.elementFromPoint(1050,640).localName]"
+            ),
+            [0, "button"],
+        )
 
     def test_find_and_select(self):
         """Find should return document coordinates after scrolling and a reverse drag must copy just the matched word."""

@@ -1,4 +1,60 @@
 // SPDX-License-Identifier: MPL-2.0
+// A floating button or footer is visible twice during a gesture if it is
+// baked into the first strip as well as pinned locally. Read the pixels
+// behind small fixed elements in one task. The page never gains a class,
+// style attribute or stylesheet node. Only numeric selectors enter the rule.
+function underlay(nodes) {
+  const regions = [],
+    selectors = []
+  let budget = (innerWidth * innerHeight) / 4
+  for (const el of nodes) {
+    if (
+      !el.isConnected ||
+      el.getRootNode() !== document ||
+      el.closest('dialog,[role=dialog],[aria-modal=true]')
+    )
+      continue
+    const box = el.getBoundingClientRect()
+    const l = Math.max(0, Math.floor(box.left)),
+      t = Math.max(0, Math.floor(box.top))
+    const w = Math.min(innerWidth, Math.ceil(box.right)) - l
+    const h = Math.min(innerHeight, Math.ceil(box.bottom)) - t
+    if (!t || w <= 0 || h <= 0 || w * h > budget) continue
+    const path = []
+    for (let n = el; n && n !== document.documentElement; n = n.parentElement) {
+      let i = 1
+      for (let prev = n.previousElementSibling; prev; prev = prev.previousElementSibling) i++
+      path.unshift(':nth-child(' + i + ')')
+    }
+    if (!path.length) continue
+    selectors.push(':root > ' + path.join(' > '))
+    regions.push({ el, l, t, w, h })
+    budget -= w * h
+    if (regions.length === 6) break
+  }
+  if (!regions.length) return []
+  const uri = 'data:text/css,' + encodeURIComponent(selectors.join(',') + '{opacity:0!important}')
+  const images = []
+  const scale = devicePixelRatio
+  // drawWindow is synchronous. Remove the user rule before scripts or events can run.
+  utils.loadSheetUsingURIString(uri, utils.USER_SHEET)
+  try {
+    for (const { el, l, t, w, h } of regions) {
+      if (getComputedStyle(el).opacity !== '0') continue
+      const canvas = document.createElementNS('http://www.w3.org/1999/xhtml', 'canvas')
+      canvas.width = w * scale
+      canvas.height = h * scale
+      const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true })
+      ctx.scale(scale, scale)
+      ctx.drawWindow(window, l, t, w, h, 'white')
+      images.push([l * scale, t * scale, canvas.toDataURL('image/png').split(',')[1]])
+    }
+  } finally {
+    utils.removeSheetUsingURIString(uri, utils.USER_SHEET)
+  }
+  return images
+}
+
 // Geometry is a prediction for local cursor feedback. Only interact() authorizes clicks.
 function map(q) {
   const state = status()
@@ -16,7 +72,8 @@ function map(q) {
     through = new Set(),
     clips = new Map()
   const page = [0, delta, innerWidth, delta + innerHeight]
-  const fallback = []
+  const fallback = [],
+    fixedNodes = []
   const nodes = utils.nodesFromRect(0, delta, 0, innerWidth, innerHeight, 0, !screen, true, false)
 
   function layer(el) {
@@ -42,6 +99,7 @@ function map(q) {
                 (el.offsetParent || el.parentElement || root).getBoundingClientRect().bottom + state.y
               )
         panels.push([x, y, w, h, top, identity(el), end])
+        if (screen && fixed && y > 0) fixedNodes.push(el)
       }
     } else if (id !== -1 && panels[id][4] === null && style.position === 'absolute') {
       // Menus and callouts can extend beyond the fixed navigation bar.
@@ -188,6 +246,7 @@ function map(q) {
   }
   boxes.push(...fallback)
   if (screen) {
+    store.fixed = fixedNodes
     // A late banner or font swap can invalidate prefetched strips even if
     // the total page height stays constant. Keep only a handful of anchors.
     state.stale = []
@@ -224,6 +283,9 @@ function map(q) {
     store.strips.delete(origin)
     store.strips.set(origin, Array.from(anchors.values()))
     if (store.strips.size > 20) store.strips.delete(store.strips.keys().next().value)
+  }
+  if (origin === 0 && (!screen || q.previous !== state.rev || state.stale.includes(0))) {
+    state.under = state.locked ? [] : underlay(store.fixed || [])
   }
   return { ...state, boxes, panels: screen ? panels : [], scrolls: screen ? scrolls : [] }
 }
