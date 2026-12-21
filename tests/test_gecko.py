@@ -449,7 +449,10 @@ class Interaction(unittest.TestCase):
         visible = self.send("sync", y=1200.5, scroll=True, force=True, strips=ids)
         self.assertEqual(visible["base"], ids)
         # Both full and partial viewport reads must see the scrolled photo.
+        # Reusing the capture file must never leave the tail of a larger frame behind.
+        self.assertEqual(self.tab.gecko.raw.stat().st_size, len(self.tab.raw))
         band = self.tab.gecko.image(self.rev, 180, 16)
+        self.assertEqual(self.tab.gecko.raw.stat().st_size, len(band))
         self.assertEqual(self.tab.raw[360 * ROW + 400 : 360 * ROW + 404], b"\x80\x80\x00\xff")
         self.assertEqual(band[400:404], self.tab.raw[360 * ROW + 400 : 360 * ROW + 404])
         frame = visible["frame"]
