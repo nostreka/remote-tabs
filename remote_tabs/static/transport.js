@@ -24,6 +24,12 @@ const decoder = new TextDecoder()
 // Gecko can interrupt JSON or Blob construction during pagehide when
 // the tab closes. Prepare the payload while the document is active.
 const closeBody = new Blob([JSON.stringify({ view })], { type: 'application/json' })
+if (document.body.hasAttribute('data-thread')) {
+  // Keep the live form between turns without waking Gecko for a frame.
+  setInterval(() => {
+    fetch('/alive', { method: 'POST', body: closeBody, signal: AbortSignal.timeout(10000) }).catch(() => {})
+  }, 120000)
+}
 window.addEventListener('pagehide', e => {
   if (!e.persisted) navigator.sendBeacon('/close', closeBody)
 })

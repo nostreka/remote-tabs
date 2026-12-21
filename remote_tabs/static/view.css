@@ -507,3 +507,58 @@ footer {
     transition: none;
   }
 }
+
+[data-thread] main {
+  width: min(100vw, calc((100dvh - 76px) * 1.6));
+}
+[data-thread] nav {
+  padding: 6px 8px;
+  gap: 6px;
+}
+[data-thread] #stage {
+  border-radius: 0;
+  box-shadow: none;
+}
+[data-thread] .mark,
+[data-thread] #shortcuts,
+[data-thread] #lag,
+[data-thread] #connection,
+[data-thread] #privacy,
+[data-thread] #meter {
+  display: none;
+}
+[data-thread] footer {
+  height: 28px;
+  padding: 0 8px;
+}
+#pages {
+  display: flex;
+  margin-left: auto;
+}
+#pages button {
+  padding: 4px 8px;
+}
+/* Keep semantic actions at the remote hit points. Real pointer gestures
+   bubble to the surface, and Tab stays on the existing Gecko traversal. */
+#projection {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  pointer-events: none;
+}
+#projection p {
+  margin: 0;
+  width: 1px;
+  height: 1px;
+  overflow: clip;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+#projection button {
+  all: unset;
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  transform: translate(-50%, -50%);
+  pointer-events: auto;
+}

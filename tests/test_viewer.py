@@ -17,6 +17,7 @@ class Viewer(unittest.TestCase):
         binary = os.environ.get("FIREFOX", "firefox")
         cmd = [sys.executable, "-m", "remote_tabs.host", "--firefox", binary]
         server = self.enterContext(LocalServer(0, lambda: child(cmd), 60))
+        self.server = server
         self.bridge = server.bridge
         threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
         self.addCleanup(server.shutdown)
@@ -154,3 +155,36 @@ class Viewer(unittest.TestCase):
         self.bridge.session.callback(released.set)
         self.viewer.navigate("go", "about:blank")
         self.assertTrue(released.wait(3), "Viewer did not release its session")
+
+    def test_thread(self):
+        """Snapshot actions must reach the pictured tab and never click a hover replacement."""
+        self.assertFalse(self.viewer.content("return !!document.querySelector('#projection button')"))
+        # Substitute the bundled document only on the trusted side of the test
+        # bridge. The viewer still has to request a thread with an HTTPS address.
+        exchange = self.bridge.exchange
+
+        def offline(owner, q):
+            if q["op"] == "go":
+                q = dict(op="sample", thread=q.get("thread"))
+            return exchange(owner, q)
+
+        self.server.thread = True
+        self.server.initial = "https://example.test/"
+        with patch.object(self.bridge, "exchange", offline):
+            self.viewer.navigate("go", f"http://127.0.0.1:{self.server.server_port}/index.html")
+            self.wait("document.querySelector('#projection p')?.textContent.includes('Gotowe')")
+            self.viewer.content("""
+                this.click = name => document.querySelector('#projection [aria-label="'+name+'"]').click()
+                this.click('Przycisk A')
+            """)
+            self.wait("document.querySelector('#status').textContent.includes('Cel się zmienił')")
+            self.wait("document.querySelector('#projection [aria-label=\"Przycisk B\"]')")
+            self.viewer.content("this.click('Skrzyczne · 1')")
+            self.wait(
+                "document.querySelector('#projection p')?.textContent.includes('Skrzyczne') && "
+                "!document.querySelector('#projection p').textContent.includes('Gotowe')"
+            )
+            self.viewer.content("this.click('Edytuj: Szukaj w przewodniku')")
+            self.wait("document.querySelector('#edit.confirmed')")
+            self.viewer.content("document.execCommand('insertText', false, 'Zażółć')")
+            self.wait("document.querySelector('#projection p').textContent.includes('Zażółć')")

@@ -141,6 +141,7 @@ function field(bind) {
   // Search widgets sometimes replace the field when the suggestion bundle arrives.
   if (
     !bind &&
+    !store.thread &&
     previous &&
     previous.el !== el &&
     (!previous.el.isConnected || !previous.el.getClientRects().length) &&

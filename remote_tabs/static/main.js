@@ -24,6 +24,8 @@ const selection = new PageSelection(editor, report)
 const finder = new Finder(surface, enqueue, report, activity)
 const id = $('url'),
   hint = $('hint')
+const thread = document.body.hasAttribute('data-thread')
+const projection = $('projection')
 const now = () => performance.now()
 const queue = []
 const inflight = new Map()
@@ -82,7 +84,51 @@ function activity() {
   lastUser = now()
 }
 function valid() {
-  return !!surface.rev && !loading && !document.hidden
+  return !!surface.rev && !loading && (thread || !document.hidden)
+}
+// A snapshot ref belongs to a particular node. Keep it across idle repaints
+// but disconnect it when the remote target, document or viewport changes.
+let projected = ''
+function project(scene) {
+  if (!thread) return
+  $('pages').hidden = !scene || scene.locked || scene.height <= H
+  if (scene) {
+    $('up').disabled = scene.y <= 0
+    $('down').disabled = scene.y >= scene.height - H
+  }
+  const key = scene ? JSON.stringify([scene.rev, scene.y, scene.controls]) : ''
+  if (key !== projected) {
+    projected = key
+    projection.replaceChildren()
+    projection.hidden = !scene
+    if (!scene) return
+    projection.append(document.createElement('p'))
+    for (const { id, x, v, name, link, field } of scene.controls || []) {
+      const button = document.createElement('button')
+      button.tabIndex = -1
+      button.remoteId = id
+      button.setAttribute('aria-label', field ? 'Edytuj: ' + name : name)
+      if (link) button.setAttribute('role', 'link')
+      button.style.left = x + 'px'
+      button.style.top = scene.y + v + 'px'
+      button.onclick = e => {
+        if (e.detail) return // physical clicks use the surface handlers
+        if (!button.isConnected || !valid() || scrolling || Math.abs(surface.y - scene.y) > 0.5)
+          return
+        activity()
+        editor.close()
+        selection.clear()
+        move++
+        keyboard = pointer = exact = down = null
+        hint.hidden = true
+        view.focus({ preventScroll: true })
+        enqueue({ op: 'point', id, x, v, y: scene.y })
+      }
+      projection.append(button)
+    }
+  }
+  if (scene && projection.firstChild.textContent !== scene.text)
+    projection.firstChild.textContent = scene.text || ''
 }
 function displayURL(url) {
   if (sceneURL === url) return
@@ -92,6 +138,7 @@ function displayURL(url) {
   document.title = (url ? new URL(url).hostname : 'Próba') + ' · Remote Tabs'
 }
 function stop(message) {
+  project()
   epoch++
   queue.length = 0
   surface.clear()
@@ -112,6 +159,7 @@ function stop(message) {
   $('engine').textContent = 'Firefox'
 }
 function navigate(q) {
+  project()
   epoch++
   editor.close()
   queue.length = 0
@@ -224,7 +272,10 @@ function prefetch(top) {
   return request
 }
 async function refresh() {
-  if (!valid() || now() - lastUser > 45000) return
+  if (!valid()) return
+  // A background thread can receive explicit clicks and edits. Refresh the
+  // result of that action without continuously polling or prefetching pages.
+  if (!needFrame && !scrolling && (document.hidden || now() - lastUser > 45000)) return
   // Local decodes need not wait for Gecko or the current network response.
   if (scrolling) {
     for (const top of surface.wanted(true)) {
@@ -238,7 +289,7 @@ async function refresh() {
   if ((working || background) && (!scrolling || settled)) return
   // Overlap network waits, with one extra request during a fast fling.
   // The host still processes only one capture at a time.
-  const needed = surface
+  const needed = document.hidden ? [] : surface
     .wanted(scrolling)
     .filter(top => !inflight.has(top) && (failedStrips.get(top) || 0) < t)
   // A page can already be interactive while fonts and images are arriving.
@@ -354,6 +405,7 @@ async function perform(q, foreground, draft) {
       editor.position()
       frameErrors = 0
       if (!scrolling) {
+        project(r)
         highlight()
         if (q.scroll && pointer) hoverSoon(35)
       }
@@ -373,7 +425,7 @@ async function perform(q, foreground, draft) {
           editor.close()
           report(errors.focus, true)
         }
-      } else if (r.focus && canFocus) {
+      } else if (r.focus && canFocus && (!thread || r.focus.id === q.id)) {
         editor.open(r.focus)
       }
       if (!r.frame) askFrame(60)
@@ -381,7 +433,7 @@ async function perform(q, foreground, draft) {
       if (r.focus?.id === q.id && !queue.some(a => a.id === q.id)) editor.update(q.id, r.focus)
       askFrame()
     } else if (q.op === 'key' && canFocus && !r.reset) {
-      if (r.exited) (q.shift ? $('delay') : id).focus()
+      if (r.exited) (q.shift ? $(thread ? 'lookup' : 'delay') : id).focus()
       else if (r.focus && q.key === 'Tab') editor.open(r.focus)
       else if (r.tabstop && q.key === 'Tab') {
         keyboard = r.tabstop
@@ -401,6 +453,7 @@ async function perform(q, foreground, draft) {
     }
     if (q.op === 'point' || q.op === 'key') {
       checkAt = Math.min(checkAt, now() + 90)
+      if (thread && document.hidden && !r.reset) askFrame(90)
       if (!r.reset && pointer && !editor.el) hoverSoon()
     }
   } catch (e) {
@@ -414,6 +467,11 @@ async function perform(q, foreground, draft) {
       ['changed', 'stale'].includes(reason) ||
       (reason === 'moved' && (!foreground || q.op === 'sync'))
     ) {
+      if (thread && foreground && q.op === 'point') {
+        project()
+        if (draft && editor.el === draft) editor.close()
+        report(errors.moved, true)
+      }
       exact = null
       if (++frameErrors <= 4) askFrame(65)
       else {
@@ -435,7 +493,10 @@ async function perform(q, foreground, draft) {
       exact = null
       report(errors[reason] || errors.render, true)
       askFrame(20)
-      if (reason === 'moved') hoverSoon()
+      if (reason === 'moved') {
+        project()
+        hoverSoon()
+      }
     }
   } finally {
     for (const img of response?.images || []) img.close()
@@ -548,6 +609,11 @@ view.addEventListener('pointerdown', e => {
   view.setPointerCapture(e.pointerId)
   track(e)
   const target = aim()
+  if (e.target.remoteId && e.target.remoteId !== target?.id) {
+    report(errors.moved, true)
+    askFrame()
+    return
+  }
   down = { ...pointer, target, id: target?.id || exact?.id, y: surface.y }
   move++
   hint.classList.add('down')
@@ -620,6 +686,7 @@ view.addEventListener(
     move++
     scrollStamp++
     scrolling = true
+    project()
     quiet = now()
     exact = lastWheel = null
     editor.position()
@@ -694,7 +761,7 @@ $('address').onsubmit = e => {
 id.onfocus = () => id.select()
 id.onkeydown = e => {
   if (e.key === 'Escape') {
-    id.value = sceneURL
+    id.value = sceneURL || ''
     view.focus({ preventScroll: true })
   }
 }
@@ -711,5 +778,18 @@ function openShortcut() {
   if (name === 'sample') navigate({ op: 'sample' })
   else navigate({ op: 'go', url: Object.hasOwn(sites, name) ? sites[name] : sites.wiki })
 }
-window.addEventListener('hashchange', openShortcut)
-openShortcut()
+if (thread) {
+  // The native browser's scroll action targets the window. Offer the same
+  // gesture on the inner canvas scroller via named buttons.
+  $('up').onclick = () => view.scrollBy(0, -0.8 * view.clientHeight)
+  $('down').onclick = () => view.scrollBy(0, 0.8 * view.clientHeight)
+  const url = document.body.dataset.thread
+  if (url) navigate({ op: 'go', url })
+  else {
+    $('message').textContent = 'Wpisz publiczny adres HTTPS w pasku powyżej.'
+    id.focus()
+  }
+} else {
+  window.addEventListener('hashchange', openShortcut)
+  openShortcut()
+}

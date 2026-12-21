@@ -39,10 +39,13 @@ def command(d):
     if type(d) is not dict:
         raise ValueError()
     op = d["op"]
-    if op == "go":
-        return dict(op=op, url=address(d["url"]), jxl=d.get("jxl") is True)
-    if op == "sample":
-        return dict(op=op, jxl=d.get("jxl") is True)
+    if op in ("go", "sample"):
+        q = dict(op=op, jxl=d.get("jxl") is True)
+        if op == "go":
+            q["url"] = address(d["url"])
+        if d.get("thread") is True:
+            q["thread"] = True
+        return q
     if op not in (
         *NAVIGATION,
         "sync",
