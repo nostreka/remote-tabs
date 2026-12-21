@@ -5,6 +5,7 @@ import ctypes as c
 import mmap
 import struct
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
@@ -75,6 +76,7 @@ class Encoder:
         block_args = [c.c_char_p, c.c_void_p, c.c_int, c.c_int]
         self.lz4.LZ4_compress_fast.argtypes = [*block_args, c.c_int]
         self.lz4.LZ4_decompress_safe.argtypes = block_args
+        self.worker = ThreadPoolExecutor(max_workers=1)
         self.width = width
         self.height = height
         self.rects = (Rect * (((width + 127) // 128) * ((height + 127) // 128)))()
@@ -119,24 +121,43 @@ class Encoder:
                 rects = patches
             elif sum(c.area() for c in cells) < self.width * h * 0.72:
                 mask = base
-        parts = []
-        offsets = []
-        for r in rects:
+        # Full captures dominate encode time. Two independent PNGs can run
+        # concurrently on both machines, sharing the existing scratch space.
+        split = base is None and h >= 256 and self.width * h >= 1_000_000
+        if split:
+            middle = h // 2
+            rects = [Rect(0, 0, self.width, middle), Rect(0, middle, self.width, h - middle)]
+
+        def encode(r):
+            cap = len(self.output) // 2 if split else len(self.output)
+            start = cap if split and r.y else 0
+            rows = c.byref(self.rows, r.y * (self.width * 4 + 1))
             n = self.lib.encode(
-                data, mask, self.width, h, r, self.rows, self.output, len(self.output)
+                data, mask, self.width, h, r, rows, c.byref(self.output, start), cap
             )
             if not n:
                 raise RuntimeError("image encoding failed")
             # End the PNG stream with the zlib checksum in its own IDAT.
             # With a single IDAT, the Gecko 162 decoder on macOS can return
             # a white final row on otherwise lossless Retina-sized bitmaps.
-            png = (
+            end = start + n
+            return (
                 b"\x89PNG\r\n\x1a\n"
                 + chunk(b"IHDR", struct.pack("!IIBBBBB", r.w, r.h, 8, 6 if mask else 2, 0, 0, 0))
-                + chunk(b"IDAT", self.output[: n - 4])
-                + chunk(b"IDAT", self.output[n - 4 : n])
+                + chunk(b"IDAT", self.output[start : end - 4])
+                + chunk(b"IDAT", self.output[end - 4 : end])
                 + chunk(b"IEND", b"")
             )
-            offsets.append([r.x, r.y + offset, len(png), r.w, r.h])
-            parts.append(png)
+
+        if split:
+            other = self.worker.submit(encode, rects[1])
+            try:
+                first = encode(rects[0])
+            finally:
+                # The worker must release its buffers even on failure.
+                second = other.result()
+            parts = [first, second]
+        else:
+            parts = [encode(r) for r in rects]
+        offsets = [[r.x, r.y + offset, len(png), r.w, r.h] for r, png in zip(rects, parts)]
         return offsets, b"".join(parts)

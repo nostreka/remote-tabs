@@ -284,7 +284,11 @@ class Interaction(unittest.TestCase):
         """A scroll on the very first frame must have a complete second screen and valid hit boxes."""
         ahead = self.first["ahead"]
         self.assertTrue(ahead["boxes"])
-        self.assertEqual([p[1] for p in self.first["patches"]], [0, 1600])
+        row = 0
+        for x, y, _, w, h in self.first["patches"]:
+            self.assertEqual((x, y, w), (0, row, 2560))
+            row += h
+        self.assertEqual(row, 3200)
         ids = [self.first["strip"], ahead["id"]]
         reply = self.send("sync", y=345.5, scroll=True, strips=ids)
         self.assertEqual(reply["base"], ids)
@@ -310,7 +314,7 @@ class Interaction(unittest.TestCase):
         self.assertIsNone(self.tab.reference({"strips": ids}, 799.5)[0])
         replacement = self.send("strip", y=800, strip=second["strip"])
         self.assertIsNone(replacement["base"])
-        self.assertEqual(replacement["patches"][0][3:], [2560, 1600])
+        self.assertEqual(sum(p[3] * p[4] for p in replacement["patches"]), 2560 * 1600)
         short = self.tab.remember(0, self.tab.raw[: ROW * 1400], 700)
         self.assertIsNone(self.tab.reference({"strips": [short, replacement["strip"]]}, 250)[0])
 

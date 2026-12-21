@@ -10,11 +10,11 @@ from remote_tabs.pixels import Encoder
 
 class ImageTransport(unittest.TestCase):
     def test_roundtrip(self):
-        """A sparse update crossing partial 128px cells must reconstruct the exact RGB pixels."""
-        size = (529, 391)
-        image = Image.new("RGB", size, "white")
-        encoder = Encoder(*size)
+        """Parallel bands and sparse updates must preserve pixels across odd heights and partial cells."""
+        size = (1281, 793)
         rng = random.Random(1)
+        image = Image.frombytes("RGB", size, rng.randbytes(size[0] * size[1] * 3))
+        encoder = Encoder(*size)
         raw = None
         target = Image.new("RGB", size)
         for step in range(5):
@@ -23,7 +23,7 @@ class ImageTransport(unittest.TestCase):
                     Image.frombytes("RGB", (270, 74), rng.randbytes(270 * 74 * 3)), (11, 99)
                 )
             if step == 2:
-                for pos in [(0, 0), (128, 127), (528, 390), (230, 327)]:
+                for pos in [(0, 0), (128, 127), (1280, 792), (230, 396)]:
                     image.putpixel(pos, (51, 102, 201))
             if step == 3:
                 image = Image.frombytes("RGB", size, rng.randbytes(size[0] * size[1] * 3))

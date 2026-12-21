@@ -309,6 +309,7 @@ async function perform(q, foreground, draft) {
     }
     if (!r.reset && r.rev !== surface.rev) return
     if (q.op === 'strip' && !r.reset) {
+      if (!r.base && !scrolling) surface.delivery = ms
       surface.draw(q, r, images, strip)
       return
     }

@@ -57,6 +57,7 @@ export class Surface {
     this.height = H
     this.direction = 1
     this.speed = 0
+    this.delivery = 0
     this.when = 0
     this.last = 0
     live.hidden = true
@@ -125,13 +126,15 @@ export class Surface {
     if (!this.scene || this.scene.locked) return []
     const first = Math.floor((this.destination ?? this.y) / H) * H
     const fast = this.speed > 1.4 && performance.now() - this.when < 180
+    // At the start there is no previous strip. Use the spare slot ahead
+    // when a single delivery takes more than a quarter of a fast gesture.
     const order =
       this.destination != null
         ? [0, 1, -1, 2]
         : this.direction > 0 || !first
           ? fast
             ? [0, 1, 2, 3, 4]
-            : [0, 1, 2, -1]
+            : [0, 1, 2, !first && this.delivery > 240 ? 3 : -1]
           : fast
             ? [0, 1, -1, -2, -3]
             : [0, 1, -1, -2]
@@ -208,9 +211,12 @@ export class Surface {
       this.archive.get(top).stale = true
     }
     let c = previous?.canvas
-    if (!base && c?.height !== images[0].height) {
+    const height = !parts
+      ? images[0].height
+      : parts.reduce((max, p) => (p.blob ? Math.max(max, p.y + p.h) : max), 0)
+    if (!base && c?.height !== height) {
       if (c) dispose(c)
-      c = canvas(W, images[0].height / D)
+      c = canvas(W, height / D)
       c.style.top = css(top)
       $('strips').append(c)
     }
@@ -262,11 +268,14 @@ export class Surface {
       this.backdrop(r, images)
       images = images.slice(0, r.patches.length)
     }
-    // A cold start at the top carries two independent PNGs, one per strip.
+    // A cold start carries two independent strips. Rebase the second
+    // one's patches so it can also be decoded from the archive later.
     if (r.ahead) {
-      this.remember(H, r.ahead.id, [images[1]], r.ahead.boxes, [{ ...parts[1], y: 0 }])
-      parts = [parts[0]]
-      images = [images[0]]
+      const i = parts.findIndex(p => p.y >= H * D)
+      const next = parts.slice(i).map(p => ({ ...p, y: p.y - H * D }))
+      this.remember(H, r.ahead.id, images.slice(i), r.ahead.boxes, next)
+      parts = parts.slice(0, i)
+      images = images.slice(0, i)
     }
     if (Array.isArray(r.base)) {
       const tiles = r.base.map(id => [...this.strips].find(([, tile]) => tile.id === id))
@@ -289,7 +298,7 @@ export class Surface {
     live.style.top = css(r.y)
     live.hidden = false
     for (const top of r.stale || []) this.invalidate(top, r.frame)
-    if (r.strip) this.remember(0, r.strip, [live], r.boxes, parts)
+    if (r.strip) this.remember(0, r.strip, parts ? images : [live], r.boxes, parts)
     this.updatePins(r, images)
     live.style.clipPath = Math.abs(this.y - r.y) > 0.5 ? this.movingClip : 'none'
     return true
