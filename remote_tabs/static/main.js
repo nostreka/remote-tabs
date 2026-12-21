@@ -1,501 +1,608 @@
 // SPDX-License-Identifier: MPL-2.0
-import {$,view,place,Surface,H} from './surface.js'
-import {Editor} from './editor.js'
-import {Finder,paintSelection,previewSelection} from './text.js'
-import {exchange} from './transport.js'
+import { $, view, place, Surface, H } from './surface.js'
+import { Editor } from './editor.js'
+import { Finder, paintSelection, previewSelection } from './text.js'
+import { exchange } from './transport.js'
 
-const sites={
-  wiki:'https://pl.wikipedia.org/wiki/Beskid_%C5%9Al%C4%85ski',
-  onet:'https://www.onet.pl/',
-  mdn:'https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/position',
+const sites = {
+  wiki: 'https://pl.wikipedia.org/wiki/Beskid_%C5%9Al%C4%85ski',
+  onet: 'https://www.onet.pl/',
+  mdn: 'https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/position',
 }
-const errors={
-  request:'Podaj poprawny publiczny adres HTTPS.',
-  render:'Firefox nie mógł pokazać tej strony.',
-  protected:'To pole jest wyłączone w sesji testowej.',
-  moved:'Cel się zmienił. Sprawdź go przed ponownym kliknięciem.',
-  focus:'Pole straciło fokus. Kliknij je ponownie.',
-  connection:'Przerwano połączenie z przeglądarką.',
-  expired:'Sesja wygasła. Otwórz stronę ponownie.',
+const errors = {
+  request: 'Podaj poprawny publiczny adres HTTPS.',
+  render: 'Firefox nie mógł pokazać tej strony.',
+  protected: 'To pole jest wyłączone w sesji testowej.',
+  moved: 'Cel się zmienił. Sprawdź go przed ponownym kliknięciem.',
+  focus: 'Pole straciło fokus. Kliknij je ponownie.',
+  connection: 'Przerwano połączenie z przeglądarką.',
+  expired: 'Sesja wygasła. Otwórz stronę ponownie.',
 }
-const surface=new Surface()
-const editor=new Editor(surface,enqueue,report)
-const finder=new Finder(surface,enqueue,report,activity)
-const id=$('url'), hint=$('hint')
-const now=()=>performance.now()
-const queue=[]
-const inflight=new Set()
-let epoch=0, working=false, loading=false, background=false
-let sceneURL='', nextPage, pointer=null, exact=null, down=null, selection=''
-let timer, due=Infinity, lastUser=now(), scrollStamp=0, scrolling=false
-let needFrame=0, checkAt=0, idle=0, hoverTimer, hovering=false, move=0
-let notice='', warning=false, quiet=0, failedStrips=new Map()
-let lastWheel=null, frameErrors=0, clearNotice, selectionId=0
+const surface = new Surface()
+const editor = new Editor(surface, enqueue, report)
+const finder = new Finder(surface, enqueue, report, activity)
+const id = $('url'),
+  hint = $('hint')
+const now = () => performance.now()
+const queue = []
+const inflight = new Set()
+let epoch = 0,
+  working = false,
+  loading = false,
+  background = false
+let sceneURL = '',
+  nextPage,
+  pointer = null,
+  exact = null,
+  down = null,
+  selection = ''
+let timer,
+  due = Infinity,
+  lastUser = now(),
+  scrollStamp = 0,
+  scrolling = false
+let needFrame = 0,
+  checkAt = 0,
+  idle = 0,
+  hoverTimer,
+  hovering = false,
+  move = 0
+let notice = '',
+  warning = false,
+  quiet = 0,
+  failedStrips = new Map()
+let lastWheel = null,
+  frameErrors = 0,
+  clearNotice,
+  selectionId = 0
 
 function clearSelection() {
   selectionId++
-  selection=''
+  selection = ''
   paintSelection()
 }
 
-function report(text='',warn=false,duration=3200) {
-  notice=text
-  warning=warn
+function report(text = '', warn = false, duration = 3200) {
+  notice = text
+  warning = warn
   clearTimeout(clearNotice)
-  if(text) clearNotice=setTimeout(()=>{notice='';status()},duration)
+  if (text)
+    clearNotice = setTimeout(() => {
+      notice = ''
+      status()
+    }, duration)
   status()
 }
 function status() {
-  const link=exact?.url
-  const show=notice && (warning || !link)
-  $('status').textContent=show?notice:link||''
-  $('status').classList.toggle('warn',!!(show && warning))
+  const link = exact?.url
+  const show = notice && (warning || !link)
+  $('status').textContent = show ? notice : link || ''
+  $('status').classList.toggle('warn', !!(show && warning))
 }
 function activity() {
-  if(now()-lastUser>3500) schedule(0)
-  lastUser=now()
+  if (now() - lastUser > 3500) schedule(0)
+  lastUser = now()
 }
-function valid() {return !!surface.rev && !loading && !document.hidden}
+function valid() {
+  return !!surface.rev && !loading && !document.hidden
+}
 function displayURL(url) {
-  if(sceneURL===url) return
-  sceneURL=url
-  if(document.activeElement!==id) id.value=sceneURL
-  id.placeholder=url?'Wpisz adres strony':'Strona testowa'
-  document.title=(url?new URL(url).hostname:'Próba')+' · Remote Tabs'
+  if (sceneURL === url) return
+  sceneURL = url
+  if (document.activeElement !== id) id.value = sceneURL
+  id.placeholder = url ? 'Wpisz adres strony' : 'Strona testowa'
+  document.title = (url ? new URL(url).hostname : 'Próba') + ' · Remote Tabs'
 }
 function stop(message) {
   epoch++
-  queue.length=0
+  queue.length = 0
   surface.clear()
   editor.close()
   finder.reset()
   clearSelection()
-  $('lookup').disabled=true
-  loading=false
-  $('back').disabled=$('forward').disabled=$('reload').disabled=true
-  pointer=exact=down=null
+  $('lookup').disabled = true
+  loading = false
+  $('back').disabled = $('forward').disabled = $('reload').disabled = true
+  pointer = exact = down = null
   report('')
   delete document.body.dataset.ready
-  $('splash').hidden=false
-  $('progress').hidden=true
-  $('retry').hidden=false
-  $('message').textContent=message
-  $('meter').textContent=''
-  $('engine').textContent='Firefox'
+  $('splash').hidden = false
+  $('progress').hidden = true
+  $('retry').hidden = false
+  $('message').textContent = message
+  $('meter').textContent = ''
+  $('engine').textContent = 'Firefox'
 }
 function navigate(q) {
   epoch++
   editor.close()
-  queue.length=0
-  pointer=exact=down=null
+  queue.length = 0
+  pointer = exact = down = null
   move++
-  loading=true
+  loading = true
   finder.reset()
-  $('lookup').disabled=true
+  $('lookup').disabled = true
   clearSelection()
-  hint.hidden=true
+  hint.hidden = true
   failedStrips.clear()
   activity()
-  $('retry').hidden=true
-  $('progress').hidden=false
-  if(!surface.rev) {
-    $('splash').hidden=false
-    $('message').textContent='Łączę z Firefoksem…'
+  $('retry').hidden = true
+  $('progress').hidden = false
+  if (!surface.rev) {
+    $('splash').hidden = false
+    $('message').textContent = 'Łączę z Firefoksem…'
   }
-  if(q.url) id.value=q.url
-  if(q.op==='go'||q.op==='sample') nextPage=q
+  if (q.url) id.value = q.url
+  if (q.op === 'go' || q.op === 'sample') nextPage = q
   report('Otwieram stronę…')
   id.blur()
   enqueue(q)
 }
 
 function enqueue(q) {
-  const previous=queue.at(-1)
-  if(['edit','wheel'].includes(q.op) && previous?.op===q.op && previous.id===q.id) queue.pop()
-  queue.push({...q,rev:surface.rev,stamp:scrollStamp})
+  const previous = queue.at(-1)
+  if (['edit', 'wheel'].includes(q.op) && previous?.op === q.op && previous.id === q.id) queue.pop()
+  queue.push({ ...q, rev: surface.rev, stamp: scrollStamp })
   pump()
 }
 async function pump() {
-  if(working) return
-  working=true
+  if (working) return
+  working = true
   try {
-    while(queue.length) {
-      const q=queue.shift()
-      if(q.stamp!==scrollStamp && q.op==='hover') continue
-      await perform({...q,...surface.references},true)
+    while (queue.length) {
+      const q = queue.shift()
+      if (q.stamp !== scrollStamp && q.op === 'hover') continue
+      await perform({ ...q, ...surface.references }, true)
     }
   } finally {
-    working=false
+    working = false
     schedule(0)
   }
 }
-function schedule(ms=0) {
-  const at=now()+ms
-  if(due<=at) return
+function schedule(ms = 0) {
+  const at = now() + ms
+  if (due <= at) return
   clearTimeout(timer)
-  due=at
-  timer=setTimeout(()=>{due=Infinity;refresh()},Math.max(0,ms))
+  due = at
+  timer = setTimeout(
+    () => {
+      due = Infinity
+      refresh()
+    },
+    Math.max(0, ms)
+  )
 }
-function askFrame(ms=0) {
-  needFrame=now()+ms
+function askFrame(ms = 0) {
+  needFrame = now() + ms
   schedule(ms)
 }
 function prefetch(top) {
   inflight.add(top)
-  const q={op:'strip',rev:surface.rev,y:top,strip:surface.stripBase(top)}
-  if(scrolling && Math.abs(surface.y-surface.scene.y)>H/2) {
-    q.follow=surface.y
-    q.frame=surface.frame
+  const q = { op: 'strip', rev: surface.rev, y: top, strip: surface.stripBase(top) }
+  if (scrolling && Math.abs(surface.y - surface.scene.y) > H / 2) {
+    q.follow = surface.y
+    q.frame = surface.frame
   }
-  perform(q,false).finally(()=>{
+  perform(q, false).finally(() => {
     inflight.delete(top)
     schedule()
   })
 }
 async function refresh() {
-  if(!valid() || now()-lastUser>45000) return
+  if (!valid() || now() - lastUser > 45000) return
   // Local decodes need not wait for Gecko or the current network response.
-  if(scrolling) {
-    for(const top of surface.wanted(true)) {
-      if(surface.archive.has(top) && !inflight.has(top)) prefetch(top)
+  if (scrolling) {
+    for (const top of surface.wanted(true)) {
+      if (surface.archive.has(top) && !inflight.has(top)) prefetch(top)
     }
   }
-  const y=surface.y,t=now()
+  const y = surface.y,
+    t = now()
   let q
-  const settled=scrolling && t-quiet>=52
-  if(working || (background && (!scrolling || settled))) return
+  const settled = scrolling && t - quiet >= 52
+  if (working || (background && (!scrolling || settled))) return
   // Overlap network waits, with one extra request during a fast fling.
   // The host still processes only one capture at a time.
-  const needed=surface.wanted(scrolling).filter(top=>!inflight.has(top) && (failedStrips.get(top)||0)<t)
+  const needed = surface
+    .wanted(scrolling)
+    .filter(top => !inflight.has(top) && (failedStrips.get(top) || 0) < t)
   // A page can already be interactive while fonts and images are arriving.
   // Reserve the next capture for it before fetching a second unseen strip.
-  const loadingPage=surface.scene?.loading || surface.scene?.reset
-  const slots=(scrolling && surface.speed>3?3:scrolling||($('delay').checked && !loadingPage)?2:1)-inflight.size
-  if(settled || (!scrolling && ((needFrame && t>=needFrame) || t>=checkAt))) {
-    q={op:'sync',scroll:settled,force:!!needFrame}
-    needFrame=0
-  }else if(needed.length && slots>0) {
-    for(const top of needed.slice(0,slots)) prefetch(top)
-    if(!scrolling) schedule(checkAt-t)
+  const loadingPage = surface.scene?.loading || surface.scene?.reset
+  const slots =
+    (scrolling && surface.speed > 3 ? 3 : scrolling || ($('delay').checked && !loadingPage) ? 2 : 1) -
+    inflight.size
+  if (settled || (!scrolling && ((needFrame && t >= needFrame) || t >= checkAt))) {
+    q = { op: 'sync', scroll: settled, force: !!needFrame }
+    needFrame = 0
+  } else if (needed.length && slots > 0) {
+    for (const top of needed.slice(0, slots)) prefetch(top)
+    if (!scrolling) schedule(checkAt - t)
     return
-  }else{
-    schedule(scrolling?55-(t-quiet):Math.min(checkAt-t,needFrame?needFrame-t:Infinity))
+  } else {
+    schedule(scrolling ? 55 - (t - quiet) : Math.min(checkAt - t, needFrame ? needFrame - t : Infinity))
     return
   }
-  background=true
+  background = true
   try {
-    await perform({y,rev:surface.rev,stamp:scrollStamp,...surface.references,...q},false)
+    await perform({ y, rev: surface.rev, stamp: scrollStamp, ...surface.references, ...q }, false)
   } finally {
-    background=false
+    background = false
     schedule(0)
   }
 }
 
-async function perform(q,foreground) {
-  const gen=epoch
-  const current=()=>gen===epoch && (q.op!=='strip' || Math.abs(q.y-surface.y)<H*4)
+async function perform(q, foreground) {
+  const gen = epoch
+  const current = () => gen === epoch && (q.op !== 'strip' || Math.abs(q.y - surface.y) < H * 4)
   let response
   try {
-    if(q.op==='strip' && await surface.recall(q.y)) return
-    response=await exchange(q,$('delay').checked,current)
-    if(!response) return
-    const {r,images,strip,ms,bytes}=response
-    if(r.reset) {
-      if(!loading && r.frame<=surface.frame) return
+    if (q.op === 'strip' && (await surface.recall(q.y))) return
+    response = await exchange(q, $('delay').checked, current)
+    if (!response) return
+    const { r, images, strip, ms, bytes } = response
+    if (r.reset) {
+      if (!loading && r.frame <= surface.frame) return
       epoch++
-      queue.length=0
-      loading=scrolling=false
-      needFrame=0
-      idle=0
+      queue.length = 0
+      loading = scrolling = false
+      needFrame = 0
+      idle = 0
       editor.close()
       finder.reset()
       clearSelection()
-      $('lookup').disabled=false
+      $('lookup').disabled = false
       move++
-      pointer=down=exact=null
-      hint.hidden=true
-      view.style.cursor='default'
+      pointer = down = exact = null
+      hint.hidden = true
+      view.style.cursor = 'default'
       failedStrips.clear()
-      frameErrors=0
-      nextPage=r.url?{op:'go',url:r.url}:{op:'sample'}
+      frameErrors = 0
+      nextPage = r.url ? { op: 'go', url: r.url } : { op: 'sample' }
       displayURL(r.url)
-      id.value=r.url
-      id.placeholder=r.url?'Wpisz adres strony':'Strona testowa'
-      $('engine').textContent='Firefox '+r.version
-      $('splash').hidden=true
-      $('progress').hidden=true
-      $('reload').disabled=false
-      document.body.dataset.ready='true'
-      view.focus({preventScroll:true})
+      id.value = r.url
+      id.placeholder = r.url ? 'Wpisz adres strony' : 'Strona testowa'
+      $('engine').textContent = 'Firefox ' + r.version
+      $('splash').hidden = true
+      $('progress').hidden = true
+      $('reload').disabled = false
+      document.body.dataset.ready = 'true'
+      view.focus({ preventScroll: true })
       report('')
       activity()
     }
-    if(!r.reset && r.rev!==surface.rev) return
-    if(q.op==='strip' && !r.reset) {
-      if(Math.abs(q.y-surface.y)<H*4) surface.draw(q,r,images,strip)
+    if (!r.reset && r.rev !== surface.rev) return
+    if (q.op === 'strip' && !r.reset) {
+      if (Math.abs(q.y - surface.y) < H * 4) surface.draw(q, r, images, strip)
       return
     }
-    if(r.frame && (r.reset || r.frame>surface.frame)) {
-      const resize=r.height!==surface.height
-      if(!surface.draw(q,r,images,strip)) {askFrame();return}
-      if(resize && !r.reset) finder.reflow()
-      if(!down && selection) paintSelection()
-      if(r.reset || (q.stamp===scrollStamp && (!scrolling || q.scroll || foreground))) {
-        scrolling=false
-        if(Math.abs(r.y-surface.y)>.5 || r.reset) surface.jump(r.y)
+    if (r.frame && (r.reset || r.frame > surface.frame)) {
+      const resize = r.height !== surface.height
+      if (!surface.draw(q, r, images, strip)) {
+        askFrame()
+        return
       }
-      if(!r.reset) displayURL(r.url)
-      if(images.length) {
-        $('meter').textContent=Math.round(ms)+' ms · '+(bytes>=1000000?(bytes/1000000).toFixed(2)+' MB':Math.max(1,Math.round(bytes/1000))+' kB')
+      if (resize && !r.reset) finder.reflow()
+      if (!down && selection) paintSelection()
+      if (r.reset || (q.stamp === scrollStamp && (!scrolling || q.scroll || foreground))) {
+        scrolling = false
+        if (Math.abs(r.y - surface.y) > 0.5 || r.reset) surface.jump(r.y)
       }
-      if(r.back!==undefined) {
-        $('back').disabled=!r.back
-        $('forward').disabled=!r.forward
+      if (!r.reset) displayURL(r.url)
+      if (images.length) {
+        $('meter').textContent =
+          Math.round(ms) +
+          ' ms · ' +
+          (bytes >= 1000000
+            ? (bytes / 1000000).toFixed(2) + ' MB'
+            : Math.max(1, Math.round(bytes / 1000)) + ' kB')
       }
-      if(r.field && r.field.id===editor.el?.remoteId) {
-        editor.el.field={...editor.el.field,...r.field}
-        editor.el.origin=r.y
+      if (r.back !== undefined) {
+        $('back').disabled = !r.back
+        $('forward').disabled = !r.forward
       }
-      if(pointer && !scrolling && !down) {
-        exact=(r.pointer?.x===pointer.x && r.pointer?.v===pointer.v)?r.pointer:null
+      if (r.field && r.field.id === editor.el?.remoteId) {
+        editor.el.field = { ...editor.el.field, ...r.field }
+        editor.el.origin = r.y
+      }
+      if (pointer && !scrolling && !down) {
+        exact = r.pointer?.x === pointer.x && r.pointer?.v === pointer.v ? r.pointer : null
       }
       editor.position()
-      frameErrors=0
-      if(!scrolling) {
+      frameErrors = 0
+      if (!scrolling) {
         highlight()
-        if(q.scroll && pointer) hoverSoon(35)
+        if (q.scroll && pointer) hoverSoon(35)
       }
     }
-    if(q.op==='point') {
-      if(r.focus && (!editor.el || editor.el.remoteId===q.id)) {
-        if(editor.el && r.focus.id!==q.id) {editor.close();report(errors.focus,true)}
-        else {editor.open(r.focus);report('Edycja tekstu')}
-      }else if(editor.el?.remoteId===q.id) editor.close()
-      if(!r.frame) askFrame(60)
-    }else if(q.op==='key' && r.focus && q.key==='Tab') {
+    if (q.op === 'point') {
+      if (r.focus && (!editor.el || editor.el.remoteId === q.id)) {
+        if (editor.el && r.focus.id !== q.id) {
+          editor.close()
+          report(errors.focus, true)
+        } else {
+          editor.open(r.focus)
+          report('Edycja tekstu')
+        }
+      } else if (editor.el?.remoteId === q.id) editor.close()
+      if (!r.frame) askFrame(60)
+    } else if (q.op === 'key' && r.focus && q.key === 'Tab') {
       editor.open(r.focus)
-    }else if(q.op==='edit' || q.op==='paste') {
-      if(q.op==='paste') editor.pasted(q,r)
-      askFrame(q.op==='paste'?0:85)
-    }else if(q.op==='drag' && q.selectionId===selectionId) {
-      selection=r.selection||''
-      paintSelection(r.rects,q.y)
-      report(selection?'Zaznaczono tekst · ⌘C lub Ctrl+C':'')
+    } else if (q.op === 'edit' || q.op === 'paste') {
+      if (q.op === 'paste') editor.pasted(q, r)
+      askFrame(q.op === 'paste' ? 0 : 85)
+    } else if (q.op === 'drag' && q.selectionId === selectionId) {
+      selection = r.selection || ''
+      paintSelection(r.rects, q.y)
+      report(selection ? 'Zaznaczono tekst · ⌘C lub Ctrl+C' : '')
       askFrame()
-    }else if(q.op==='wheel' && !queue.some(it=>it.op==='wheel')) lastWheel=null
-    if(r.frame || q.op==='sync'){
-      idle=r.unchanged || !images.length ? Math.min(idle+1,5):0
-      const wait=r.reset?65:surface.scene?.loading?95:[160,300,650,1300,2600,4200][idle]
-      checkAt=now()+Math.max(wait,now()-lastUser>4500?1400:0)
+    } else if (q.op === 'wheel' && !queue.some(it => it.op === 'wheel')) lastWheel = null
+    if (r.frame || q.op === 'sync') {
+      idle = r.unchanged || !images.length ? Math.min(idle + 1, 5) : 0
+      const wait = r.reset ? 65 : surface.scene?.loading ? 95 : [160, 300, 650, 1300, 2600, 4200][idle]
+      checkAt = now() + Math.max(wait, now() - lastUser > 4500 ? 1400 : 0)
     }
-    if(q.op==='point' || q.op==='key') {
-      checkAt=Math.min(checkAt,now()+90)
-      if(!r.reset && pointer) hoverSoon()
+    if (q.op === 'point' || q.op === 'key') {
+      checkAt = Math.min(checkAt, now() + 90)
+      if (!r.reset && pointer) hoverSoon()
     }
-  } catch(e) {
-    if(!current())return
-    const reason=e.message
-    if(['expired','connection'].includes(reason) || loading || e.name==='TimeoutError') {
-      stop(errors[reason]||errors.connection)
-    }else if(q.op==='strip'){
-      failedStrips.set(q.y,now()+2500)
-    }else if(['changed','stale'].includes(reason) || (reason==='moved' && !foreground)){
-      exact=null
-      if(++frameErrors<=4) askFrame(65)
-      else {scrolling=false;checkAt=now()+1000}
-    }else if(!foreground) {
-      if(++frameErrors>4) stop(errors[reason]||errors.render)
-      else {checkAt=now()+360;scrolling=false}
-    }else {
-      if(['point','edit','paste','key'].includes(q.op)) {
-        editor.close()
-        queue.splice(0,queue.length,...queue.filter(a=>!['edit','paste','key'].includes(a.op)))
+  } catch (e) {
+    if (!current()) return
+    const reason = e.message
+    if (['expired', 'connection'].includes(reason) || loading || e.name === 'TimeoutError') {
+      stop(errors[reason] || errors.connection)
+    } else if (q.op === 'strip') {
+      failedStrips.set(q.y, now() + 2500)
+    } else if (['changed', 'stale'].includes(reason) || (reason === 'moved' && !foreground)) {
+      exact = null
+      if (++frameErrors <= 4) askFrame(65)
+      else {
+        scrolling = false
+        checkAt = now() + 1000
       }
-      exact=null
-      report(errors[reason]||errors.render,true)
+    } else if (!foreground) {
+      if (++frameErrors > 4) stop(errors[reason] || errors.render)
+      else {
+        checkAt = now() + 360
+        scrolling = false
+      }
+    } else {
+      if (['point', 'edit', 'paste', 'key'].includes(q.op)) {
+        editor.close()
+        queue.splice(0, queue.length, ...queue.filter(a => !['edit', 'paste', 'key'].includes(a.op)))
+      }
+      exact = null
+      report(errors[reason] || errors.render, true)
       askFrame(20)
-      if(reason==='moved') hoverSoon()
+      if (reason === 'moved') hoverSoon()
     }
   } finally {
-    for(const img of response?.images||[]) img.close()
+    for (const img of response?.images || []) img.close()
   }
 }
 
 function aim() {
-  if(!pointer) return null
-  const predicted=surface.target(pointer.x,pointer.v)
-  if(!exact) return predicted
-  if(exact.blocked || !exact.active) return null
-  if(exact.id===predicted?.id) return predicted
-  const [x,y,w,h]=exact.box||[pointer.x-3,pointer.v-3,6,6]
-  return {x,y,w,h,id:exact.id,field:exact.field,multi:exact.multi}
+  if (!pointer) return null
+  const predicted = surface.target(pointer.x, pointer.v)
+  if (!exact) return predicted
+  if (exact.blocked || !exact.active) return null
+  if (exact.id === predicted?.id) return predicted
+  const [x, y, w, h] = exact.box || [pointer.x - 3, pointer.v - 3, 6, 6]
+  return { x, y, w, h, id: exact.id, field: exact.field, multi: exact.multi }
 }
 function highlight() {
-  const b=aim()
-  view.style.cursor=b?(b.field?'text':'pointer'):exact?.cursor==='text'?'text':'default'
-  hint.hidden=!b || !!down?.drag || (editor.el?.remoteId===b?.id)
-  if(!hint.hidden) place(hint,b.x,b.y+surface.y,b.w,b.h)
+  const b = aim()
+  view.style.cursor = b ? (b.field ? 'text' : 'pointer') : exact?.cursor === 'text' ? 'text' : 'default'
+  hint.hidden = !b || !!down?.drag || editor.el?.remoteId === b?.id
+  if (!hint.hidden) place(hint, b.x, b.y + surface.y, b.w, b.h)
   status()
 }
-function hoverSoon(ms=45) {
+function hoverSoon(ms = 45) {
   clearTimeout(hoverTimer)
-  hoverTimer=setTimeout(hover,ms)
+  hoverTimer = setTimeout(hover, ms)
 }
 async function hover() {
-  if(!valid() || !pointer || down || scrolling) return
-  if(hovering || working) {hoverSoon(50);return}
-  const tick=move, gen=epoch
-  const current=()=>tick===move && gen===epoch && !down && !scrolling
-  hovering=true
-  try{
-    const reply=await exchange({op:'hover',rev:surface.rev,y:surface.y,...pointer},$('delay').checked,current)
-    if(!reply)return
-    exact=reply.r.hit
+  if (!valid() || !pointer || down || scrolling) return
+  if (hovering || working) {
+    hoverSoon(50)
+    return
+  }
+  const tick = move,
+    gen = epoch
+  const current = () => tick === move && gen === epoch && !down && !scrolling
+  hovering = true
+  try {
+    const reply = await exchange(
+      { op: 'hover', rev: surface.rev, y: surface.y, ...pointer },
+      $('delay').checked,
+      current
+    )
+    if (!reply) return
+    exact = reply.r.hit
     highlight()
-    checkAt=Math.min(checkAt,now()+65)
+    checkAt = Math.min(checkAt, now() + 65)
     schedule(65)
-  }catch(e){
-    if(current() && ['changed','moved','stale'].includes(e.message)) askFrame()
-  }finally{hovering=false}
+  } catch (e) {
+    if (current() && ['changed', 'moved', 'stale'].includes(e.message)) askFrame()
+  } finally {
+    hovering = false
+  }
 }
 function track(e) {
-  const next=surface.location(e)
-  if(pointer && pointer.x===next.x && pointer.v===next.v) return
+  const next = surface.location(e)
+  if (pointer && pointer.x === next.x && pointer.v === next.v) return
   move++
-  pointer=next
-  exact=null
+  pointer = next
+  exact = null
   highlight()
   hoverSoon()
 }
-view.addEventListener('pointermove',e=>{
-  if(!valid() || e.target===editor.el) return
+view.addEventListener('pointermove', e => {
+  if (!valid() || e.target === editor.el) return
   activity()
   track(e)
-  if(down && Math.hypot(down.x-pointer.x,down.v-pointer.v)>5){
-    down.drag=true
-    hint.hidden=true
-    view.style.cursor='text'
-    const start=down
-    if(!start.target?.field) previewSelection(surface,start,pointer,()=>start===down && start.y===surface.y && valid())
+  if (down && Math.hypot(down.x - pointer.x, down.v - pointer.v) > 5) {
+    down.drag = true
+    hint.hidden = true
+    view.style.cursor = 'text'
+    const start = down
+    if (!start.target?.field)
+      previewSelection(surface, start, pointer, () => start === down && start.y === surface.y && valid())
   }
 })
-view.addEventListener('pointerleave',()=>{
-  if(down) return
+view.addEventListener('pointerleave', () => {
+  if (down) return
   move++
-  pointer=exact=null
+  pointer = exact = null
   highlight()
-  if(valid() && !working && !editor.el) {
-    const tick=move
-    exchange({op:'leave',rev:surface.rev},$('delay').checked,()=>move===tick).then(()=>{
-      if(move===tick) {checkAt=now();schedule()}
-    }).catch(()=>{})
+  if (valid() && !working && !editor.el) {
+    const tick = move
+    exchange({ op: 'leave', rev: surface.rev }, $('delay').checked, () => move === tick)
+      .then(() => {
+        if (move === tick) {
+          checkAt = now()
+          schedule()
+        }
+      })
+      .catch(() => {})
   }
 })
-view.addEventListener('pointerdown',e=>{
-  if(e.button!==0 || !valid() || e.target===editor.el || e.pointerType==='touch') return
+view.addEventListener('pointerdown', e => {
+  if (e.button !== 0 || !valid() || e.target === editor.el || e.pointerType === 'touch') return
   activity()
   e.preventDefault()
   editor.close()
   clearSelection()
-  view.focus({preventScroll:true})
+  view.focus({ preventScroll: true })
   view.setPointerCapture(e.pointerId)
   track(e)
-  const target=aim()
-  down={...pointer,target,id:target?.id||exact?.id,y:surface.y}
+  const target = aim()
+  down = { ...pointer, target, id: target?.id || exact?.id, y: surface.y }
   move++
   hint.classList.add('down')
 })
-view.addEventListener('pointercancel',()=>{down=null;clearSelection();hint.classList.remove('down')})
-function activate(start,end) {
-  if(Math.abs(start.y-surface.y)>.5) {paintSelection();return}
-  const {x,v,y,id,target}=start
-  if(start.drag) {
-    enqueue({op:'drag',x,v,y,endX:end.x,endY:end.v,selectionId})
-  }else if(id) {
-    if(target?.field) editor.start(target)
-    enqueue({op:'point',x,v,y,id})
-  }else{
-    if(exact?.blocked) report(errors.protected,true)
+view.addEventListener('pointercancel', () => {
+  down = null
+  clearSelection()
+  hint.classList.remove('down')
+})
+function activate(start, end) {
+  if (Math.abs(start.y - surface.y) > 0.5) {
+    paintSelection()
+    return
+  }
+  const { x, v, y, id, target } = start
+  if (start.drag) {
+    enqueue({ op: 'drag', x, v, y, endX: end.x, endY: end.v, selectionId })
+  } else if (id) {
+    if (target?.field) editor.start(target)
+    enqueue({ op: 'point', x, v, y, id })
+  } else {
+    if (exact?.blocked) report(errors.protected, true)
     hoverSoon(0)
   }
 }
-view.addEventListener('pointerup',e=>{
-  if(!down || e.button!==0)return
-  const start=down
-  down=null
+view.addEventListener('pointerup', e => {
+  if (!down || e.button !== 0) return
+  const start = down
+  down = null
   hint.classList.remove('down')
-  activate(start,surface.location(e))
+  activate(start, surface.location(e))
 })
-view.addEventListener('click',e=>{
-  if(!valid() || e.pointerType!=='touch' || e.target===editor.el) return
+view.addEventListener('click', e => {
+  if (!valid() || e.pointerType !== 'touch' || e.target === editor.el) return
   track(e)
-  const target=aim()
-  if(target) activate({...pointer,target,id:target.id,y:surface.y},pointer)
+  const target = aim()
+  if (target) activate({ ...pointer, target, id: target.id, y: surface.y }, pointer)
 })
 // Firefox may dispatch Copy to a previously selected toolbar node when the selection
 // belongs to a remote canvas. Leave native form selections alone.
-document.addEventListener('copy',e=>{
-  if(!selection || document.activeElement!==view) return
+document.addEventListener('copy', e => {
+  if (!selection || document.activeElement !== view) return
   e.preventDefault()
-  e.clipboardData.setData('text/plain',selection)
+  e.clipboardData.setData('text/plain', selection)
   report('Skopiowano zaznaczenie')
 })
-view.addEventListener('wheel',e=>{
-  if(!valid() || e.ctrlKey || e.target===editor.el || !e.deltaY) return
+view.addEventListener(
+  'wheel',
+  e => {
+    if (!valid() || e.ctrlKey || e.target === editor.el || !e.deltaY) return
+    activity()
+    const p = surface.location(e)
+    const inner = surface.target(p.x, p.v, true)
+    if (!inner) return
+    const origin = lastWheel?.id === inner.id ? lastWheel.top : inner.top
+    const delta = e.deltaY * (e.deltaMode === 1 ? 20 : e.deltaMode === 2 ? inner.h : 1 / surface.scale)
+    const top = Math.max(0, Math.min(inner.max, origin + delta))
+    if (top === origin) return
+    e.preventDefault()
+    lastWheel = { id: inner.id, top }
+    enqueue({ op: 'wheel', ...lastWheel, ...p, y: surface.y })
+  },
+  { passive: false }
+)
+view.addEventListener(
+  'scroll',
+  () => {
+    if (!surface.moved() || !surface.rev) return
+    activity()
+    move++
+    scrollStamp++
+    scrolling = true
+    quiet = now()
+    exact = lastWheel = null
+    editor.position()
+    highlight()
+    schedule()
+    hoverSoon(145)
+  },
+  { passive: true }
+)
+view.addEventListener('keydown', e => {
   activity()
-  const p=surface.location(e)
-  const inner=surface.target(p.x,p.v,true)
-  if(!inner) return
-  const origin=lastWheel?.id===inner.id?lastWheel.top:inner.top
-  const delta=e.deltaY*(e.deltaMode===1?20:e.deltaMode===2?inner.h:1/surface.scale)
-  const top=Math.max(0,Math.min(inner.max,origin+delta))
-  if(top===origin) return
-  e.preventDefault()
-  lastWheel={id:inner.id,top}
-  enqueue({op:'wheel',...lastWheel,...p,y:surface.y})
-},{passive:false})
-view.addEventListener('scroll',()=>{
-  if(!surface.moved() || !surface.rev) return
-  activity()
-  move++
-  scrollStamp++
-  scrolling=true
-  quiet=now()
-  exact=lastWheel=null
-  editor.position()
-  highlight()
-  schedule()
-  hoverSoon(145)
-},{passive:true})
-view.addEventListener('keydown',e=>{
-  activity()
-  if(e.target===view && e.key==='Escape' && finder.box.hidden){
+  if (e.target === view && e.key === 'Escape' && finder.box.hidden) {
     clearSelection()
-    if(valid()) enqueue({op:'escape'})
-    hint.hidden=true
+    if (valid()) enqueue({ op: 'escape' })
+    hint.hidden = true
   }
 })
-document.addEventListener('visibilitychange',()=>{
-  if(!document.hidden){activity();schedule()}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    activity()
+    schedule()
+  }
 })
-$('address').onsubmit=e=>{
+$('address').onsubmit = e => {
   e.preventDefault()
   try {
-    const value=id.value.trim()
-    const url=new URL(/^[a-z]+:/i.test(value)?value:'https://'+value)
-    if(url.protocol!=='https:' || !url.hostname.includes('.') || url.username || url.password || url.port) throw Error()
-    navigate({op:'go',url:url.href})
-  } catch {report(errors.request,true);id.select()}
+    const value = id.value.trim()
+    const url = new URL(/^[a-z]+:/i.test(value) ? value : 'https://' + value)
+    if (
+      url.protocol !== 'https:' ||
+      !url.hostname.includes('.') ||
+      url.username ||
+      url.password ||
+      url.port
+    )
+      throw Error()
+    navigate({ op: 'go', url: url.href })
+  } catch {
+    report(errors.request, true)
+    id.select()
+  }
 }
-id.onfocus=()=>id.select()
-id.onkeydown=e=>{
-  if(e.key==='Escape'){id.value=sceneURL;view.focus({preventScroll:true})}
+id.onfocus = () => id.select()
+id.onkeydown = e => {
+  if (e.key === 'Escape') {
+    id.value = sceneURL
+    view.focus({ preventScroll: true })
+  }
 }
-for(const [name,url] of Object.entries(sites)) $(name).onclick=()=>navigate({op:'go',url})
-for(const op of ['sample','back','forward','reload']) $(op).onclick=()=>navigate({op})
-$('retry').onclick=()=>navigate(nextPage)
-$('delay').onchange=()=>{
+for (const [name, url] of Object.entries(sites)) $(name).onclick = () => navigate({ op: 'go', url })
+for (const op of ['sample', 'back', 'forward', 'reload']) $(op).onclick = () => navigate({ op })
+$('retry').onclick = () => navigate(nextPage)
+$('delay').onchange = () => {
   activity()
-  report($('delay').checked?'Dodano po 60 ms w obie strony':'Bez dodatkowego opóźnienia')
+  report($('delay').checked ? 'Dodano po 60 ms w obie strony' : 'Bez dodatkowego opóźnienia')
 }
-navigate(location.hash==='#sample'?{op:'sample'}:{op:'go',url:sites.wiki})
+navigate(location.hash === '#sample' ? { op: 'sample' } : { op: 'go', url: sites.wiki })

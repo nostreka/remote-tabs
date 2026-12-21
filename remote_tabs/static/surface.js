@@ -3,304 +3,356 @@
 // sticky surfaces all use the same CSS coordinate system, including half pixels.
 export const $ = id => document.getElementById(id)
 export const view = $('view')
-export const W = 1280, H = 800, D = 2
-const paper = $('paper'), live = $('live')
-const ctx = live.getContext('2d',{alpha:false})
-const css = n => n+'px'
-const clamp = (n,l,h) => Math.min(h,Math.max(l,n))
-const align = n => Math.round(n*D)/D
-export const place = (el,x,y,w,h) => Object.assign(el.style,
-  {left:css(x), top:css(y), width:css(w), height:css(h)})
-const inside = (x,y,l,t,w,h) => x>=l && x<l+w && y>=t && y<t+h
+export const W = 1280,
+  H = 800,
+  D = 2
+const paper = $('paper'),
+  live = $('live')
+const ctx = live.getContext('2d', { alpha: false })
+const css = n => n + 'px'
+const clamp = (n, l, h) => Math.min(h, Math.max(l, n))
+const align = n => Math.round(n * D) / D
+export const place = (el, x, y, w, h) =>
+  Object.assign(el.style, { left: css(x), top: css(y), width: css(w), height: css(h) })
+const inside = (x, y, l, t, w, h) => x >= l && x < l + w && y >= t && y < t + h
 
-function canvas(w,h) {
-  const c=document.createElement('canvas')
-  c.width=w*D
-  c.height=h*D
-  c.style.width=css(w)
-  c.style.height=css(h)
+function canvas(w, h) {
+  const c = document.createElement('canvas')
+  c.width = w * D
+  c.height = h * D
+  c.style.width = css(w)
+  c.style.height = css(h)
   return c
 }
 
 function dispose(c) {
   c.remove()
-  c.width=c.height=0
+  c.width = c.height = 0
 }
 
 export class Surface {
   constructor() {
-    this.scale=1
-    this.strips=new Map()
-    this.pins=new Map()
-    this.archive=new Map()
+    this.scale = 1
+    this.strips = new Map()
+    this.pins = new Map()
+    this.archive = new Map()
     this.clear()
     this.fit()
-    new ResizeObserver(()=>this.fit()).observe($('stage'))
+    new ResizeObserver(() => this.fit()).observe($('stage'))
   }
   clear() {
-    for(const entry of this.strips.values()) dispose(entry.canvas)
+    for (const entry of this.strips.values()) dispose(entry.canvas)
     this.strips.clear()
     this.archive.clear()
-    for(const pin of this.pins.values()) dispose(pin.image)
+    for (const pin of this.pins.values()) dispose(pin.image)
     this.pins.clear()
     $('pins').replaceChildren()
-    this.frame=0
-    this.rev=0
-    this.scene=null
-    this.height=H
-    this.direction=1
-    this.speed=0
-    this.when=0
-    this.last=0
-    live.hidden=true
-    $('hint').hidden=true
-    $('scrollbar').hidden=true
-    this.resize(H,false)
+    this.frame = 0
+    this.rev = 0
+    this.scene = null
+    this.height = H
+    this.direction = 1
+    this.speed = 0
+    this.when = 0
+    this.last = 0
+    live.hidden = true
+    $('hint').hidden = true
+    $('scrollbar').hidden = true
+    this.resize(H, false)
     this.jump(0)
   }
   fit() {
-    const y=this.y
-    this.scale=$('stage').getBoundingClientRect().width/W || 1
-    paper.style.zoom=this.scale
+    const y = this.y
+    this.scale = $('stage').getBoundingClientRect().width / W || 1
+    paper.style.zoom = this.scale
     this.jump(y)
   }
   get y() {
-    return align(clamp(view.scrollTop/this.scale,0,this.height-H))
+    return align(clamp(view.scrollTop / this.scale, 0, this.height - H))
   }
-  resize(height,locked) {
-    this.height=height
-    paper.style.height=css(height)
-    view.style.overflowY=locked?'hidden':'auto'
+  resize(height, locked) {
+    this.height = height
+    paper.style.height = css(height)
+    view.style.overflowY = locked ? 'hidden' : 'auto'
   }
   jump(y) {
-    view.scrollTop=y*this.scale
-    this.expected=this.last=this.y
+    view.scrollTop = y * this.scale
+    this.expected = this.last = this.y
   }
   location(e) {
-    const r=view.getBoundingClientRect()
-    return {x:clamp(Math.floor((e.clientX-r.left)/this.scale),0,W-1),
-      v:clamp(Math.floor((e.clientY-r.top)/this.scale),0,H-1)}
+    const r = view.getBoundingClientRect()
+    return {
+      x: clamp(Math.floor((e.clientX - r.left) / this.scale), 0, W - 1),
+      v: clamp(Math.floor((e.clientY - r.top) / this.scale), 0, H - 1),
+    }
   }
   moved() {
-    const y=this.y
-    const t=performance.now(),dt=t-this.when
-    this.direction=y<this.last?-1:1
-    this.speed=dt>120?0:.65*this.speed+.35*Math.abs(y-this.last)/Math.max(dt,4)
-    this.when=t
-    this.last=y
-    const auto=y===this.expected
-    this.expected=null
+    const y = this.y
+    const t = performance.now(),
+      dt = t - this.when
+    this.direction = y < this.last ? -1 : 1
+    this.speed = dt > 120 ? 0 : 0.65 * this.speed + (0.35 * Math.abs(y - this.last)) / Math.max(dt, 4)
+    this.when = t
+    this.last = y
+    const auto = y === this.expected
+    this.expected = null
     if (this.scene) {
-      live.style.clipPath=Math.abs(y-this.scene.y)>.5?this.movingClip:'none'
-      if(this.height>H && !this.scene.locked) {
-        const bar=$('scrollbar')
-        const h=Math.max(24,H*H/this.height)
-        bar.hidden=false
-        bar.style.height=css(h*this.scale)
-        bar.style.transform='translateY('+css((H-h)*this.scale*y/(this.height-H))+')'
+      live.style.clipPath = Math.abs(y - this.scene.y) > 0.5 ? this.movingClip : 'none'
+      if (this.height > H && !this.scene.locked) {
+        const bar = $('scrollbar')
+        const h = Math.max(24, (H * H) / this.height)
+        bar.hidden = false
+        bar.style.height = css(h * this.scale)
+        bar.style.transform = 'translateY(' + css(((H - h) * this.scale * y) / (this.height - H)) + ')'
         clearTimeout(this.fade)
-        this.fade=setTimeout(()=>{bar.hidden=true},550)
+        this.fade = setTimeout(() => {
+          bar.hidden = true
+        }, 550)
       }
     }
     return !auto
   }
   get references() {
-    const first=Math.floor(this.y/H)*H
-    const tops=this.y===first?[first]:[first,first+H]
-    return {frame:this.frame, strips:tops.map(top=>this.strips.get(top)?.id).filter(Boolean)}
+    const first = Math.floor(this.y / H) * H
+    const tops = this.y === first ? [first] : [first, first + H]
+    return { frame: this.frame, strips: tops.map(top => this.strips.get(top)?.id).filter(Boolean) }
   }
   priority() {
     if (!this.scene || this.scene.locked) return []
-    const first=Math.floor(this.y/H)*H
-    const fast=this.speed>2 && performance.now()-this.when<180
-    const order=(this.direction>0 || !first)?(fast?[0,1,2,3,-1]:[0,1,2,-1]):(fast?[0,1,-1,-2,-3]:[0,1,-1,-2])
-    return order.map(n=>first+n*H).filter(top=>top>=0 && top<this.height)
+    const first = Math.floor(this.y / H) * H
+    const fast = this.speed > 2 && performance.now() - this.when < 180
+    const order =
+      this.direction > 0 || !first
+        ? fast
+          ? [0, 1, 2, 3, -1]
+          : [0, 1, 2, -1]
+        : fast
+          ? [0, 1, -1, -2, -3]
+          : [0, 1, -1, -2]
+    return order.map(n => first + n * H).filter(top => top >= 0 && top < this.height)
   }
   wanted(scrolling) {
-    const near=this.priority()
+    const near = this.priority()
     // A feed can grow after we captured its short last strip. That partial
     // canvas no longer covers the region even if all its anchors stayed put.
-    const gaps=near.filter(top=>{
-      const strip=this.strips.get(top)
-      return !strip || strip.canvas.height<D*Math.min(H,this.height-top)
+    const gaps = near.filter(top => {
+      const strip = this.strips.get(top)
+      return !strip || strip.canvas.height < D * Math.min(H, this.height - top)
     })
-    if(scrolling || gaps.length) return gaps
+    if (scrolling || gaps.length) return gaps
     // Keep serving older pixels while the gesture is in progress. New
     // images in lazy-loaded cards must not outrank missing page regions.
-    return near.filter(top=>this.strips.get(top)?.stale)
+    return near.filter(top => this.strips.get(top)?.stale)
   }
   // Keep the last few full PNGs even after releasing their Retina canvases.
   // A direction change can then reuse pixels without another round trip.
   async recall(top) {
-    const saved=this.archive.get(top)
-    if(!saved || this.strips.has(top)) return false
-    const images=await Promise.all(saved.parts.filter(p=>p.blob).map(p=>createImageBitmap(p.blob)))
-    try{
-      if(this.archive.get(top)!==saved || !this.priority().includes(top)) return true
-      this.remember(top,saved.id,images,saved.boxes,saved.parts)
-      if(saved.stale) this.invalidate(top)
+    const saved = this.archive.get(top)
+    if (!saved || this.strips.has(top)) return false
+    const images = await Promise.all(saved.parts.filter(p => p.blob).map(p => createImageBitmap(p.blob)))
+    try {
+      if (this.archive.get(top) !== saved || !this.priority().includes(top)) return true
+      this.remember(top, saved.id, images, saved.boxes, saved.parts)
+      if (saved.stale) this.invalidate(top)
       return true
-    }finally{for(const image of images) image.close()}
+    } finally {
+      for (const image of images) image.close()
+    }
   }
-  invalidate(top,frame=Infinity) {
-    for(const cache of [this.strips,this.archive]) {
-      const strip=cache.get(top)
-      if(strip && strip.id<frame) strip.stale=true
+  invalidate(top, frame = Infinity) {
+    for (const cache of [this.strips, this.archive]) {
+      const strip = cache.get(top)
+      if (strip && strip.id < frame) strip.stale = true
     }
   }
   stripBase(top) {
     // Limit the number of decodes after a long scroll back to an old strip.
-    const saved=this.archive.get(top)
-    if(saved && saved.id===this.strips.get(top)?.id && saved.parts.length<=12) return saved.id
+    const saved = this.archive.get(top)
+    if (saved && saved.id === this.strips.get(top)?.id && saved.parts.length <= 12) return saved.id
   }
-  remember(top,id,images,boxes,parts,base) {
-    const previous=this.strips.get(top)
-    if(previous?.id>=id || (base && previous?.id!==base)) return
-    const saved=this.archive.get(top)
-    const layers=base?(saved?.id===base?[...saved.parts,...parts]:null):parts
-    if(layers) {
+  remember(top, id, images, boxes, parts, base) {
+    const previous = this.strips.get(top)
+    if (previous?.id >= id || (base && previous?.id !== base)) return
+    const saved = this.archive.get(top)
+    const layers = base ? (saved?.id === base ? [...saved.parts, ...parts] : null) : parts
+    if (layers) {
       this.archive.delete(top)
-      const size=layers.reduce((sum,p)=>sum+(p.blob?.size||0),0)
-      this.archive.set(top,{parts:layers,boxes,id,size})
-      let bytes=0, count=0
-      for(const [key,entry] of [...this.archive].reverse()) {
-        bytes+=entry.size
-        if(bytes>24*1024*1024 || ++count>20) this.archive.delete(key)
+      const size = layers.reduce((sum, p) => sum + (p.blob?.size || 0), 0)
+      this.archive.set(top, { parts: layers, boxes, id, size })
+      let bytes = 0,
+        count = 0
+      for (const [key, entry] of [...this.archive].reverse()) {
+        bytes += entry.size
+        if (bytes > 24 * 1024 * 1024 || ++count > 20) this.archive.delete(key)
       }
-    }else if(this.archive.has(top)) {
+    } else if (this.archive.has(top)) {
       // A patched viewport supersedes this PNG. Keep it as a preview
       // until a newer complete strip arrives.
-      this.archive.get(top).stale=true
+      this.archive.get(top).stale = true
     }
-    let c=previous?.canvas
-    if(!base && c?.height!==images[0].height) {
-      if(c) dispose(c)
-      c=canvas(W,images[0].height/D)
-      c.style.top=css(top)
+    let c = previous?.canvas
+    if (!base && c?.height !== images[0].height) {
+      if (c) dispose(c)
+      c = canvas(W, images[0].height / D)
+      c.style.top = css(top)
       $('strips').append(c)
     }
-    const group=c.getContext('2d',{alpha:false})
-    if(!parts) group.drawImage(images[0],0,0)
+    const group = c.getContext('2d', { alpha: false })
+    if (!parts) group.drawImage(images[0], 0, 0)
     else {
-      let i=0
-      for(const part of parts) {
-        if(part.shift) group.drawImage(c,0,part.shift)
-        else group.drawImage(images[i++],part.x,part.y)
+      let i = 0
+      for (const part of parts) {
+        if (part.shift) group.drawImage(c, 0, part.shift)
+        else group.drawImage(images[i++], part.x, part.y)
       }
     }
-    this.strips.set(top,{id,canvas:c,boxes})
-    if(this.strips.size>5){
-      const y=this.y+(this.direction>0?H*.65:-H*.65)
-      const near=this.priority()
-      const far=[...this.strips.keys()].filter(top=>!near.includes(top)).sort((a,b)=>Math.abs(b-y)-Math.abs(a-y))[0]
+    this.strips.set(top, { id, canvas: c, boxes })
+    if (this.strips.size > 5) {
+      const y = this.y + (this.direction > 0 ? H * 0.65 : -H * 0.65)
+      const near = this.priority()
+      const far = [...this.strips.keys()]
+        .filter(top => !near.includes(top))
+        .sort((a, b) => Math.abs(b - y) - Math.abs(a - y))[0]
       dispose(this.strips.get(far).canvas)
       this.strips.delete(far)
     }
   }
-  draw(q,r,images,parts) {
-    if(r.top!==undefined) {
-      if(r.rev===this.rev) this.remember(r.top,r.strip,images,r.boxes,parts,r.base)
+  draw(q, r, images, parts) {
+    if (r.top !== undefined) {
+      if (r.rev === this.rev) this.remember(r.top, r.strip, images, r.boxes, parts, r.base)
       return true
     }
-    if(!r.frame || r.frame<=this.frame && !r.reset) return true
-    if(r.reset) this.clear()
-    if(r.base==='frame' && this.frame!==q.frame) return false
-    if(Array.isArray(r.base)) {
-      const tiles=r.base.map(id=>[...this.strips].find(([,tile])=>tile.id===id))
-      if(tiles.some(tile=>!tile)) return false
-      for(const [top,tile] of tiles) {
-        const y=(top-r.y)*D
-        if(y<H*D) ctx.drawImage(tile.canvas,0,y)
+    if (!r.frame || (r.frame <= this.frame && !r.reset)) return true
+    if (r.reset) this.clear()
+    if (r.base === 'frame' && this.frame !== q.frame) return false
+    if (Array.isArray(r.base)) {
+      const tiles = r.base.map(id => [...this.strips].find(([, tile]) => tile.id === id))
+      if (tiles.some(tile => !tile)) return false
+      for (const [top, tile] of tiles) {
+        const y = (top - r.y) * D
+        if (y < H * D) ctx.drawImage(tile.canvas, 0, y)
       }
     }
-    if(r.shift) ctx.drawImage(live,0,r.shift)
-    for(let i=0;i<images.length;i++) {
-      const [x,y]=r.patches[i]
-      ctx.drawImage(images[i],x,y)
+    if (r.shift) ctx.drawImage(live, 0, r.shift)
+    for (let i = 0; i < images.length; i++) {
+      const [x, y] = r.patches[i]
+      ctx.drawImage(images[i], x, y)
     }
-    this.frame=r.frame
-    this.rev=r.rev
-    this.scene=r
-    this.resize(r.height,r.locked)
-    live.dataset.frame=r.frame
-    live.style.top=css(r.y)
-    live.hidden=false
-    for (const top of r.stale||[]) this.invalidate(top,r.frame)
-    if(r.strip) this.remember(0,r.strip,[live],r.boxes,parts)
-    this.updatePins(r,images)
-    live.style.clipPath=Math.abs(this.y-r.y)>.5?this.movingClip:'none'
+    this.frame = r.frame
+    this.rev = r.rev
+    this.scene = r
+    this.resize(r.height, r.locked)
+    live.dataset.frame = r.frame
+    live.style.top = css(r.y)
+    live.hidden = false
+    for (const top of r.stale || []) this.invalidate(top, r.frame)
+    if (r.strip) this.remember(0, r.strip, [live], r.boxes, parts)
+    this.updatePins(r, images)
+    live.style.clipPath = Math.abs(this.y - r.y) > 0.5 ? this.movingClip : 'none'
     return true
   }
-  updatePins(r,images) {
-    const current=new Map()
-    const clips=[]
-    for(const [x,y,w,h,top,id,end] of r.panels) {
-      if(w<2 || h<2 || w>W+1 || h>H || x>=W || y>=H || y+h<=0) continue
-      const sx=Math.max(0,x), sy=Math.max(0,y)
-      const width=Math.min(W,x+w)-sx, height=Math.min(H,y+h)-sy
-      if(width<=0 || height<=0) continue
-      let pin=this.pins.get(id)
-      const fixed=top===null
-      const start=fixed?sy:(y>top+.5 ? y+r.y : pin?.start ?? Math.max(0,y))
-      const inset=fixed?sy:top
-      if(!pin || pin.image.width!==width*D || pin.image.height!==height*D) {
-        if(pin) { dispose(pin.image);pin.wrap.remove() }
-        const wrap=document.createElement('div')
-        wrap.className='pin'
-        const image=canvas(width,height)
+  updatePins(r, images) {
+    const current = new Map()
+    const clips = []
+    for (const [x, y, w, h, top, id, end] of r.panels) {
+      if (w < 2 || h < 2 || w > W + 1 || h > H || x >= W || y >= H || y + h <= 0) continue
+      const sx = Math.max(0, x),
+        sy = Math.max(0, y)
+      const width = Math.min(W, x + w) - sx,
+        height = Math.min(H, y + h) - sy
+      if (width <= 0 || height <= 0) continue
+      let pin = this.pins.get(id)
+      const fixed = top === null
+      const start = fixed ? sy : y > top + 0.5 ? y + r.y : (pin?.start ?? Math.max(0, y))
+      const inset = fixed ? sy : top
+      if (!pin || pin.image.width !== width * D || pin.image.height !== height * D) {
+        if (pin) {
+          dispose(pin.image)
+          pin.wrap.remove()
+        }
+        const wrap = document.createElement('div')
+        wrap.className = 'pin'
+        const image = canvas(width, height)
         wrap.append(image)
         $('pins').append(wrap)
-        pin={wrap,image,fresh:true}
+        pin = { wrap, image, fresh: true }
       }
-      Object.assign(pin,{id,start,inset,fixed,end,x,y,w,h})
-      current.set(id,pin)
-      const span=Math.max(height,end-start)
-      place(pin.wrap,sx,start,width,span)
-      pin.wrap.style.zIndex=fixed?'2':'1'
-      pin.image.style.top=css(inset)
-      if(pin.fresh || r.base!=='frame' || images.some((img,i)=>{
-        const [l,t]=r.patches[i]
-        return l<(sx+width)*D && t<(sy+height)*D && l+img.width>sx*D && t+img.height>sy*D
-      })) {
-        pin.image.getContext('2d',{alpha:false}).drawImage(live,-sx*D,-sy*D)
-        pin.fresh=false
+      Object.assign(pin, { id, start, inset, fixed, end, x, y, w, h })
+      current.set(id, pin)
+      const span = Math.max(height, end - start)
+      place(pin.wrap, sx, start, width, span)
+      pin.wrap.style.zIndex = fixed ? '2' : '1'
+      pin.image.style.top = css(inset)
+      if (
+        pin.fresh ||
+        r.base !== 'frame' ||
+        images.some((img, i) => {
+          const [l, t] = r.patches[i]
+          return (
+            l < (sx + width) * D &&
+            t < (sy + height) * D &&
+            l + img.width > sx * D &&
+            t + img.height > sy * D
+          )
+        })
+      ) {
+        pin.image.getContext('2d', { alpha: false }).drawImage(live, -sx * D, -sy * D)
+        pin.fresh = false
       }
-      clips.push('M'+sx+' '+sy+'h'+width+'v'+height+'h-'+width+'Z')
+      clips.push('M' + sx + ' ' + sy + 'h' + width + 'v' + height + 'h-' + width + 'Z')
     }
-    for(const [id,pin] of this.pins) if(!current.has(id)) { dispose(pin.image);pin.wrap.remove() }
-    this.pins=current
-    this.movingClip=clips.length?'path(evenodd,"M0 0H1280V800H0Z '+clips.join(' ')+'")':'none'
+    for (const [id, pin] of this.pins)
+      if (!current.has(id)) {
+        dispose(pin.image)
+        pin.wrap.remove()
+      }
+    this.pins = current
+    this.movingClip = clips.length ? 'path(evenodd,"M0 0H1280V800H0Z ' + clips.join(' ') + '")' : 'none'
   }
-  pinAt(panel,y) {
-    const p=this.pins.get(panel[5])
-    if(!p) return panel[1]+this.scene.y-y
-    if(p.fixed) return p.y
-    return Math.min(Math.max(p.start-y,p.inset),p.end-y-p.h)
+  pinAt(panel, y) {
+    const p = this.pins.get(panel[5])
+    if (!p) return panel[1] + this.scene.y - y
+    if (p.fixed) return p.y
+    return Math.min(Math.max(p.start - y, p.inset), p.end - y - p.h)
   }
-  target(x,v,scroll=false) {
-    if(!this.scene) return null
-    const y=this.y,{panels,boxes,scrolls}=this.scene
-    let best=null, priority=-1
-    const consider=(entries,origin,local)=>{
-      for(const entry of entries){
-        const [id,l,t,w,h,flag]=entry
-        if(x<l || x>=l+w) continue
-        const panel=local?panels[entry.at(-1)]:null
-        if(!local && entry.at(-1)>=0) continue
-        const b=panel?t+this.pinAt(panel,y)-panel[1]:t+origin-y
-        if(v<b || v>=b+h) continue
-        const z=panel?(panel[4]===null?4:3):local?2:1
-        if(z<priority || (best && priority===z && best.w*best.h<=w*h)) continue
-        priority=z
-        best={id,x:l,y:b,w,h,field:!!flag,multi:flag===2,pinned:!!panel,top:flag,max:entry[6]}
+  target(x, v, scroll = false) {
+    if (!this.scene) return null
+    const y = this.y,
+      { panels, boxes, scrolls } = this.scene
+    let best = null,
+      priority = -1
+    const consider = (entries, origin, local) => {
+      for (const entry of entries) {
+        const [id, l, t, w, h, flag] = entry
+        if (x < l || x >= l + w) continue
+        const panel = local ? panels[entry.at(-1)] : null
+        if (!local && entry.at(-1) >= 0) continue
+        const b = panel ? t + this.pinAt(panel, y) - panel[1] : t + origin - y
+        if (v < b || v >= b + h) continue
+        const z = panel ? (panel[4] === null ? 4 : 3) : local ? 2 : 1
+        if (z < priority || (best && priority === z && best.w * best.h <= w * h)) continue
+        priority = z
+        best = {
+          id,
+          x: l,
+          y: b,
+          w,
+          h,
+          field: !!flag,
+          multi: flag === 2,
+          pinned: !!panel,
+          top: flag,
+          max: entry[6],
+        }
       }
     }
-    consider(scroll?scrolls:boxes,this.scene.y,true)
-    if(!best?.pinned && panels.some(p=>inside(x,v,p[0],this.pinAt(p,y),p[2],p[3]))) return null
-    if(!scroll && !best){
-      const origin=Math.floor((y+v)/H)*H
-      const tile=this.strips.get(origin)
-      if(tile && (y+v<this.scene.y || y+v>=this.scene.y+H)) consider(tile.boxes,origin,false)
+    consider(scroll ? scrolls : boxes, this.scene.y, true)
+    if (!best?.pinned && panels.some(p => inside(x, v, p[0], this.pinAt(p, y), p[2], p[3]))) return null
+    if (!scroll && !best) {
+      const origin = Math.floor((y + v) / H) * H
+      const tile = this.strips.get(origin)
+      if (tile && (y + v < this.scene.y || y + v >= this.scene.y + H))
+        consider(tile.boxes, origin, false)
     }
     return best
   }

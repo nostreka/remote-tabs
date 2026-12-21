@@ -1,92 +1,308 @@
 <!doctype html>
 <html lang="pl">
-<meta charset="utf-8">
-<title>Na grani · próba interakcji</title>
-<style>
-*{box-sizing:border-box}
-:root{font:16px/1.45 system-ui;color:#192f31;background:#fff;scrollbar-width:none;overflow-anchor:none}
-body{margin:0}
-header{height:72px;display:flex;align-items:center;gap:24px;padding:0 36px;background:#123037;color:white;position:fixed;inset:0 0 auto;z-index:3}
-header.compact{height:48px}
-header strong{font:italic 600 26px Georgia,serif}
-input,button,textarea{font:inherit;padding:5px 12px;border:1px solid #cae0dc;border-radius:4px}
-button{color:#113631;background:#d6e8df;cursor:pointer}
-button:hover,a:hover{color:#963e1f;background:#ffe8bd}
-button[aria-pressed=true]{background:#ffd082}
-input{width:280px}
-main{padding:90px 36px 36px}
-#banner{height:0;background:#f2e7d8;overflow:hidden}
-#banner.open{height:120px;padding:16px}
-#actions{height:44px;display:flex;align-items:center;gap:20px}
-#result{color:#116641;min-width:100px}
-#nested{height:106px;overflow:auto;background:#f3f6f7;padding:8px;display:flex;flex-direction:column;gap:16px}
-#mask{position:absolute;background:#fff2ce;z-index:2;inset:0 0 auto auto;width:110px;text-align:center;padding:12px}
-#shadow{display:inline-block}
-#swap{position:relative;margin-left:auto}
-#wrong{position:absolute;inset:0;background:#ffd9c6}
-#swap button{font-size:13px}
-#swap button[hidden]{display:none}
-.layout{display:grid;grid-template-columns:212px 1fr;gap:36px;margin-top:22px}
-aside{position:sticky;top:80px;align-self:start;padding:16px 0;background:white}
-aside a{display:block;color:#1c5a4f;padding:5px}
-aside textarea{display:block;resize:none;margin-top:12px;width:100%;font-size:14px}
-a{color:inherit;text-underline-offset:3px}
-#feed{display:grid;gap:18px;grid-template-columns:repeat(3,minmax(0,1fr))}
-article{min-width:0;height:254px;border-bottom:1px solid #c8d6d3;position:relative}
-article h3{margin:8px 0 0;font:600 19px/1.2 system-ui}
-article p{margin:6px 0;font-size:13px;color:#51656a}
-article a{display:block;text-decoration:none}
-article a:after{content:'';position:absolute;inset:0}
-.art{height:144px;display:block;position:relative;overflow:hidden;background:linear-gradient(180deg,var(--sky),#feecd0 78%)}
-.art::before,.art::after{content:'';position:absolute;inset:8px 0 0;background:var(--far);clip-path:polygon(0 60%,20% 28%,35% 48%,54% 7%,80% 56%,100% 34%,100% 100%,0 100%)}
-.art::after{inset:32px 0 0;background:#204849;clip-path:polygon(0 34%,37% 77%,54% 56%,74% 77%,100% 28%,100% 100%,0 100%)}
-</style>
-<header><strong>Na grani</strong><input id="query" type="search" placeholder="Szukaj w przewodniku" autocomplete="off">
-<button id="toggle" aria-pressed="false">Zmień wybór</button><button id="shift">Przesuń treść</button><span id="tick">0</span></header>
-<main>
-<div id="banner">Wiadomość zmieniająca układ strony</div>
-<div id="actions"><a href="#trasy" id="jump">Trasy</a><span role="button" tabindex="0" id="action">Pokaż opis</span>
-<div id="shadow"></div><output id="result">Gotowe</output>
-<div id="swap"><button id="initial">Przycisk A</button><button id="wrong" hidden>Przycisk B</button></div></div>
-<div id="nested"></div>
-<div class="layout"><aside><b>Przewodnik</b></aside><div id="feed"></div></div>
-</main>
-<script>
-const $=id=>document.getElementById(id)
-window.test={clicks:0,edits:0,selected:0,trusted:false,wrong:0}
-const names=['Skrzyczne','Barania Góra','Malinowska Skała','Klimczok','Czantoria Wielka','Błatnia']
-for(let i=0;i<120;i++){
-  const article=document.createElement('article')
-  article.id='hill-'+i
-  article.style.cssText='--sky:hsl('+(178+i*29%64)+' 38% 66%);--far:hsl('+(175+i*47%55)+' 22% 43%)'
-  article.innerHTML='<span class="art"></span><h3><a href="#hill-'+i+'">'+names[i%6]+' · '+(i+1)+'</a></h3>'+
-    '<p>Zobacz przebieg szlaku przez przełęcz.<br>Wariant '+(i+1)+' · '+(6+i%13)+' km</p>'
-  article.querySelector('a').onclick=e=>{
-    e.preventDefault();test.selected=i+1;test.trusted=e.isTrusted
-    article.style.background='#cee6d5';$('result').textContent=names[i%6]
-  }
-  $('feed').append(article)
-}
-for(let i=0;i<12;i++){
-  const a=document.createElement('a');a.textContent='Odcinek '+(i+1);a.href='#hill-'+(i*9)
-  document.querySelector('aside').append(a)
-  $('nested').append(a.cloneNode(true))
-}
-document.querySelector('aside').insertAdjacentHTML('beforeend','<textarea id="notes" rows="3" aria-label="Notatki" placeholder="Wklej kilka wierszy tekstu"></textarea>')
-$('feed').firstChild.insertAdjacentHTML('beforeend','<span id="mask">Zasłonięte</span>')
-$('mask').onclick=()=>test.wrong++
-$('initial').onpointerenter=()=>{$('wrong').hidden=false}
-$('swap').onpointerleave=()=>{$('wrong').hidden=true}
-$('wrong').onclick=()=>{test.wrong++;$('result').textContent='Kliknięto B'}
-$('action').onclick=()=>{$('result').textContent='Opis trasy'}
-$('shadow').attachShadow({mode:'open'}).innerHTML='<a href="#hill-32">W cieniu</a>'
-$('toggle').onclick=e=>{
-  test.clicks++; test.trusted=e.isTrusted
-  e.currentTarget.setAttribute('aria-pressed',String(test.clicks%2===1))
-  $('result').textContent='Wybrano '+test.clicks
-}
-$('shift').onclick=()=>{$('banner').classList.toggle('open')}
-$('query').oninput=e=>{test.edits++; $('result').textContent=e.target.value}
-window.onscroll=()=>document.querySelector('header').classList.toggle('compact',scrollY>=156)
-</script>
+  <meta charset="utf-8" />
+  <title>Na grani · próba interakcji</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    :root {
+      font: 16px/1.45 system-ui;
+      color: #192f31;
+      background: #fff;
+      scrollbar-width: none;
+      overflow-anchor: none;
+    }
+    body {
+      margin: 0;
+    }
+    header {
+      height: 72px;
+      display: flex;
+      align-items: center;
+      gap: 24px;
+      padding: 0 36px;
+      background: #123037;
+      color: white;
+      position: fixed;
+      inset: 0 0 auto;
+      z-index: 3;
+    }
+    header.compact {
+      height: 48px;
+    }
+    header strong {
+      font:
+        italic 600 26px Georgia,
+        serif;
+    }
+    input,
+    button,
+    textarea {
+      font: inherit;
+      padding: 5px 12px;
+      border: 1px solid #cae0dc;
+      border-radius: 4px;
+    }
+    button {
+      color: #113631;
+      background: #d6e8df;
+      cursor: pointer;
+    }
+    button:hover,
+    a:hover {
+      color: #963e1f;
+      background: #ffe8bd;
+    }
+    button[aria-pressed='true'] {
+      background: #ffd082;
+    }
+    input {
+      width: 280px;
+    }
+    main {
+      padding: 90px 36px 36px;
+    }
+    #banner {
+      height: 0;
+      background: #f2e7d8;
+      overflow: hidden;
+    }
+    #banner.open {
+      height: 120px;
+      padding: 16px;
+    }
+    #actions {
+      height: 44px;
+      display: flex;
+      align-items: center;
+      gap: 20px;
+    }
+    #result {
+      color: #116641;
+      min-width: 100px;
+    }
+    #nested {
+      height: 106px;
+      overflow: auto;
+      background: #f3f6f7;
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    #mask {
+      position: absolute;
+      background: #fff2ce;
+      z-index: 2;
+      inset: 0 0 auto auto;
+      width: 110px;
+      text-align: center;
+      padding: 12px;
+    }
+    #shadow {
+      display: inline-block;
+    }
+    #swap {
+      position: relative;
+      margin-left: auto;
+    }
+    #wrong {
+      position: absolute;
+      inset: 0;
+      background: #ffd9c6;
+    }
+    #swap button {
+      font-size: 13px;
+    }
+    #swap button[hidden] {
+      display: none;
+    }
+    .layout {
+      display: grid;
+      grid-template-columns: 212px 1fr;
+      gap: 36px;
+      margin-top: 22px;
+    }
+    aside {
+      position: sticky;
+      top: 80px;
+      align-self: start;
+      padding: 16px 0;
+      background: white;
+    }
+    aside a {
+      display: block;
+      color: #1c5a4f;
+      padding: 5px;
+    }
+    aside textarea {
+      display: block;
+      resize: none;
+      margin-top: 12px;
+      width: 100%;
+      font-size: 14px;
+    }
+    a {
+      color: inherit;
+      text-underline-offset: 3px;
+    }
+    #feed {
+      display: grid;
+      gap: 18px;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+    article {
+      min-width: 0;
+      height: 254px;
+      border-bottom: 1px solid #c8d6d3;
+      position: relative;
+    }
+    article h3 {
+      margin: 8px 0 0;
+      font: 600 19px/1.2 system-ui;
+    }
+    article p {
+      margin: 6px 0;
+      font-size: 13px;
+      color: #51656a;
+    }
+    article a {
+      display: block;
+      text-decoration: none;
+    }
+    article a:after {
+      content: '';
+      position: absolute;
+      inset: 0;
+    }
+    .art {
+      height: 144px;
+      display: block;
+      position: relative;
+      overflow: hidden;
+      background: linear-gradient(180deg, var(--sky), #feecd0 78%);
+    }
+    .art::before,
+    .art::after {
+      content: '';
+      position: absolute;
+      inset: 8px 0 0;
+      background: var(--far);
+      clip-path: polygon(0 60%, 20% 28%, 35% 48%, 54% 7%, 80% 56%, 100% 34%, 100% 100%, 0 100%);
+    }
+    .art::after {
+      inset: 32px 0 0;
+      background: #204849;
+      clip-path: polygon(0 34%, 37% 77%, 54% 56%, 74% 77%, 100% 28%, 100% 100%, 0 100%);
+    }
+  </style>
+  <header>
+    <strong>Na grani</strong
+    ><input id="query" type="search" placeholder="Szukaj w przewodniku" autocomplete="off" />
+    <button id="toggle" aria-pressed="false">Zmień wybór</button><button id="shift">Przesuń treść</button
+    ><span id="tick">0</span>
+  </header>
+  <main>
+    <div id="banner">Wiadomość zmieniająca układ strony</div>
+    <div id="actions">
+      <a href="#trasy" id="jump">Trasy</a><span role="button" tabindex="0" id="action">Pokaż opis</span>
+      <div id="shadow"></div>
+      <output id="result">Gotowe</output>
+      <div id="swap">
+        <button id="initial">Przycisk A</button><button id="wrong" hidden>Przycisk B</button>
+      </div>
+    </div>
+    <div id="nested"></div>
+    <div class="layout">
+      <aside><b>Przewodnik</b></aside>
+      <div id="feed"></div>
+    </div>
+  </main>
+  <script>
+    const $ = id => document.getElementById(id)
+    window.test = { clicks: 0, edits: 0, selected: 0, trusted: false, wrong: 0 }
+    const names = [
+      'Skrzyczne',
+      'Barania Góra',
+      'Malinowska Skała',
+      'Klimczok',
+      'Czantoria Wielka',
+      'Błatnia',
+    ]
+    for (let i = 0; i < 120; i++) {
+      const article = document.createElement('article')
+      article.id = 'hill-' + i
+      article.style.cssText =
+        '--sky:hsl(' +
+        (178 + ((i * 29) % 64)) +
+        ' 38% 66%);--far:hsl(' +
+        (175 + ((i * 47) % 55)) +
+        ' 22% 43%)'
+      article.innerHTML =
+        '<span class="art"></span><h3><a href="#hill-' +
+        i +
+        '">' +
+        names[i % 6] +
+        ' · ' +
+        (i + 1) +
+        '</a></h3>' +
+        '<p>Zobacz przebieg szlaku przez przełęcz.<br>Wariant ' +
+        (i + 1) +
+        ' · ' +
+        (6 + (i % 13)) +
+        ' km</p>'
+      article.querySelector('a').onclick = e => {
+        e.preventDefault()
+        test.selected = i + 1
+        test.trusted = e.isTrusted
+        article.style.background = '#cee6d5'
+        $('result').textContent = names[i % 6]
+      }
+      $('feed').append(article)
+    }
+    for (let i = 0; i < 12; i++) {
+      const a = document.createElement('a')
+      a.textContent = 'Odcinek ' + (i + 1)
+      a.href = '#hill-' + i * 9
+      document.querySelector('aside').append(a)
+      $('nested').append(a.cloneNode(true))
+    }
+    document
+      .querySelector('aside')
+      .insertAdjacentHTML(
+        'beforeend',
+        '<textarea id="notes" rows="3" aria-label="Notatki" placeholder="Wklej kilka wierszy tekstu"></textarea>'
+      )
+    $('feed').firstChild.insertAdjacentHTML('beforeend', '<span id="mask">Zasłonięte</span>')
+    $('mask').onclick = () => test.wrong++
+    $('initial').onpointerenter = () => {
+      $('wrong').hidden = false
+    }
+    $('swap').onpointerleave = () => {
+      $('wrong').hidden = true
+    }
+    $('wrong').onclick = () => {
+      test.wrong++
+      $('result').textContent = 'Kliknięto B'
+    }
+    $('action').onclick = () => {
+      $('result').textContent = 'Opis trasy'
+    }
+    $('shadow').attachShadow({ mode: 'open' }).innerHTML = '<a href="#hill-32">W cieniu</a>'
+    $('toggle').onclick = e => {
+      test.clicks++
+      test.trusted = e.isTrusted
+      e.currentTarget.setAttribute('aria-pressed', String(test.clicks % 2 === 1))
+      $('result').textContent = 'Wybrano ' + test.clicks
+    }
+    $('shift').onclick = () => {
+      $('banner').classList.toggle('open')
+    }
+    $('query').oninput = e => {
+      test.edits++
+      $('result').textContent = e.target.value
+    }
+    window.onscroll = () => document.querySelector('header').classList.toggle('compact', scrollY >= 156)
+  </script>
 </html>
