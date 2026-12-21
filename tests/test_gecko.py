@@ -226,6 +226,16 @@ class Interaction(unittest.TestCase):
         self.send("escape")
         self.assertEqual(self.browser.content("return window.getSelection().toString()"), "")
 
+    def test_first_scroll(self):
+        """A scroll on the very first frame must have a complete second screen and valid hit boxes."""
+        ahead = self.first["ahead"]
+        self.assertTrue(ahead["boxes"])
+        self.assertEqual([p[1] for p in self.first["patches"]], [0, 1600])
+        ids = [self.first["strip"], ahead["id"]]
+        reply = self.send("sync", y=345.5, scroll=True, strips=ids)
+        self.assertEqual(reply["base"], ids)
+        self.assertEqual(reply["y"], 345.5)
+
     def test_strip_reference(self):
         """A half-pixel scroll must reconstruct the same rows the viewer joins across two cached strips."""
         second = self.send("strip", y=800)

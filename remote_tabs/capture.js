@@ -13,7 +13,8 @@ async function save(pixels) {
   )
   src.setData(pixels.buffer, 0, pixels.byteLength)
   const out = Cc['@mozilla.org/network/file-output-stream;1'].createInstance(Ci.nsIFileOutputStream)
-  out.init(file, 0x02 | 0x08 | 0x20, 0o600, 0)
+  // Overwrite from offset zero without discarding the tmpfs pages on every paint.
+  out.init(file, 0x02 | 0x08, 0o600, 0)
   const status = await new Promise(resolve => NetUtil.asyncCopy(src, out, resolve))
   if (!Components.isSuccessCode(status)) throw Error('cannot export pixels')
 }

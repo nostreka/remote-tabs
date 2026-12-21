@@ -227,6 +227,12 @@ export class Surface {
     }
     if (!r.frame || (r.frame <= this.frame && !r.reset)) return true
     if (r.reset) this.clear()
+    // A cold start at the top carries two independent PNGs, one per strip.
+    if (r.ahead) {
+      this.remember(H, r.ahead.id, [images[1]], r.ahead.boxes, [{ ...parts[1], y: 0 }])
+      parts = [parts[0]]
+      images = [images[0]]
+    }
     if (r.base === 'frame' && this.frame !== q.frame) return false
     if (Array.isArray(r.base)) {
       const tiles = r.base.map(id => [...this.strips].find(([, tile]) => tile.id === id))

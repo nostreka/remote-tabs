@@ -161,8 +161,17 @@ class Tab:
             reset = reset or rev != self.rev
             band = self.animation_band(q, meta) if not (attempt or reset) else None
             top, h = band or (0, HEIGHT)
+            extra = None
+            # At the origin one document snapshot can also cover the next screen.
+            # Share its capture cost and avoid a round trip on the first scroll.
+            if not attempt and reset and not y and not meta["locked"] and meta["height"] > HEIGHT:
+                extra = self.inspect("map", top=HEIGHT)
+                if extra["rev"] != rev or extra["height"] <= HEIGHT:
+                    extra = None
+                else:
+                    h = min(meta["height"], extra["height"], 2 * HEIGHT)
             try:
-                raw = self.gecko.image(rev, top, h)
+                raw = self.gecko.image(rev, top, h, viewport=not extra)
             except BrowserError as exc:
                 if exc.args[0] in ("changed", "capture") and not attempt:
                     continue
@@ -172,6 +181,9 @@ class Tab:
                 continue
             if reset:
                 self.clear()
+            if extra:
+                split = HEIGHT * DPR * ROW
+                raw, ahead = raw[:split], raw[split:]
             base, source = self.reference(q, y)
             shift = 0
             self.partial = bool(band)
@@ -215,6 +227,17 @@ class Tab:
                 )
             if y == 0 and (reset or 0 in meta["stale"]):
                 answer.update(strip=self.remember(0, raw, meta["height"]))
+            if extra:
+                ahead_patches, payload = self.encode.patches(ahead, offset=HEIGHT * DPR)
+                answer["ahead"] = {
+                    "id": self.remember(HEIGHT, ahead, meta["height"]),
+                    "boxes": extra["boxes"],
+                }
+                patches.extend(ahead_patches)
+                data += payload
+                # A document snapshot can differ from the actual viewport even
+                # at y=0. Always reconcile it once, including on static pages.
+                self.partial = True
             return answer, data
         return {"refused": "moved"}, b""
 

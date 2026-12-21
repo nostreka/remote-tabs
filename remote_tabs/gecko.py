@@ -39,8 +39,11 @@ class Gecko:
         )
         if result != "ok":
             raise BrowserError(result)
-        data = self.raw.read_bytes()
-        if len(data) != WIDTH * DPR * height * DPR * 4:
+        # Reuse the same backing pages for small and large snapshots.
+        size = WIDTH * DPR * height * DPR * 4
+        with self.raw.open("rb") as frame:
+            data = frame.read(size)
+        if len(data) != size:
             raise BrowserError("short frame")
         return data
 
