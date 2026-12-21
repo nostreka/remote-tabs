@@ -126,21 +126,18 @@ export class Surface {
   }
   priority() {
     if (!this.scene || this.scene.locked) return []
-    const first = Math.floor((this.destination ?? this.y) / H) * H
+    const y = this.destination ?? this.y
+    const first = Math.floor(y / H) * H
     const fast = this.speed > 1.4 && performance.now() - this.when < 180
-    // At the start there is no previous strip. Use the spare slot ahead
-    // when a single delivery takes more than a quarter of a fast gesture.
+    // Keep at least a screen and a half ahead of a reader. On a slow
+    // connection, use the spare fifth slot even before that boundary.
     const slow = this.delivery + ($('delay').checked ? simulatedRTT : 0) > 240
-    const order =
-      this.destination != null
-        ? [0, 1, -1, 2]
-        : this.direction > 0 || !first
-          ? fast
-            ? [0, 1, 2, 3, 4]
-            : [0, 1, 2, !first && slow ? 3 : -1]
-          : fast
-            ? [0, 1, -1, -2, -3]
-            : [0, 1, -1, -2]
+    let order
+    if (this.destination != null) order = [0, 1, -1, 2]
+    else if (this.direction > 0 || !first) {
+      order = fast ? [0, 1, 2, 3, 4] : [0, 1, 2, -1]
+      if (!fast && (slow || y - first >= H / 2)) order.push(3)
+    } else order = fast || slow ? [0, 1, -1, -2, -3] : [0, 1, -1, -2]
     return order.map(n => first + n * H).filter(top => top >= 0 && top < this.height)
   }
   wanted(scrolling) {

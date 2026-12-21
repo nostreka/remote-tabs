@@ -241,9 +241,10 @@ async function refresh() {
   // A page can already be interactive while fonts and images are arriving.
   // Reserve the next capture for it before fetching a second unseen strip.
   const loadingPage = surface.scene?.loading || surface.scene?.reset
-  const slots =
-    (scrolling && surface.speed > 3 ? 3 : scrolling || ($('delay').checked && !loadingPage) ? 2 : 1) -
-    inflight.size
+  // Repairs already have a usable image. Do not queue a second one
+  // behind the first, where it could hold up the next gesture.
+  const overlap = scrolling || ($('delay').checked && !loadingPage && !surface.strips.has(needed[0]))
+  const slots = (scrolling && surface.speed > 3 ? 3 : overlap ? 2 : 1) - inflight.size
   if (settled || (!scrolling && ((needFrame && t >= needFrame) || t >= checkAt))) {
     q = { op: 'sync', scroll: settled, force: !!needFrame }
     needFrame = 0
