@@ -8,14 +8,15 @@ import time
 from concurrent.futures import ThreadPoolExecutor, wait
 
 from .browser import BrowserError, firefox
-from .protocol import MAX_COMMAND, command, packet
+from .protocol import HEIGHT, MAX_COMMAND, command, packet
 from .tab import Tab
 
 
-def render(tab, line):
+def render(tab, line, prepared=None):
     start = time.monotonic()
     try:
-        meta, pixels = tab.request(command(json.loads(line)))
+        q = command(json.loads(line))
+        meta, pixels = prepared[1] if prepared and q == prepared[0] else tab.request(q)
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
         meta, pixels = dict(refused="request"), b""
     except BrowserError as exc:
@@ -32,15 +33,30 @@ def send(sink, meta, pixels):
     sink.flush()
 
 
+def prefetch(tab, incoming):
+    # The first response already contains two screens. Prepare the next
+    # one while those pixels travel to the viewer. Only the very next
+    # command can consume it, and only if it requests exactly this strip.
+    q = dict(op="strip", rev=tab.rev, y=2 * HEIGHT)
+    try:
+        reply = tab.request(q)
+    except (BrowserError, ValueError):
+        return None
+    if "strip" in reply[0] and wait([incoming], timeout=0.5).done:
+        return q, reply
+
+
 def serve(tab, source, sink):
     # Only this thread touches Gecko. Allow one more capture while the
     # preceding reply is going over the wire, without queuing large images.
     with ThreadPoolExecutor(max_workers=2) as io:
         writing = None
+        ahead = False
         while True:
             # Wait on the buffered reader itself. Polling its file descriptor
             # can miss the second command already in the read-ahead buffer.
             incoming = io.submit(source.readline, MAX_COMMAND + 1)
+            prepared = prefetch(tab, incoming) if ahead and not incoming.done() else None
             inactive = tab.rev and not wait([incoming], timeout=8).done
             if inactive:
                 tab.active(False)
@@ -49,11 +65,12 @@ def serve(tab, source, sink):
                 break
             if inactive:
                 tab.active(True)
-            reply = render(tab, line)
+            reply = render(tab, line, prepared)
+            ahead = "ahead" in reply[0] and reply[0]["height"] > 2 * HEIGHT
             if writing:
                 writing.result()
             writing = io.submit(send, sink, *reply)
-            del reply, line
+            del reply, line, prepared
         if writing:
             writing.result()
 
