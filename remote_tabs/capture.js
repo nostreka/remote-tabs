@@ -1,23 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 // Executed in the parent process, never in the inspected page.
-const [revision, path, width, height, top, scale, viewport, done] = arguments
+const [revision, path, width, height, top, scale, viewport, capacity, done] = arguments
 const browser = w.gBrowser.selectedBrowser
 const global = browser.browsingContext.currentWindowGlobal
-
-async function save(pixels) {
-  const { NetUtil } = ChromeUtils.importESModule('resource://gre/modules/NetUtil.sys.mjs')
-  const file = Cc['@mozilla.org/file/local;1'].createInstance(Ci.nsIFile)
-  file.initWithPath(path)
-  const src = Cc['@mozilla.org/io/arraybuffer-input-stream;1'].createInstance(
-    Ci.nsIArrayBufferInputStream
-  )
-  src.setData(pixels.buffer, 0, pixels.byteLength)
-  const out = Cc['@mozilla.org/network/file-output-stream;1'].createInstance(Ci.nsIFileOutputStream)
-  // Overwrite from offset zero without discarding the tmpfs pages on every paint.
-  out.init(file, 0x02 | 0x08, 0o600, 0)
-  const status = await new Promise(resolve => NetUtil.asyncCopy(src, out, resolve))
-  if (!Components.isSuccessCode(status)) throw Error('cannot export pixels')
-}
 
 const capture = async () => {
   if (global.innerWindowId !== revision) return 'changed'
@@ -35,7 +20,11 @@ const capture = async () => {
     const data = this.bytes.subarray(0, size)
     const [plane] = await frame.copyTo(data)
     if (plane.offset !== 0 || plane.stride !== width * scale * 4) return 'format'
-    await save(data)
+    // IOUtils releases its native copy after the write. Stream wrappers can
+    // retain a full frame per call until the next JavaScript collection.
+    if ((await IOUtils.write(path, data)) !== size) return 'capture'
+    // Only the first capture can be taller than a viewport.
+    if (size > capacity) this.bytes = new w.Uint8Array(data.buffer.transfer(capacity))
     return browser.browsingContext.currentWindowGlobal === global ? 'ok' : 'changed'
   } finally {
     frame?.close()

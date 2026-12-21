@@ -41,11 +41,19 @@ class Gecko:
 
     def image(self, rev, top=0, height=HEIGHT, *, viewport=True):
         result = self.b.chrome(
-            SNAPSHOT, rev, str(self.raw), WIDTH, height, top, DPR, viewport, async_=True
+            SNAPSHOT,
+            rev,
+            str(self.raw),
+            WIDTH,
+            height,
+            top,
+            DPR,
+            viewport,
+            WIDTH * HEIGHT * DPR**2 * 4,
+            async_=True,
         )
         if result != "ok":
             raise BrowserError(result)
-        # Reuse the same backing pages for small and large snapshots.
         size = WIDTH * DPR * height * DPR * 4
         with self.raw.open("rb") as frame:
             data = frame.read(size)
