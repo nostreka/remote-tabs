@@ -25,7 +25,7 @@ const id = $('url'),
   hint = $('hint')
 const now = () => performance.now()
 const queue = []
-const inflight = new Set()
+const inflight = new Map()
 let epoch = 0,
   working = false,
   loading = false,
@@ -141,7 +141,8 @@ function navigate(q) {
 
 function enqueue(q) {
   const previous = queue.at(-1)
-  if (['edit', 'wheel'].includes(q.op) && previous?.op === q.op && previous.id === q.id) queue.pop()
+  if (['edit', 'wheel', 'sync'].includes(q.op) && previous?.op === q.op && previous.id === q.id)
+    queue.pop()
   queue.push({ ...q, rev: surface.rev, stamp: scrollStamp })
   pump()
 }
@@ -151,13 +152,38 @@ async function pump() {
   try {
     while (queue.length) {
       const q = queue.shift()
-      if (q.stamp !== scrollStamp && q.op === 'hover') continue
+      if (q.op === 'sync' && q.scroll && !(await prepareJump(q))) continue
       await perform({ ...q, ...surface.references }, true)
     }
   } finally {
     working = false
     schedule(0)
   }
+}
+// Find and keyboard jumps have a known destination. Gather the surrounding
+// pixels in one network round trip, then move locally and let Gecko correct it.
+async function prepareJump(q) {
+  const gen = epoch
+  const current = () => gen === epoch && q.stamp === scrollStamp && !queue.length
+  if (!current() || !valid() || surface.scene.locked) return false
+  const first = Math.floor(q.y / H) * H
+  const margin = q.y - first >= H / 2 ? first + 2 * H : first - H
+  const tops = [first, first + H, margin].filter(y => y >= 0 && y < surface.height)
+  surface.destination = q.y
+  try {
+    await Promise.all(tops.filter(y => !surface.strips.has(y)).map(prefetch))
+  } finally {
+    surface.destination = null
+  }
+  if (!current()) return false
+  if (tops.every(y => surface.strips.has(y))) {
+    surface.jump(q.y)
+    move++
+    exact = lastWheel = null
+    hint.hidden = true
+    editor.position()
+  }
+  return true
 }
 function schedule(ms = 0) {
   const at = now() + ms
@@ -177,16 +203,18 @@ function askFrame(ms = 0) {
   schedule(ms)
 }
 function prefetch(top) {
-  inflight.add(top)
+  if (inflight.has(top)) return inflight.get(top)
   const q = { op: 'strip', rev: surface.rev, y: top, strip: surface.stripBase(top) }
-  if (scrolling && Math.abs(surface.y - surface.scene.y) > H / 2) {
+  if (scrolling && surface.destination == null && Math.abs(surface.y - surface.scene.y) > H / 2) {
     q.follow = surface.y
     q.frame = surface.frame
   }
-  perform(q, false).finally(() => {
-    inflight.delete(top)
+  const request = perform(q, false).finally(() => {
+    if (inflight.get(top) === request) inflight.delete(top)
     schedule()
   })
+  inflight.set(top, request)
+  return request
 }
 async function refresh() {
   if (!valid() || now() - lastUser > 45000) return
@@ -200,7 +228,7 @@ async function refresh() {
     t = now()
   let q
   const settled = scrolling && t - quiet >= 52
-  if (working || (background && (!scrolling || settled))) return
+  if ((working || background) && (!scrolling || settled)) return
   // Overlap network waits, with one extra request during a fast fling.
   // The host still processes only one capture at a time.
   const needed = surface
@@ -234,7 +262,8 @@ async function refresh() {
 
 async function perform(q, foreground) {
   const gen = epoch
-  const current = () => gen === epoch && (q.op !== 'strip' || Math.abs(q.y - surface.y) < H * 4)
+  const current = () =>
+    gen === epoch && (q.op !== 'strip' || Math.abs(q.y - (surface.destination ?? surface.y)) < H * 4)
   let response
   try {
     if (q.op === 'strip' && (await surface.recall(q.y))) return
@@ -244,6 +273,7 @@ async function perform(q, foreground) {
     if (r.reset) {
       if (!loading && r.frame <= surface.frame) return
       epoch++
+      inflight.clear()
       queue.length = 0
       loading = scrolling = false
       needFrame = 0
@@ -273,7 +303,7 @@ async function perform(q, foreground) {
     }
     if (!r.reset && r.rev !== surface.rev) return
     if (q.op === 'strip' && !r.reset) {
-      if (Math.abs(q.y - surface.y) < H * 4) surface.draw(q, r, images, strip)
+      surface.draw(q, r, images, strip)
       return
     }
     if (r.frame && (r.reset || r.frame > surface.frame)) {
@@ -353,7 +383,10 @@ async function perform(q, foreground) {
       stop(errors[reason] || errors.connection)
     } else if (q.op === 'strip') {
       failedStrips.set(q.y, now() + 2500)
-    } else if (['changed', 'stale'].includes(reason) || (reason === 'moved' && !foreground)) {
+    } else if (
+      ['changed', 'stale'].includes(reason) ||
+      (reason === 'moved' && (!foreground || q.op === 'sync'))
+    ) {
       exact = null
       if (++frameErrors <= 4) askFrame(65)
       else {
@@ -560,6 +593,10 @@ view.addEventListener(
 )
 view.addEventListener('keydown', e => {
   activity()
+  if (e.target === view && valid() && !e.shiftKey && ['Home', 'End'].includes(e.key)) {
+    e.preventDefault()
+    enqueue({ op: 'sync', scroll: true, force: true, y: e.key === 'Home' ? 0 : surface.height - H })
+  }
   if (e.target === view && e.key === 'Escape' && finder.box.hidden) {
     clearSelection()
     if (valid()) enqueue({ op: 'escape' })

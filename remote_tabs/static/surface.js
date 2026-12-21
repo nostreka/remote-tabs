@@ -50,6 +50,7 @@ export class Surface {
     this.frame = 0
     this.rev = 0
     this.scene = null
+    this.destination = null
     this.height = H
     this.direction = 1
     this.speed = 0
@@ -119,16 +120,18 @@ export class Surface {
   }
   priority() {
     if (!this.scene || this.scene.locked) return []
-    const first = Math.floor(this.y / H) * H
+    const first = Math.floor((this.destination ?? this.y) / H) * H
     const fast = this.speed > 2 && performance.now() - this.when < 180
     const order =
-      this.direction > 0 || !first
-        ? fast
-          ? [0, 1, 2, 3, -1]
-          : [0, 1, 2, -1]
-        : fast
-          ? [0, 1, -1, -2, -3]
-          : [0, 1, -1, -2]
+      this.destination != null
+        ? [0, 1, -1, 2]
+        : this.direction > 0 || !first
+          ? fast
+            ? [0, 1, 2, 3, -1]
+            : [0, 1, 2, -1]
+          : fast
+            ? [0, 1, -1, -2, -3]
+            : [0, 1, -1, -2]
     return order.map(n => first + n * H).filter(top => top >= 0 && top < this.height)
   }
   wanted(scrolling) {

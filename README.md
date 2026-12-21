@@ -32,7 +32,7 @@ Open [localhost:57119](http://localhost:57119/) in a regular tab. It starts with
 
 ## Try it
 
-- Scroll the article quickly, reverse direction and follow a link. Use the viewer’s back button to return.
+- Scroll the article quickly, reverse direction and follow a link. Use the viewer’s back button to return. Home and End jump to the beginning and end of the document.
 - Turn on **+120 ms** to add a nominal 60 ms before each request and 60 ms after the response. The footer reports the last image update, including transfer and decode. Local scroll frames and keystrokes have their own timing.
 - Use the magnifier or Ctrl/⌘+F to find text. Enter and Shift+Enter move through matches. Drag across text and use Ctrl/⌘+C to copy plain text.
 - Choose **Próba**. Paste multiple lines into the notes field or type in the search box. **Przesuń treść** inserts and removes a banner. The two buttons that trade places on hover exercise the stale-click check.
@@ -40,7 +40,7 @@ Open [localhost:57119](http://localhost:57119/) in a regular tab. It starts with
 ## How it works
 
 - **Capture.** A disposable headless Firefox renders a 1280 × 800 CSS viewport at 2× density. Fixed Marionette scripts call Gecko’s snapshot and hit-testing APIs. A raw BGRA buffer stays on the host. A small C library finds changed pixels and encodes PNG patches with libdeflate.
-- **Scrolling.** The viewer moves local canvases with the browser’s native scroller. Nearby document strips, fixed and sticky regions, and a verified viewport share CSS coordinates. The host follows long gestures so lazy loading can begin. At rest it corrects the visible result against acknowledged pixels. After a layout shift, it can reuse displaced rows and compare every pixel before sending the remainder.
+- **Scrolling.** The viewer moves local canvases with the browser’s native scroller. Nearby document strips, fixed and sticky regions, and a verified viewport share CSS coordinates. The host follows long gestures so lazy loading can begin. For Find, Home and End, the viewer fetches the destination and its neighbors together before moving. At rest it corrects the visible result against acknowledged pixels. After a layout shift, it can reuse displaced rows and compare every pixel before sending the remainder.
 - **Interaction.** A local target map provides immediate feedback. Firefox moves the pointer, lets hover handlers run and checks the document, scroll offset and target again before dispatch. A changed target requires another click. A local editor buffers early input until Firefox confirms focus. A paste uses text supplied by that gesture and Firefox’s native editor. The host system clipboard is never used.
 - **Resources.** The viewer keeps up to five decoded document strips, in addition to the live viewport and pinned regions. Each side caps its compressed strip history at 20 entries and 24 MiB. There is no continuous video stream. Unchanged pages skip capture, and the host marks the browser inactive after eight seconds of silence.
 
