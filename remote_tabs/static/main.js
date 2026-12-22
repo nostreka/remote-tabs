@@ -43,6 +43,7 @@ let timer,
   due = Infinity,
   lastUser = now(),
   scrollStamp = 0,
+  catchUpAt = 0,
   scrolling = false
 let empty = false,
   needFrame = 0,
@@ -87,6 +88,10 @@ function activity() {
 }
 function valid() {
   return !!surface.rev && !loading && (thread || !document.hidden)
+}
+// A held image belongs to a different position than the native scroller.
+function canPoint() {
+  return valid() && !surface.holding
 }
 // A snapshot ref belongs to a particular node. Keep it across idle repaints
 // but disconnect it when the remote target, document or viewport changes.
@@ -319,7 +324,15 @@ async function refresh() {
     t = now()
   let q
   const settled = scrolling && t - quiet >= 52
-  if ((working || background) && (!scrolling || settled)) return
+  // Once motion outruns the cache, ask for a complete viewport instead
+  // of queuing strips the gesture will have passed before they arrive.
+  // Keep updating during a long fling even if it never pauses.
+  const behind = scrolling && surface.holding
+  if (behind && !settled && t < catchUpAt) {
+    schedule(Math.min(catchUpAt - t, 55 - (t - quiet)))
+    return
+  }
+  if ((working || background) && (!scrolling || settled || behind)) return
   // Overlap network waits, with one extra request during a fast fling.
   // The host still processes only one capture at a time.
   const needed = !interactive || document.hidden ? [] : surface
@@ -332,8 +345,9 @@ async function refresh() {
   // behind the first, where it could hold up the next gesture.
   const overlap = scrolling || ($('delay').checked && !loadingPage && !surface.strips.has(needed[0]))
   const slots = (scrolling && surface.speed > 3 ? 3 : overlap ? 2 : 1) - inflight.size
-  if (settled || (!scrolling && ((needFrame && t >= needFrame) || t >= checkAt))) {
-    q = { op: 'sync', scroll: settled, force: !!needFrame }
+  if (settled || behind || (!scrolling && ((needFrame && t >= needFrame) || t >= checkAt))) {
+    q = { op: 'sync', scroll: scrolling, force: !!needFrame }
+    catchUpAt = t + 240
     needFrame = 0
   } else if (needed.length && slots > 0) {
     for (const top of needed.slice(0, slots)) prefetch(top)
@@ -354,8 +368,10 @@ async function refresh() {
 
 async function perform(q, foreground, draft) {
   const gen = epoch
-  const current = () =>
-    gen === epoch && (q.op !== 'strip' || Math.abs(q.y - (surface.destination ?? surface.y)) <= H * 4)
+  // Skip obsolete work in the queue. Keep strips already on the wire for
+  // a quick reversal, even if the gesture has moved past them.
+  const current = phase =>
+    gen === epoch && (phase !== 'send' || q.op !== 'strip' || surface.priority().includes(q.y))
   let response
   try {
     if (q.op === 'strip' && (await surface.recall(q.y))) return
@@ -576,7 +592,7 @@ async function perform(q, foreground, draft) {
 }
 
 function aim() {
-  if (!pointer) return null
+  if (!pointer || surface.holding) return null
   const predicted = surface.target(pointer.x, pointer.v)
   if (!exact) return predicted
   if (exact.blocked || !exact.active) return null
@@ -604,7 +620,7 @@ function hoverSoon(ms = 45) {
   hoverTimer = setTimeout(hover, ms)
 }
 async function hover() {
-  if (!valid() || !pointer || down || scrolling) return
+  if (!canPoint() || !pointer || down || scrolling) return
   if (hovering || working) {
     hoverSoon(50)
     return
@@ -641,7 +657,7 @@ function track(e) {
   hoverSoon()
 }
 view.addEventListener('pointermove', e => {
-  if (!valid() || e.target === editor.el) return
+  if (!canPoint() || e.target === editor.el) return
   activity()
   track(e)
   if (down && Math.hypot(down.x - pointer.x, down.v - pointer.v) > 5) {
@@ -671,7 +687,7 @@ view.addEventListener('pointerleave', () => {
   }
 })
 view.addEventListener('pointerdown', e => {
-  if (e.button !== 0 || !valid() || e.target === editor.el || e.pointerType === 'touch') return
+  if (e.button !== 0 || !canPoint() || e.target === editor.el || e.pointerType === 'touch') return
   activity()
   e.preventDefault()
   editor.close()
@@ -696,7 +712,7 @@ view.addEventListener('pointercancel', () => {
   hint.classList.remove('down')
 })
 function activate(start, end) {
-  if (Math.abs(start.y - surface.y) > 0.5) {
+  if (!canPoint() || Math.abs(start.y - surface.y) > 0.5) {
     paintSelection()
     return
   }
@@ -725,13 +741,13 @@ view.addEventListener('pointerup', e => {
   activate(start, surface.location(e))
 })
 view.addEventListener('click', e => {
-  if (!valid() || e.pointerType !== 'touch' || e.target === editor.el) return
+  if (!canPoint() || e.pointerType !== 'touch' || e.target === editor.el) return
   track(e)
   const target = aim()
   if (target) activate({ ...pointer, target, id: target.id, y: surface.y }, pointer)
 })
 view.addEventListener('dblclick', e => {
-  if (!valid() || e.button !== 0 || e.target === editor.el || e.pointerType === 'touch') return
+  if (!canPoint() || e.button !== 0 || e.target === editor.el || e.pointerType === 'touch') return
   const { x, v } = surface.location(e)
   if (surface.target(x, v) || exact?.active || exact?.blocked) return
   e.preventDefault()
@@ -741,7 +757,7 @@ view.addEventListener('dblclick', e => {
 view.addEventListener(
   'wheel',
   e => {
-    if (!valid() || e.ctrlKey || e.target === editor.el || !e.deltaY) return
+    if (!canPoint() || e.ctrlKey || e.target === editor.el || !e.deltaY) return
     activity()
     const p = surface.location(e)
     const inner = surface.target(p.x, p.v, true)
@@ -763,6 +779,7 @@ view.addEventListener(
     activity()
     move++
     scrollStamp++
+    if (!scrolling) catchUpAt = now() + 240
     scrolling = true
     project()
     quiet = now()

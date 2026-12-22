@@ -67,12 +67,14 @@
       <section id="stage">
         <div id="view" role="application" aria-label="Zdalna karta Firefoksa" tabindex="0">
           <div id="paper">
-            <div id="strips"></div>
-            <canvas id="live" width="2560" height="1600" hidden></canvas>
-            <svg id="marks" aria-hidden="true">
-              <path id="matches" />
-              <path id="found" />
-            </svg>
+            <div id="buffer">
+              <div id="strips"></div>
+              <canvas id="live" width="2560" height="1600" hidden></canvas>
+              <svg id="marks" aria-hidden="true">
+                <path id="matches" />
+                <path id="found" />
+              </svg>
+            </div>
             <div id="pins"></div>
             <svg id="range" aria-hidden="true"><path id="drag" /></svg>
             <div id="hint" hidden></div>
