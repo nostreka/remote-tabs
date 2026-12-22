@@ -59,7 +59,8 @@ function projectedControl(el, id, x, v, budget) {
   return { id, x, v, name, link, field }
 }
 
-function viewportText(nodes) {
+function viewportText(nodes, clip) {
+  const [left, top, maxX, maxY] = clip || [0, 0, innerWidth, innerHeight]
   const seen = new Set()
   const lines = []
   const range = document.createRange()
@@ -76,10 +77,10 @@ function viewportText(nodes) {
       const rects = range.getClientRects()
       for (const r of rects) {
         if (remaining <= 0) break
-        const l = Math.max(0, r.left),
-          t = Math.max(0, r.top)
-        const right = Math.min(innerWidth, r.right),
-          bottom = Math.min(innerHeight, r.bottom)
+        const l = Math.max(left, r.left),
+          t = Math.max(top, r.top)
+        const right = Math.min(maxX, r.right),
+          bottom = Math.min(maxY, r.bottom)
         const y = (t + bottom) / 2
         if (right <= l || bottom <= t || at((l + right) / 2, y) !== el) continue
         let part = child.data
@@ -91,15 +92,13 @@ function viewportText(nodes) {
         }
         const text = part.trim().slice(0, Math.min(remaining, 1000)).toWellFormed()
         if (!text) continue
-        lines.push({ x: l, y: t, text })
+        lines.push(clip ? { x: (l + right) / 2, v: y, text } : { x: l, v: t, text })
         remaining -= text.length + 1
       }
     }
   }
-  return lines
-    .sort((a, b) => a.y - b.y || a.x - b.x)
-    .map(line => line.text)
-    .join(' ')
+  lines.sort((a, b) => a.v - b.v || a.x - b.x)
+  return clip ? lines : lines.map(line => line.text).join(' ')
 }
 
 function caret(x, y) {

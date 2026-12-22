@@ -29,7 +29,13 @@ const selector = [
 ].join(',')
 
 if (!this.state || this.state.doc !== document) {
-  this.state = { doc: document, serial: 0, ids: new WeakMap(), strips: new Map(), loads: 0 }
+  this.state = {
+    doc: document,
+    serial: request.base || 0,
+    ids: new WeakMap(),
+    strips: new Map(),
+    loads: 0,
+  }
 }
 const store = this.state
 // Scoped to a single worker dispatch. The same document can be handed back
@@ -450,6 +456,8 @@ function selectOption(q) {
 
 async function interact(q) {
   if (q.rev !== revision()) return { refused: 'changed' }
+  if (q.embedded && ['edit', 'paste', 'key'].includes(q.op) && !document.hasFocus())
+    return { refused: 'focus' }
   if (q.op === 'find') return find(q.text)
   if (q.op === 'escape') {
     window.getSelection()?.removeAllRanges()
@@ -476,8 +484,13 @@ async function interact(q) {
   const { x, v } = q
   if (q.op === 'drag' || q.op === 'range') return selection(q)
   if (q.op === 'wheel') {
-    const node = scroller(at(x, v))
-    if (!node || identity(node) !== q.id) return { refused: 'moved' }
+    let node = scroller(at(x, v))
+    if (q.embedded) {
+      // An agent names a visible control, never a scroller in the outer viewer.
+      if (hit(x, v).id !== q.id || !exposed(at(x, v))) return { refused: 'moved' }
+      if (!node && !status().locked) node = root
+    }
+    if (!node || (!q.embedded && identity(node) !== q.id)) return { refused: 'moved' }
     node.scrollTo({ top: q.top, behavior: 'instant' })
     return { inner: node.scrollTop }
   }
@@ -485,9 +498,11 @@ async function interact(q) {
   // can use the frame already scheduled by that move, but never its hit.
   const last = store.pointer
   if (q.op === 'hover' || last?.x !== x || last.v !== v || last.y !== q.y || last.id !== q.id) {
+    if (q.embedded && (q.op !== 'hover' || hit(x, v).id !== q.id)) return { refused: 'moved' }
     mouse('mousemove', x, v)
     store.pointer = { x, v, y: q.y, id: q.id, ready: settled() }
     if (q.op === 'hover') {
+      if (q.embedded) await store.pointer.ready
       const current = hit(x, v)
       store.pointer.id = current.id
       return { hit: current }
@@ -498,6 +513,7 @@ async function interact(q) {
   if (q.rev !== revision() || Math.abs(scrollY - q.y) > 0.25) return { refused: 'moved' }
   const current = hit(x, v)
   if (current.blocked) return { refused: 'protected' }
+  if (q.embedded && !exposed(at(x, v))) return { refused: 'moved' }
   if (q.op === 'point' && (!q.id || current.id !== q.id)) return { refused: 'moved' }
   mouse('mousedown', x, v, 1)
   mouse('mouseup', x, v)
@@ -505,6 +521,7 @@ async function interact(q) {
 }
 
 function run(q) {
+  if (q.clip && (q.rev !== revision() || q.context !== window.browsingContext.id)) return null
   privateInput = q.privateInput === true
   // A new document can be observed before its parser creates the root.
   root = document.scrollingElement || document.documentElement
@@ -515,4 +532,5 @@ function run(q) {
   return interact(q)
 }
 this.remoteTabs = run
+this.remoteFrame = remoteFrame
 return Promise.resolve(run(request)).then(result => JSON.stringify(result))
