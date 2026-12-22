@@ -55,6 +55,7 @@ def command(d):
         "hover",
         "leave",
         "point",
+        "select",
         "drag",
         "range",
         "find",
@@ -74,7 +75,7 @@ def command(d):
         if not isinstance(text, str) or not text or len(text.encode("utf-16-le")) > 512:
             raise ValueError()
         return dict(q, text=text)
-    if op in ("point", "drag", "range", "wheel", "hover", "sync", "strip"):
+    if op in ("point", "select", "drag", "range", "wheel", "hover", "sync", "strip"):
         q.update(y=number("y", 34_000_000, fraction=op != "strip"))
     if op == "strip":
         if q["y"] % HEIGHT:
@@ -89,10 +90,12 @@ def command(d):
                 frame=number("frame", positive=True),
             )
         return q
-    if op in ("point", "drag", "range", "wheel", "hover"):
+    if op in ("point", "select", "drag", "range", "wheel", "hover"):
         q.update(x=number("x", WIDTH - 1), v=number("v", HEIGHT - 1))
-    if op in ("point", "wheel", "edit", "paste", "insert"):
+    if op in ("point", "select", "wheel", "edit", "paste", "insert"):
         q.update(id=number("id", positive=True))
+    if op == "select":
+        q["option"] = None if d["option"] is None else number("option", positive=True)
     if op == "drag" and d.get("word") is True:
         return dict(q, word=True)
     if op in ("drag", "range"):

@@ -112,6 +112,7 @@ function map(q) {
     through = new Set(),
     clips = new Map()
   const controls = screen && q.thread ? new Map() : null
+  const optionBudget = { remaining: 64000 }
   if (screen) {
     store.thread = !!q.thread
     // Resolve a remounted search field before assigning any hit points.
@@ -259,7 +260,7 @@ function map(q) {
         const x = Math.floor((l + right) / 2),
           v = Math.floor((t + bottom) / 2)
         if (match(x, v)) {
-          const item = projectedControl(target, id, x, v)
+          const item = projectedControl(target, id, x, v, optionBudget)
           if (item) controls.set(id, item)
         }
       }

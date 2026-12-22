@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 // Previews and searches are geometry only. Thread mode separately projects
-// a bounded reading sample from the current viewport, never form values.
+// a bounded reading sample and native choices, never typed text.
 function readable(node) {
   const el = node?.parentElement
   return (
@@ -19,7 +19,7 @@ function exposed(el) {
   )
 }
 
-function projectedControl(el, id, x, v) {
+function projectedControl(el, id, x, v, budget) {
   if (!exposed(el) || protectedField(at(x, v))) return null
   const field = editable(el)
   const link = el.matches('a[href],[role=link]')
@@ -40,6 +40,21 @@ function projectedControl(el, id, x, v) {
     el.querySelector('img[alt]')?.alt ||
     ''
   ).trim().replace(/\s+/g, ' ').slice(0, 160).toWellFormed()
+  if (el instanceof window.HTMLSelectElement && !el.multiple) {
+    if (el.matches(':disabled')) return null
+    const options = []
+    for (const option of el.options) {
+      if (hiddenOption(option)) continue
+      const { label, value, selected } = option
+      // Never truncate an identifier or present an incomplete list as complete.
+      const cost = label.length + value.length + 64
+      if (cost > budget.remaining || !label.isWellFormed() || !value.isWellFormed())
+        return { id, x, v, name, options, truncated: true }
+      budget.remaining -= cost
+      options.push({ id: identity(option), label, value, selected, disabled: option.matches(':disabled') })
+    }
+    return { id, x, v, name, options }
+  }
   if (!name) return null
   return { id, x, v, name, link, field }
 }

@@ -42,9 +42,11 @@ function identity(el) {
   const destination =
     el.localName === 'a'
       ? el.getAttribute('href') + '\n' + document.baseURI
-      : [el.type, el.getAttribute('role'), el.getAttribute('formaction'), el.getAttribute('for')].join(
-          '\n'
-        )
+      : el.localName === 'option'
+        ? JSON.stringify([el.label, el.value])
+        : [el.type, el.getAttribute('role'), el.getAttribute('formaction'), el.getAttribute('for')].join(
+            '\n'
+          )
   if (!entry || entry.destination !== destination) {
     entry = { id: ++store.serial, destination }
     store.ids.set(el, entry)
@@ -410,6 +412,37 @@ function hit(x, v) {
 }
 
 const settled = () => new Promise(resolve => window.requestAnimationFrame(() => resolve()))
+
+function hiddenOption(option) {
+  return !!option.closest('[hidden],[inert],[aria-hidden=true]')
+}
+
+function selectOption(q) {
+  const node = at(q.x, q.v)
+  const el = action(node)
+  if (!(el instanceof window.HTMLSelectElement) || el.multiple || identity(el) !== q.id)
+    return { refused: 'moved' }
+  if (!exposed(el) || protectedField(node) || protectedField(el) || el.matches(':disabled'))
+    return { refused: 'protected' }
+  let index = -1
+  if (q.option !== null) {
+    const option = Array.prototype.find.call(el.options, o => store.ids.get(o)?.id === q.option)
+    if (!option || identity(option) !== q.option || hiddenOption(option) || option.matches(':disabled'))
+      return { refused: 'option' }
+    index = option.index
+  }
+  if (el.selectedIndex !== index) {
+    el.selectedIndex = index
+    el.dispatchEvent(new window.Event('input', { bubbles: true, composed: true }))
+    el.dispatchEvent(new window.Event('change', { bubbles: true }))
+  }
+  // A change listener may replace the list or restore its previous selection.
+  // Do not acknowledge another value or replay the events.
+  const selected = el.options[el.selectedIndex]
+  if (!el.isConnected || (selected ? identity(selected) : null) !== q.option) return {}
+  return { selected: selected ? [selected.value] : [] }
+}
+
 async function interact(q) {
   if (q.rev !== revision()) return { refused: 'changed' }
   if (q.op === 'find') return find(q.text)
@@ -434,6 +467,7 @@ async function interact(q) {
     return status()
   }
   if (Math.abs(scrollY - q.y) > 0.25) return { refused: 'moved' }
+  if (q.op === 'select') return selectOption(q)
   const { x, v } = q
   if (q.op === 'drag' || q.op === 'range') return selection(q)
   if (q.op === 'wheel') {
