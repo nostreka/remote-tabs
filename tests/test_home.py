@@ -8,7 +8,9 @@ import secrets
 import socket
 import tempfile
 import threading
+import time
 import unittest
+import zipfile
 from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -196,6 +198,52 @@ class HomeTest(unittest.TestCase):
                 return call("command", tab=tab, generation=generation, command=q, **{"as": who})
 
             yield home, call, agent, command
+
+    def test_download(self):
+        """A blob ZIP must survive frame removal without exposing downloads across tabs or handback."""
+        with self.broker() as (home, call, agent, command):
+            who = agent("mac", "thread")
+            tab = call("open", url=self.url, **{"as": who})["tab"]
+            archive = io.BytesIO()
+            payload = bytes(2 * 1024 * 1024)
+            with zipfile.ZipFile(archive, "w") as z:
+                z.writestr("photo.jpg", payload)
+            head, tail = archive.getvalue().split(payload)
+            home.browser.content("""
+                const frame = document.body.appendChild(document.createElement('iframe'))
+                const a = frame.contentDocument.body.appendChild(document.createElement('a'))
+                a.download = "photos.zip"
+                a.href = URL.createObjectURL(new Blob([new Uint8Array(arguments[0]),
+                  new Uint8Array(2097152), new Uint8Array(arguments[1])], {type:'application/zip'}))
+                a.click()
+            """, list(head), list(tail))
+
+            def files(tab, generation=1):
+                return command(who, tab, generation, op="inspect", includeDownloads=True)["downloads"]
+
+            deadline = time.monotonic() + 5
+            while not files(tab):
+                self.assertLess(time.monotonic(), deadline)
+            home.browser.content("document.querySelector('iframe').remove()")
+            item, = files(tab)
+            self.assertEqual(item["fileName"], "photos.zip")
+            self.assertNotIn("path", item)
+            self.assertEqual(item["url"], "")
+            other = call("open", url=self.url, **{"as": who})["tab"]
+            self.assertEqual(files(other), [])
+            read = dict(op="download", download=item["id"], offset=0)
+            self.assertEqual(command(who, other, 1, **read)["refused"], "expired")
+            self.assertNotIn("refused", command(who, tab, 1, **read))
+            first = self.data
+            self.assertLess(len(first), item["sizeBytes"])
+            self.assertNotIn("refused", command(who, tab, 1, **dict(read, offset=len(first))))
+            self.assertEqual(first + self.data, archive.getvalue())
+            owner = {"role": "owner", "peer": "phone"}
+            call("control", tab=tab, controller="owner", private=True, **{"as": owner})
+            self.assertEqual(command(who, tab, 2, **read)["refused"], "private")
+            call("control", tab=tab, controller="executor", **{"as": owner})
+            self.assertEqual(command(who, tab, 3, **read)["refused"], "expired")
+            self.assertEqual(files(tab, 3), [])
 
     def test_idle_firefox_exit(self):
         """A worker without requests must stop advertising a dead Firefox to the supervisor."""

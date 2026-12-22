@@ -150,6 +150,47 @@ class Viewer(unittest.TestCase):
         )
         self.assertEqual(viewer.content("return this.el('edit').value"), "Błatnia")
 
+    def test_fast_scroll(self):
+        """A jump beyond the cache must keep a full screen visible without activating the held image."""
+        exchange = self.bridge.exchange
+        waiting, release, clicked = threading.Event(), threading.Event(), threading.Event()
+        points = []
+
+        def delayed(owner, q):
+            if q["op"] == "point":
+                points.append(q)
+                clicked.set()
+            if q["op"] in ("sync", "strip") and q["y"] > 4000:
+                waiting.set()
+                release.wait(5)
+            return exchange(owner, q)
+
+        with patch.object(self.bridge, "exchange", delayed):
+            self.viewer.content("this.el('view').scrollTop = 8 * this.el('view').clientHeight")
+            try:
+                self.assertTrue(waiting.wait(3))
+                gap = self.viewer.content("""
+                    const view = this.el('view').getBoundingClientRect()
+                    const images = [this.el('live'), ...this.el('strips').children]
+                    const boxes = images.map(el => el.getBoundingClientRect()).sort((a,b) => a.top-b.top)
+                    let bottom = view.top
+                    for (const box of boxes) {
+                        if (box.top > bottom + 1) break
+                        bottom = Math.max(bottom, box.bottom)
+                    }
+                    this.clickAt(.38)
+                    return view.bottom - bottom
+                """)
+                self.assertLessEqual(gap, 1)
+            finally:
+                release.set()
+            self.wait("Math.abs(parseFloat(this.el('live').style.top) - 6400) < 10")
+            self.assertFalse(points)
+            self.viewer.content("this.clickAt(.38, .03)")
+            self.assertTrue(clicked.wait(3))
+            self.assertEqual(len(points), 1)
+            self.assertAlmostEqual(points[0]["y"], 6400, delta=10)
+
     def test_release(self):
         """Leaving the viewer must release the host before the idle timeout."""
         released = threading.Event()

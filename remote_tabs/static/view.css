@@ -208,6 +208,24 @@ svg {
   position: relative;
   color-scheme: light;
 }
+/* Keep native scrolling, including momentum, but stop the pixels at the
+   first and last complete viewport until more of the page arrives. */
+#paper::before {
+  content: '';
+  display: block;
+  height: var(--first, 0px);
+}
+#buffer {
+  position: sticky;
+  height: 800px;
+  top: calc(var(--first, 0px) - var(--last, 0px));
+  bottom: 0;
+  translate: 0 calc(-1 * var(--first, 0px));
+  pointer-events: none;
+}
+#paper.holding :is(#range, #hint, #edit) {
+  visibility: hidden;
+}
 #strips,
 #pins,
 #splash {

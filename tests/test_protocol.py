@@ -52,6 +52,8 @@ class Boundaries(unittest.TestCase):
             dict(x=1280),
             dict(v=-1),
             dict(op="edit", start=0, end=3, value="🔎"),
+            dict(op="select", option=True),
+            dict(op="select", option=0),
         ):
             with self.assertRaises(ValueError):
                 command(q | args)

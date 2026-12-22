@@ -21,6 +21,7 @@ const selector = [
   '[role="tab"]',
   '[role="menuitem"]',
   '[role="option"]',
+  '[role="gridcell"][aria-selected]',
   '[role="switch"]',
   '[role="checkbox"]',
   '[role="radio"]',
@@ -29,7 +30,13 @@ const selector = [
 ].join(',')
 
 if (!this.state || this.state.doc !== document) {
-  this.state = { doc: document, serial: 0, ids: new WeakMap(), strips: new Map(), loads: 0 }
+  this.state = {
+    doc: document,
+    serial: request.base || 0,
+    ids: new WeakMap(),
+    strips: new Map(),
+    loads: 0,
+  }
 }
 const store = this.state
 // Scoped to a single worker dispatch. The same document can be handed back
@@ -42,9 +49,11 @@ function identity(el) {
   const destination =
     el.localName === 'a'
       ? el.getAttribute('href') + '\n' + document.baseURI
-      : [el.type, el.getAttribute('role'), el.getAttribute('formaction'), el.getAttribute('for')].join(
-          '\n'
-        )
+      : el.localName === 'option'
+        ? JSON.stringify([el.label, el.value])
+        : [el.type, el.getAttribute('role'), el.getAttribute('formaction'), el.getAttribute('for')].join(
+            '\n'
+          )
   if (!entry || entry.destination !== destination) {
     entry = { id: ++store.serial, destination }
     store.ids.set(el, entry)
@@ -410,8 +419,46 @@ function hit(x, v) {
 }
 
 const settled = () => new Promise(resolve => window.requestAnimationFrame(() => resolve()))
+
+function hiddenOption(option) {
+  const group = option.closest('optgroup')
+  return (
+    option.closest('[hidden],[inert],[aria-hidden=true]') ||
+    getComputedStyle(option).display === 'none' ||
+    (group && getComputedStyle(group).display === 'none')
+  )
+}
+
+function selectOption(q) {
+  const node = at(q.x, q.v)
+  const el = action(node)
+  if (!(el instanceof window.HTMLSelectElement) || el.multiple || identity(el) !== q.id)
+    return { refused: 'moved' }
+  if (!exposed(el) || protectedField(node) || protectedField(el) || el.matches(':disabled'))
+    return { refused: 'protected' }
+  let index = -1
+  if (q.option !== null) {
+    const option = Array.prototype.find.call(el.options, o => store.ids.get(o)?.id === q.option)
+    if (!option || identity(option) !== q.option || hiddenOption(option) || option.matches(':disabled'))
+      return { refused: 'option' }
+    index = option.index
+  }
+  if (el.selectedIndex !== index) {
+    el.selectedIndex = index
+    el.dispatchEvent(new window.Event('input', { bubbles: true, composed: true }))
+    el.dispatchEvent(new window.Event('change', { bubbles: true }))
+  }
+  // A change listener may replace the list or restore its previous selection.
+  // Do not acknowledge another value or replay the events.
+  const selected = el.options[el.selectedIndex]
+  if (!el.isConnected || (selected ? identity(selected) : null) !== q.option) return {}
+  return { selected: selected ? [selected.value] : [] }
+}
+
 async function interact(q) {
   if (q.rev !== revision()) return { refused: 'changed' }
+  if (q.embedded && ['edit', 'paste', 'key'].includes(q.op) && !document.hasFocus())
+    return { refused: 'focus' }
   if (q.op === 'find') return find(q.text)
   if (q.op === 'escape') {
     window.getSelection()?.removeAllRanges()
@@ -434,21 +481,30 @@ async function interact(q) {
     return status()
   }
   if (Math.abs(scrollY - q.y) > 0.25) return { refused: 'moved' }
+  if (q.op === 'select') return selectOption(q)
   const { x, v } = q
   if (q.op === 'drag' || q.op === 'range') return selection(q)
   if (q.op === 'wheel') {
-    const node = scroller(at(x, v))
-    if (!node || identity(node) !== q.id) return { refused: 'moved' }
-    node.scrollTo({ top: q.top, behavior: 'instant' })
+    let node = scroller(at(x, v))
+    const relative = q.deltaY !== undefined
+    if (q.embedded || relative) {
+      // Agent scrolls name a visible control. The viewer names the scroller itself.
+      if (hit(x, v).id !== q.id || !exposed(at(x, v))) return { refused: 'moved' }
+      if (!node && !status().locked) node = root
+    }
+    if (!node || (!relative && !q.embedded && identity(node) !== q.id)) return { refused: 'moved' }
+    node.scrollTo({ top: relative ? node.scrollTop + q.deltaY : q.top, behavior: 'instant' })
     return { inner: node.scrollTop }
   }
   // Hover can open a menu over the original button. A stationary click
   // can use the frame already scheduled by that move, but never its hit.
   const last = store.pointer
   if (q.op === 'hover' || last?.x !== x || last.v !== v || last.y !== q.y || last.id !== q.id) {
+    if (q.embedded && (q.op !== 'hover' || hit(x, v).id !== q.id)) return { refused: 'moved' }
     mouse('mousemove', x, v)
     store.pointer = { x, v, y: q.y, id: q.id, ready: settled() }
     if (q.op === 'hover') {
+      if (q.embedded) await store.pointer.ready
       const current = hit(x, v)
       store.pointer.id = current.id
       return { hit: current }
@@ -459,6 +515,7 @@ async function interact(q) {
   if (q.rev !== revision() || Math.abs(scrollY - q.y) > 0.25) return { refused: 'moved' }
   const current = hit(x, v)
   if (current.blocked) return { refused: 'protected' }
+  if (q.embedded && !exposed(at(x, v))) return { refused: 'moved' }
   if (q.op === 'point' && (!q.id || current.id !== q.id)) return { refused: 'moved' }
   mouse('mousedown', x, v, 1)
   mouse('mouseup', x, v)
@@ -466,6 +523,7 @@ async function interact(q) {
 }
 
 function run(q) {
+  if (q.clip && (q.rev !== revision() || q.context !== window.browsingContext.id)) return null
   privateInput = q.privateInput === true
   // A new document can be observed before its parser creates the root.
   root = document.scrollingElement || document.documentElement
@@ -476,4 +534,5 @@ function run(q) {
   return interact(q)
 }
 this.remoteTabs = run
+this.remoteFrame = remoteFrame
 return Promise.resolve(run(request)).then(result => JSON.stringify(result))

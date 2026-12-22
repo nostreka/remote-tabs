@@ -93,6 +93,35 @@ function loadedPhoto(event) {
   }
 }
 
+// The frame's content quad excludes its border and padding. Only an
+// axis-aligned embedding has a simple mapping for our rectangular editor.
+function frameView(el) {
+  const id = el.browsingContext?.id
+  if (!id || !el.isConnected || !exposed(el)) return null
+  const quad = el.getBoxQuads({ box: 'content' })[0]
+  if (!quad) return null
+  const { p1, p2, p3, p4 } = quad
+  if (p1.x !== p4.x || p1.y !== p2.y || p3.x !== p2.x || p3.y !== p4.y) return null
+  const style = getComputedStyle(el)
+  const width = el.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)
+  const height = el.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom)
+  const sx = (p2.x - p1.x) / width,
+    sy = (p4.y - p1.y) / height
+  if (!(sx > 0 && sy > 0 && width > 0 && height > 0)) return null
+  return { id, rev: revision(), y: scrollY, x: p1.x, v: p1.y, sx, sy, width, height }
+}
+
+// Only this sandbox knows the embedding element. Recheck it and the
+// ancestor's hit test both after reading the child and before dispatch.
+function remoteFrame(frame, points, enter) {
+  const el = store.frames?.get(frame.id)
+  const live = el && frameView(el)
+  if (!live || !Object.keys(live).every(k => live[k] === frame[k])) return null
+  const visible = ([x, v]) => at(x, v) === el
+  if (enter) return !points || points.every(visible) ? el : null
+  return points.map(visible)
+}
+
 // Geometry is a prediction for local cursor feedback. Only interact() authorizes clicks.
 function map(q) {
   const state = status()
@@ -112,6 +141,11 @@ function map(q) {
     through = new Set(),
     clips = new Map()
   const controls = screen && q.thread ? new Map() : null
+  const optionBudget = { remaining: q.options ?? 64000 }
+  if (controls) {
+    store.frames = new Map()
+    state.frames = []
+  }
   if (screen) {
     store.thread = !!q.thread
     // Resolve a remounted search field before assigning any hit points.
@@ -121,7 +155,7 @@ function map(q) {
       if (f && f.id === prev) state.field = { id: f.id, box: f.box, font: f.font, pad: f.pad }
     }
   }
-  const page = [0, delta, innerWidth, delta + innerHeight]
+  const page = q.clip || [0, delta, innerWidth, delta + innerHeight]
   const fallback = [],
     fixedNodes = []
   const nodes = utils.nodesFromRect(0, delta, 0, innerWidth, innerHeight, 0, !screen, true, false)
@@ -259,7 +293,7 @@ function map(q) {
         const x = Math.floor((l + right) / 2),
           v = Math.floor((t + bottom) / 2)
         if (match(x, v)) {
-          const item = projectedControl(target, id, x, v)
+          const item = projectedControl(target, id, x, v, optionBudget)
           if (item) controls.set(id, item)
         }
       }
@@ -272,6 +306,21 @@ function map(q) {
     const el = node.nodeType === 1 ? node : node.parentElement
     if (!el || seen.has(el)) continue
     const panel = layer(el)
+    if (controls && el.localName === 'iframe' && store.frames.size < 12) {
+      const frame = frameView(el)
+      if (frame && !store.frames.has(frame.id)) {
+        const [l, t, right, bottom] = clips.get(el) || page
+        const { x, v, sx, sy } = frame
+        frame.clip = [
+          Math.max(0, (l - x) / sx),
+          Math.max(0, (t - v) / sy),
+          Math.min(frame.width, (right - x) / sx),
+          Math.min(frame.height, (bottom - v) / sy),
+        ]
+        store.frames.set(frame.id, el)
+        state.frames.push(frame)
+      }
+    }
     if (!screen && panel !== -1) continue
     if (
       (!screen || state.y === 0) &&
@@ -320,7 +369,9 @@ function map(q) {
   boxes.push(...fallback)
   if (controls) {
     state.controls = Array.from(controls.values()).sort((a, b) => a.v - b.v || a.x - b.x)
-    state.text = viewportText(nodes)
+    state.text = viewportText(nodes, q.clip)
+    state.optionsLeft = optionBudget.remaining
+    if (q.clip) return state
   }
   if (screen) {
     store.fixed = fixedNodes

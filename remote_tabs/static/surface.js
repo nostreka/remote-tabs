@@ -64,6 +64,9 @@ export class Surface {
     this.frame = 0
     this.rev = 0
     this.scene = null
+    this.ranges = []
+    this.range = null
+    paper.classList.remove('holding')
     this.correction = null
     this.destination = null
     this.height = H
@@ -95,6 +98,42 @@ export class Surface {
   jump(y) {
     view.scrollTop = y * this.scale
     this.expected = this.last = this.y
+    this.present(this.last)
+  }
+  // The live frame can bridge two strips, or sit far from a prefetched
+  // destination. Never count an incomplete bottom strip as a whole screen.
+  coverage() {
+    if (!this.scene) return
+    const spans = [[this.scene.y, this.scene.y + H]]
+    for (const [top, strip] of this.strips) {
+      spans.push([top, Math.min(this.height, top + strip.canvas.height / D)])
+    }
+    const ranges = []
+    for (const [top, end] of spans.sort((a, b) => a[0] - b[0])) {
+      const prev = ranges.at(-1)
+      if (prev && top <= prev[1]) prev[1] = Math.max(prev[1], end)
+      else ranges.push([top, end])
+    }
+    this.ranges = ranges.filter(([top, end]) => end - top >= H)
+    this.present(this.y)
+  }
+  get holding() {
+    if (!this.range) return false
+    const y = this.y
+    return y < this.range[0] - 0.5 || y + H > this.range[1] + 0.5
+  }
+  present(y) {
+    if (!this.scene) return
+    const distance = ([top, end]) => Math.max(top - y, y + H - end, 0)
+    const nearest = this.ranges.reduce((a, b) => distance(a) <= distance(b) ? a : b)
+    if (this.range !== nearest) {
+      this.range = nearest
+      paper.style.setProperty('--first', css(nearest[0]))
+      paper.style.setProperty('--last', css(nearest[1] - H))
+    }
+    paper.classList.toggle('holding', distance(nearest) > 0.5)
+    const shown = clamp(y, nearest[0], nearest[1] - H)
+    live.style.clipPath = Math.abs(shown - this.scene.y) > 0.5 ? this.movingClip : 'none'
   }
   location(e) {
     const r = view.getBoundingClientRect()
@@ -114,7 +153,7 @@ export class Surface {
     const auto = y === this.expected
     this.expected = null
     if (this.scene) {
-      live.style.clipPath = Math.abs(y - this.scene.y) > 0.5 ? this.movingClip : 'none'
+      this.present(y)
       if (this.height > H && !this.scene.locked) {
         const bar = $('scrollbar')
         const h = Math.max(24, (H * H) / this.height)
@@ -180,6 +219,7 @@ export class Surface {
       dispose(strip.canvas)
       this.strips.delete(top)
     }
+    this.coverage()
   }
   // Keep the last few compressed strips even after releasing their Retina canvases.
   // A direction change can then reuse pixels without another round trip.
@@ -279,6 +319,7 @@ export class Surface {
       dispose(this.strips.get(far).canvas)
       this.strips.delete(far)
     }
+    this.coverage()
   }
   backdrop(r, images) {
     this.under.forEach(dispose)
@@ -349,7 +390,7 @@ export class Surface {
       this.correction = { bases: [r.strip], parts: [] }
     }
     this.updatePins(r, images)
-    live.style.clipPath = Math.abs(this.y - r.y) > 0.5 ? this.movingClip : 'none'
+    this.coverage()
     return true
   }
   updatePins(r, images) {

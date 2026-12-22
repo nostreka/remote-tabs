@@ -51,6 +51,52 @@ class Interaction(unittest.TestCase):
         x, v = self.coords(selector)
         return self.send("point", x=x, v=v, id=self.target(x, v))
 
+    def test_native_select(self):
+        """Only live enabled options can change the list, with one event pair and no submit."""
+        self.browser.content("""
+            document.body.innerHTML = '<form><label>Choice<select>' +
+              '<option value="1">One</option><option value="2" label="Two">Other</option>' +
+              '<option style="display:none">Hidden</option>' +
+              '<optgroup disabled><option value="3">Three</option></optgroup></select></label></form>'
+            this.events = []
+            for (const type of ['input', 'change', 'submit']) {
+              document.body.addEventListener(type, event => {
+                this.events.push(event.type)
+                event.preventDefault()
+              })
+            }
+        """)
+        scene = self.tab.inspect("map", thread=True)
+        target = next(item for item in scene["controls"] if "options" in item)
+        first, second, disabled = target["options"]
+        self.assertTrue(first["selected"])
+        self.assertEqual((second["label"], second["value"]), ("Two", "2"))
+        self.assertTrue(disabled["disabled"])
+        point = {k: target[k] for k in ("id", "x", "v")}
+
+        def choose(option):
+            q = command(dict(op="select", rev=self.rev, y=0, option=option["id"], **point))
+            return self.tab.request(dict(q, metadataOnly=True))[0]
+
+        self.assertEqual(choose(disabled)["refused"], "option")
+        self.assertEqual(choose(second)["selected"], ["2"])
+        self.assertEqual(choose(second)["selected"], ["2"])
+        self.assertEqual(choose(first)["selected"], ["1"])
+        self.browser.content("document.querySelector('select').options[1].hidden = true")
+        self.assertEqual(choose(second)["refused"], "option")
+        self.browser.content("document.querySelector('select').options[1].hidden = false")
+        self.browser.content("document.querySelector('select').disabled = true")
+        self.assertEqual(choose(second)["refused"], "protected")
+        self.browser.content("document.querySelector('select').disabled = false")
+        self.browser.content("document.querySelector('select').options[1].value = 'changed'")
+        self.assertEqual(choose(second)["refused"], "option")
+        self.browser.content("""
+            const el = document.querySelector('select')
+            el.replaceWith(el.cloneNode(true))
+        """)
+        self.assertEqual(choose(second)["refused"], "moved")
+        self.assertEqual(self.browser.content("return this.events"), ["input", "change"] * 2)
+
     def test_hover_replaces_target(self):
         """A pointer move revealing B must never turn a click intended for A into a click on B."""
         self.assertEqual(self.click("#initial")["refused"], "moved")

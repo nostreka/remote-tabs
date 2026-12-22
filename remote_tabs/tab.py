@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from .browser import BrowserError
-from .gecko import Gecko
+from .gecko import FRAME_BASE, Gecko
 from .pixels import Block, Encoder
 from .protocol import DPR, HEIGHT, NAVIGATION, WIDTH, address
 
@@ -423,6 +423,8 @@ class Tab:
             if state["rev"] != self.rev:
                 return {"refused": "changed"}, b""
             if abs(q["y"] - state["y"]) > 0.25:
+                if q.get("id", 0) >= FRAME_BASE:
+                    return {"refused": "moved"}, b""
                 # An input can overtake a scroll acknowledgement.
                 pos = self.gecko.run("scroll", rev=self.rev, y=q["y"])
                 if "y" not in pos or abs(pos["y"] - q["y"]) > 1:

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 // Previews and searches are geometry only. Thread mode separately projects
-// a bounded reading sample from the current viewport, never form values.
+// a bounded reading sample and native choices, never typed text.
 function readable(node) {
   const el = node?.parentElement
   return (
@@ -19,7 +19,7 @@ function exposed(el) {
   )
 }
 
-function projectedControl(el, id, x, v) {
+function projectedControl(el, id, x, v, budget) {
   if (!exposed(el) || protectedField(at(x, v))) return null
   const field = editable(el)
   const link = el.matches('a[href],[role=link]')
@@ -40,11 +40,29 @@ function projectedControl(el, id, x, v) {
     el.querySelector('img[alt]')?.alt ||
     ''
   ).trim().replace(/\s+/g, ' ').slice(0, 160).toWellFormed()
+  if (el instanceof window.HTMLSelectElement && !el.multiple) {
+    if (el.matches(':disabled')) return null
+    const options = []
+    for (const option of el.options) {
+      if (hiddenOption(option)) continue
+      const { label, value, selected } = option
+      // Never truncate an identifier or present an incomplete list as complete.
+      const cost = label.length + value.length + 64
+      if (cost > budget.remaining || !label.isWellFormed() || !value.isWellFormed())
+        return { id, x, v, name, options, truncated: true }
+      budget.remaining -= cost
+      options.push({ id: identity(option), label, value, selected, disabled: option.matches(':disabled') })
+    }
+    return { id, x, v, name, options }
+  }
   if (!name) return null
-  return { id, x, v, name, link, field }
+  const item = { id, x, v, name, link, field }
+  if (el.getAttribute('aria-selected') === 'true') item.selected = true
+  return item
 }
 
-function viewportText(nodes) {
+function viewportText(nodes, clip) {
+  const [left, top, maxX, maxY] = clip || [0, 0, innerWidth, innerHeight]
   const seen = new Set()
   const lines = []
   const range = document.createRange()
@@ -61,10 +79,10 @@ function viewportText(nodes) {
       const rects = range.getClientRects()
       for (const r of rects) {
         if (remaining <= 0) break
-        const l = Math.max(0, r.left),
-          t = Math.max(0, r.top)
-        const right = Math.min(innerWidth, r.right),
-          bottom = Math.min(innerHeight, r.bottom)
+        const l = Math.max(left, r.left),
+          t = Math.max(top, r.top)
+        const right = Math.min(maxX, r.right),
+          bottom = Math.min(maxY, r.bottom)
         const y = (t + bottom) / 2
         if (right <= l || bottom <= t || at((l + right) / 2, y) !== el) continue
         let part = child.data
@@ -76,15 +94,13 @@ function viewportText(nodes) {
         }
         const text = part.trim().slice(0, Math.min(remaining, 1000)).toWellFormed()
         if (!text) continue
-        lines.push({ x: l, y: t, text })
+        lines.push(clip ? { x: (l + right) / 2, v: y, text } : { x: l, v: t, text })
         remaining -= text.length + 1
       }
     }
   }
-  return lines
-    .sort((a, b) => a.y - b.y || a.x - b.x)
-    .map(line => line.text)
-    .join(' ')
+  lines.sort((a, b) => a.v - b.v || a.x - b.x)
+  return clip ? lines : lines.map(line => line.text).join(' ')
 }
 
 function caret(x, y) {

@@ -106,7 +106,7 @@ async function request(q, valid, before) {
   if (busy >= 2) await new Promise(resolve => (q.op === 'strip' ? prefetch : actions).push(resolve))
   else busy++
   try {
-    if (!valid()) return
+    if (!valid('send')) return
     // A queued strip may outlive the gesture that requested it. Never drag
     // Firefox back to an old position after the next interaction.
     if (before !== interaction) delete q.follow

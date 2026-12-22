@@ -327,7 +327,7 @@ def serve(state, binary, *, service=False):
         from .service import Service as server
     with (state / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with firefox(binary, state=state) as browser, server(state, browser) as home:
+        with firefox(binary, state=state, downloads=service) as browser, server(state, browser) as home:
             try:
                 yield home
             finally:

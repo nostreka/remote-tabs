@@ -243,7 +243,10 @@ class ServiceTest(unittest.TestCase):
         running = self.act(peer, agent, tab, 1)
         self.assertTrue(self.service.running.wait(5))
         queued = self.act(peer, agent, tab, 1, KEY)
+        select = dict(POINT, op="select", option=2)
+        pending_select = self.act(peer, agent, tab, 1, select)
         take = peer.send("control", tab=tab, controller="owner", **{"as": owner})
+        self.assertEqual(peer.wait(pending_select)["refused"], "controller")
         refused = peer.wait(queued)
         self.assertEqual((refused["refused"], refused["outcome"]), ("controller", "refused"))
         self.assertTrue(peer.pending(take))
@@ -271,6 +274,7 @@ class ServiceTest(unittest.TestCase):
 
         # Private: only the holding device sees the page and can hand it back.
         peer.call("control", tab=tab, controller="owner", private=True, **{"as": owner})
+        self.assertEqual(peer.wait(self.act(peer, agent, tab, 3, select))["refused"], "private")
         inspect = {"op": "inspect"}
         for who in (agent, watcher):
             self.assertEqual(
