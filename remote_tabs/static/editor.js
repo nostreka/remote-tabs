@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 import { $, place, view } from './surface.js'
 
-// Keep only the length locally between edits, even when returning to a
-// partially filled field. Neither the clipboard nor an old value is queried.
+// One bullet per code point. A Backspace in the masked field must never
+// leave half a surrogate pair in Firefox, even after reconnecting.
 function mask(el, length, start, end = start) {
   el.masked = length
   el.value = '•'.repeat(length)
@@ -11,9 +11,10 @@ function mask(el, length, start, end = start) {
 
 function loginEdit(el, text, start, end, paste) {
   const length = el.masked
-  const size = length - (end - start) + text.length
+  const added = [...text].length
+  const size = length - (end - start) + added
   if (size > 16000 || (size > el.maxLength && !(paste && el.field.login === 'otp'))) return null
-  mask(el, size, start + text.length)
+  mask(el, size, start + added)
   if (!paste && el.field.login === 'otp' && el.maxLength === 1 && /^\d$/.test(text)) el.digits = ''
   return { op: 'insert', id: el.remoteId, length, start, end, text, paste }
 }

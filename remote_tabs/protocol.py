@@ -111,14 +111,19 @@ def command(d):
     if op == "sync":
         q.update(scroll=d.get("scroll") is True, force=d.get("force") is True)
     if op == "insert":
-        # A private editor sends only the change and UTF-16 offsets. Never
+        # A private editor sends only the change and code point offsets. Never
         # copy a field's previous value into the command or its reply.
         n = number("length", 16000)
         text = d["text"]
-        if not isinstance(text, str) or "\n" in text or "\r" in text:
+        if (
+            not isinstance(text, str)
+            or "\n" in text
+            or "\r" in text
+            or len(text.encode("utf-16-le")) > 32000
+        ):
             raise ValueError()
         start, end = number("start", n), number("end", n)
-        if start > end or n - (end - start) + len(text.encode("utf-16-le")) // 2 > 16000:
+        if start > end or n - (end - start) + len(text) > 16000:
             raise ValueError()
         q.update(text=text, length=n, start=start, end=end, paste=d.get("paste") is True)
     if op in ("edit", "paste"):

@@ -195,13 +195,16 @@ function field(bind) {
   store.editing = { el, id, type: el.type, box, value: login ? undefined : el.value, search }
   const style = getComputedStyle(el)
   const selection = el.selectionStart === null ? el.editor.selection : null
+  // Private editors know only the number of bullets. Convert DOM offsets
+  // here so the viewer never needs the value or the positions of surrogates.
+  const offset = n => login ? [...el.value.slice(0, n)].length : n
   const focus = {
     id,
     box,
     multi: multiline(el),
-    ...(login ? { login, length: el.value.length } : { value: el.value }),
-    start: el.selectionStart ?? Math.min(selection.anchorOffset, selection.focusOffset),
-    end: el.selectionEnd ?? Math.max(selection.anchorOffset, selection.focusOffset),
+    ...(login ? { login, length: [...el.value].length } : { value: el.value }),
+    start: offset(el.selectionStart ?? Math.min(selection.anchorOffset, selection.focusOffset)),
+    end: offset(el.selectionEnd ?? Math.max(selection.anchorOffset, selection.focusOffset)),
     font: parseFloat(style.fontSize),
     pad: parseFloat(style.paddingLeft),
     limit: el.maxLength < 0 ? 16000 : Math.min(el.maxLength, 16000),
@@ -285,10 +288,14 @@ function insert(q) {
   if (!privateInput) return { refused: 'protected' }
   const focus = field(false)
   if (focus?.id !== q.id || !focus.login || focus.length !== q.length) return { refused: 'focus' }
-  const size = q.length - (q.end - q.start) + q.text.length
+  const { el } = store.editing
+  // Firefox selection and maxlength use UTF-16 code units.
+  const points = [...el.value]
+  const start = points.slice(0, q.start).join('').length
+  const end = start + points.slice(q.start, q.end).join('').length
+  const size = el.value.length - (end - start) + q.text.length
   // Some one-time-code widgets distribute a single paste across several boxes.
   if (size > focus.limit && !(q.paste && focus.login === 'otp')) return { refused: 'focus' }
-  const { el } = store.editing
   // Only follow an automatic jump to the neighbouring code box that was
   // already present when we typed this digit. Never guess a paste target.
   let next
@@ -297,7 +304,7 @@ function insert(q) {
     const after = form ? form[Array.prototype.indexOf.call(form, el) + 1] : el.nextElementSibling
     if (loginKind(after) === 'otp' && after.maxLength === 1 && !after.value) next = after
   }
-  selectRange(el, q.start, q.end)
+  selectRange(el, start, end)
   if (q.paste) pasteText(el, q.text)
   else if (q.text || q.start !== q.end)
     document.execCommand(q.text ? 'insertText' : 'delete', false, q.text)

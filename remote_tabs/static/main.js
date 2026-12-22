@@ -199,14 +199,16 @@ function append(list, q) {
     !previous.paste &&
     previous.id === q.id &&
     previous.rev === q.rev &&
-    previous.start <= q.start &&
-    previous.start + previous.text.length >= q.end &&
-    previous.length - previous.end + previous.start + previous.text.length === q.length
+    previous.start <= q.start
   ) {
-    const { start, text } = previous
-    previous.text = text.slice(0, q.start - start) + q.text + text.slice(q.end - start)
-    if (!previous.text && start === previous.end) list.pop()
-    return
+    const { start, end, length } = previous
+    const points = [...previous.text]
+    if (start + points.length >= q.end && length - end + start + points.length === q.length) {
+      points.splice(q.start - start, q.end - q.start, q.text)
+      previous.text = points.join('')
+      if (!previous.text && start === end) list.pop()
+      return
+    }
   }
   if (['edit', 'wheel', 'sync'].includes(q.op) && previous?.op === q.op && previous.id === q.id)
     list.pop()

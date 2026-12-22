@@ -619,7 +619,9 @@ class Service(Home):
                         # check() verified the holder under this lock. Also
                         # require a viewer that knows how to mask local drafts.
                         record = self.records[job.tab]
-                        job.private_input = record["private"] and job.q.get("loginEditor") is True
+                        job.private_input = (
+                            record["private"] and job.q.get("loginEditor") == "codepoints"
+                        )
                         job.dispatched_generation = record["generation"]
                     self.settle(job.entry, "dispatched")
             if job is None:

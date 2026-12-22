@@ -229,13 +229,15 @@ class HomeTest(unittest.TestCase):
                     if (e.isTrusted) document.body.dataset.pasted = "yes"
                 })
             """)
-            public = command(first, tab, op="inspect", privateInput=True, loginEditor=True)
+            public = command(first, tab, op="inspect", privateInput=True, loginEditor="codepoints")
             self.assertEqual([x["name"] for x in public["controls"]], ["Email"])
             call("control", tab=tab, controller="owner", private=True, **{"as": owner})
             # An earlier viewer would display the draft as ordinary text.
             legacy = command(owner, tab, 2, op="attach")
             self.assertEqual([x["name"] for x in legacy["controls"]], ["Email"])
-            view = command(owner, tab, 2, op="attach", loginEditor=True)
+            earlier = command(owner, tab, 2, op="attach", loginEditor=True)
+            self.assertEqual([x["name"] for x in earlier["controls"]], ["Email"])
+            view = command(owner, tab, 2, op="attach", loginEditor="codepoints")
             self.assertEqual([x["name"] for x in view["controls"]], ["Email", "Password", "Code"])
 
             def act(op, **q):
@@ -246,7 +248,7 @@ class HomeTest(unittest.TestCase):
                     rev=view["rev"],
                     frame=view["frame"],
                     op=op,
-                    loginEditor=True,
+                    loginEditor="codepoints",
                     **q,
                 )
 
@@ -259,14 +261,28 @@ class HomeTest(unittest.TestCase):
             self.assertTrue(
                 act("edit", id=email["id"], start=len(text), end=len(text), value=text)["edited"]
             )
-            value = secrets.token_hex(10)
+            value = secrets.token_hex(10) + "🧪"
             password = focus(1)
             self.assertNotIn("value", password)
             self.assertEqual(password["login"], "password")
-            typed = {"id": password["id"], "start": 0, "end": 0, "text": value, "length": 0}
+            typed = {"id": password["id"], "start": 0, "end": 0, "text": value + "🔧", "length": 0}
             self.assertTrue(act("insert", **typed)["inserted"])
             self.assertEqual(act("insert", **typed)["refused"], "focus")
-            self.assertNotIn("value", focus(1))
+            # Returning to the field must still let one Backspace remove a
+            # whole supplementary character, even after another such character.
+            returned = focus(1)
+            self.assertNotIn("value", returned)
+            self.assertEqual(returned["length"], len(value) + 1)
+            self.assertTrue(
+                act(
+                    "insert",
+                    id=returned["id"],
+                    length=returned["length"],
+                    start=len(value),
+                    end=len(value) + 1,
+                    text="",
+                )["inserted"]
+            )
             self.assertEqual(
                 act("edit", id=password["id"], value="", start=0, end=0)["refused"], "focus"
             )
@@ -307,7 +323,7 @@ class HomeTest(unittest.TestCase):
                     3,
                     op="insert",
                     privateInput=True,
-                    loginEditor=True,
+                    loginEditor="codepoints",
                     rev=view["rev"],
                     **paste,
                 )["refused"],
@@ -326,7 +342,7 @@ class HomeTest(unittest.TestCase):
             home.browser.content(
                 'document.body.innerHTML = `<input type="password" aria-label="Password">`'
             )
-            view = command(owner, tab, 2, op="attach", loginEditor=True)
+            view = command(owner, tab, 2, op="attach", loginEditor="codepoints")
             field = view["controls"][0]
             asleep = threading.Event()
             activate = home.set_active
@@ -338,7 +354,14 @@ class HomeTest(unittest.TestCase):
 
             def act(op, **q):
                 return command(
-                    owner, tab, 2, op=op, rev=view["rev"], id=field["id"], loginEditor=True, **q
+                    owner,
+                    tab,
+                    2,
+                    op=op,
+                    rev=view["rev"],
+                    id=field["id"],
+                    loginEditor="codepoints",
+                    **q,
                 )
 
             with (
@@ -386,7 +409,7 @@ class HomeTest(unittest.TestCase):
                 with lock:
                     if q["op"] == "insert":
                         edits.append(q["length"])
-                    reply = command(owner, tab, 2, loginEditor=True, **q)
+                    reply = command(owner, tab, 2, loginEditor="codepoints", **q)
                     return protocol.packet(reply, self.data)[4:]
 
             server.bridge.thread = True
@@ -405,7 +428,7 @@ class HomeTest(unittest.TestCase):
                 )
 
             wait("document.body.dataset.ready")
-            value = secrets.token_hex(8) + "ą"
+            value = secrets.token_hex(8) + "ą🧪"
             self.assertTrue(
                 viewer.content(
                     """
@@ -423,10 +446,10 @@ class HomeTest(unittest.TestCase):
                     }
                 }
                 click("First")
-                document.execCommand("insertText", false, arguments[0].slice(0, 3) + "x")
+                document.execCommand("insertText", false, arguments[0].slice(0, 3) + "🔧")
                 document.execCommand("delete")
                 document.execCommand("insertText", false, arguments[0].slice(3))
-                const masked = document.activeElement.value === "•".repeat(arguments[0].length)
+                const masked = document.activeElement.value === "•".repeat([...arguments[0]].length)
                 click("Second")
                 return masked
             """,
