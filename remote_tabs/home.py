@@ -21,6 +21,7 @@ from .protocol import DPR, HEIGHT, MAX_COMMAND, WIDTH, command, json_bytes
 from .tab import Tab
 
 SCOPES = ("thread", "shared")
+IDLE_SECONDS = 8
 
 
 def load_settings(path):
@@ -86,7 +87,7 @@ class Page:
         self.used = 0
 
     def trim(self, now):
-        if self.used and now - self.used > 8:
+        if self.used and now - self.used > IDLE_SECONDS:
             self.forget_pixels()
 
     def forget_pixels(self):
@@ -123,6 +124,7 @@ class Home(socketserver.ThreadingUnixStreamServer):
         self.start = browser.driver("WebDriver:GetWindowHandles")[0]
         self.pages = {}
         self.stopping = False
+        self.failed = False
         self.lock = threading.Lock()
         self.encoder = Encoder(WIDTH * DPR, HEIGHT * DPR)
         self.preference = state / "new-tabs"
@@ -173,12 +175,23 @@ class Home(socketserver.ThreadingUnixStreamServer):
                 page.client = None
                 page.forget_pixels()
 
+    def firefox_stopped(self):
+        if not self.failed:
+            self.failed = True
+            # shutdown() waits for the server loop, which may be our caller.
+            threading.Thread(target=self.shutdown, daemon=True).start()
+
     def service_actions(self):
         # One shared encoder and scratch file. Do not select or wake hidden
         # tabs to trim them, and do not hold up accepts during a navigation.
         if not self.lock.acquire(False):
             return
         try:
+            # A quiet worker may see only health checks for hours. Detect
+            # shutdown without waiting for a driver command to encounter EOF.
+            if not self.browser.running():
+                self.firefox_stopped()
+                return
             now = time.monotonic()
             if self.scratch_at and now - self.scratch_at > 1:
                 (self.browser.scratch / "frame.bgra").unlink(missing_ok=True)
@@ -227,13 +240,17 @@ class Home(socketserver.ThreadingUnixStreamServer):
             return {"closed": True}, b""
         return self.perform(page, key, q)
 
-    def perform(self, page, key, q):
+    def perform(self, page, key, q, *, private_input=False):
         # One Gecko command for one page. The caller holds the browser lock.
         op = q["op"]
         if op not in ("inspect", "snapshot"):
             metadata_only = q.get("metadataOnly") is True
             viewport_only = q.get("viewportOnly") is True
             q = command(q)
+            if private_input:
+                q["privateInput"] = True
+            elif op == "insert":
+                return {"refused": "protected"}, b""
             if viewport_only and op in ("attach", "sync"):
                 q["viewportOnly"] = True
             if metadata_only and op not in ("attach", "strip"):
@@ -335,7 +352,7 @@ def main():
         print("Gecko ready", flush=True)
         with contextlib.suppress(KeyboardInterrupt):
             server.serve_forever()
-    if getattr(server, "failed", False):
+    if server.failed:
         sys.exit("Firefox stopped")
 
 

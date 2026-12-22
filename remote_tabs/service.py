@@ -19,7 +19,8 @@ import uuid
 from urllib.parse import urlsplit
 
 from .browser import BrowserError
-from .home import SCOPES, Client, Home, Page, open_tab
+from .gecko import Gecko
+from .home import IDLE_SECONDS, SCOPES, Client, Home, Page, open_tab
 from .protocol import address, command, packet
 from .tab import Tab
 
@@ -115,6 +116,8 @@ class Job:
         self.reply = fields.get("reply")
         self.page = fields.get("page")
         self.cancelled = None
+        self.private_input = False
+        self.dispatched_generation = None
 
 
 class Service(Home):
@@ -134,7 +137,6 @@ class Service(Home):
         self.urgent = collections.deque()
         self.broker = None
         self.draining = False
-        self.failed = False
         super().__init__(state, browser, Broker)
         threading.Thread(target=self.gecko_loop, daemon=True).start()
 
@@ -235,6 +237,7 @@ class Service(Home):
         # broker before any acknowledgement that the guard has not released yet.
         if job.kind == "open":
             self.forget(job.tab)
+        job.q = None
         self.settle(job.entry, "refused", reason)
         job.conn.send(self.finish(job, {"refused": reason}))
 
@@ -446,6 +449,8 @@ class Service(Home):
             if duplicate:
                 return duplicate, None
         reason = self.deny(who, tab, control, generation)
+        if not reason and op == "insert" and not self.records[tab]["private"]:
+            reason = "protected"
         if not reason and len(self.jobs) >= MAX_QUEUE:
             reason = "busy"
         if reason:
@@ -488,7 +493,9 @@ class Service(Home):
         record.update(
             controller=controller,
             owner=who["peer"] if owner else None,
-            private=owner and q.get("private") is True,
+            # A second device can take over, but only an explicit handback
+            # from the current holder can end a private sign-in.
+            private=owner and (record["private"] or q.get("private") is True),
             generation=record["generation"] + 1,
         )
         self.touch(record)
@@ -570,28 +577,66 @@ class Service(Home):
 
     # The single Gecko thread. Firefox runs one operation at a time.
 
+    def set_active(self, visible):
+        # Leave the selected tab and its focused field in place. The other
+        # tabs are already in the background. Never hold the catalog guard
+        # while calling the driver, including during wake-up.
+        with self.lock:
+            if self.stopping or self.failed:
+                return
+            try:
+                Gecko(self.browser).active(visible)
+            except BrowserError:
+                pass  # The selected window may have closed.
+            except (ConnectionError, TimeoutError):
+                self.firefox_stopped()
+
     def gecko_loop(self):
+        idle_at = None
+        sleeping = False
         while True:
             with self.guard:
-                while not (self.urgent or self.jobs or self.stopping):
-                    self.guard.wait()
+                timeout = None if idle_at is None else idle_at - time.monotonic()
+                self.guard.wait_for(lambda: self.urgent or self.jobs or self.stopping, timeout)
                 if self.stopping:
                     return
-                job = self.urgent.popleft() if self.urgent else self.jobs.popleft()
-                if job.kind == "reply":
+                queue = self.urgent or self.jobs
+                if queue and queue[0].kind == "reply":
+                    job = queue.popleft()
                     meta = self.finish(job, job.reply() if callable(job.reply) else job.reply)
-                elif job.kind != "close" and (reason := self.check(job)):
-                    self.refuse(job, reason)
-                    continue
+                elif not queue or sleeping:
+                    # Timeout or first job after a pause. Leave the job in
+                    # the queue so a takeover during wake-up still fences it.
+                    job = None
                 else:
+                    job = queue.popleft()
+                    if job.kind != "close" and (reason := self.check(job)):
+                        self.refuse(job, reason)
+                        continue
                     meta = None
                     job.page = job.page or self.pages[job.tab]
+                    if job.kind == "command":
+                        # check() verified the holder under this lock. Also
+                        # require a viewer that knows how to mask local drafts.
+                        record = self.records[job.tab]
+                        job.private_input = record["private"] and job.q.get("loginEditor") is True
+                        job.dispatched_generation = record["generation"]
                     self.settle(job.entry, "dispatched")
+            if job is None:
+                sleeping = not sleeping
+                self.set_active(not sleeping)
+                idle_at = None if sleeping else time.monotonic() + IDLE_SECONDS
+                continue
             if meta is not None:
                 job.conn.send(meta)
+                del job, meta
                 continue
             meta, data = self.execute(job)
+            idle_at = time.monotonic() + IDLE_SECONDS
             job.conn.send(meta, data)
+            # The next request can be minutes away. Do not retain the last
+            # keystroke or image in the idle Gecko thread.
+            del job, meta, data
 
     def execute(self, job):
         start = time.monotonic()
@@ -608,7 +653,9 @@ class Service(Home):
                 else:
                     if job.who["role"] == "owner" and page.handle:
                         page = page.viewer(job.who["peer"], self.browser, self.encoder)
-                    meta, data = self.perform(page, page.key, job.q)
+                    meta, data = self.perform(
+                        page, page.key, job.q, private_input=job.private_input
+                    )
                     if not page.handle and meta.get("refused") == "expired":
                         meta["refused"] = "empty"  # A blank tab: only go can act.
                     if "refused" in meta and not (page.tab and page.tab.acted):
@@ -630,8 +677,8 @@ class Service(Home):
                 # Marionette is gone with every tab. Let the supervisor restart us.
                 meta, data = {"refused": "expired"}, b""
                 outcome = "unknown"
-                gone = self.failed = True
-                threading.Thread(target=self.shutdown, daemon=True).start()
+                gone = True
+                self.firefox_stopped()
             finally:
                 page.used = time.monotonic()
                 if (self.browser.scratch / "frame.bgra").exists():
@@ -654,6 +701,12 @@ class Service(Home):
                 self.settle(
                     job.entry, outcome, meta.get("refused") if outcome == "refused" else None
                 )
+            # An in-flight render may have finished after a takeover. Its
+            # disposition is still valid, its pixels and field details are not.
+            if job.kind == "command" and (
+                not record or record["generation"] != job.dispatched_generation
+            ):
+                meta, data = {"refused": "controller" if record else "expired"}, b""
             if job.kind != "close":
                 meta.update(loginScope=page.scope, newTabScope=self.scope)
             meta["ms"] = round((time.monotonic() - start) * 1000, 1)
@@ -744,6 +797,7 @@ class Broker(socketserver.StreamRequestHandler):
                 with self.space:
                     self.backlog -= len(frame)
                     self.space.notify_all()
+                del frame
         except OSError:
             self.close()
 

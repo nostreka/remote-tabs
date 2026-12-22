@@ -209,7 +209,10 @@ class Tab:
         refresh_top = False
         for attempt in range(2):
             meta = self.inspect(
-                "map", previous=0 if reset or refresh_top else self.rev, thread=self.thread
+                "map",
+                previous=0 if reset or refresh_top else self.rev,
+                thread=self.thread,
+                privateInput=q.get("privateInput", False),
             )
             rev, y = meta["rev"], meta["y"]
             reset = reset or rev != self.rev
@@ -220,7 +223,9 @@ class Tab:
             # At the origin one document snapshot can also cover the next screen.
             # Share its capture cost and avoid a round trip on the first scroll.
             if allow_extra and reset and not y and not meta["locked"] and meta["height"] > HEIGHT:
-                extra = self.inspect("map", top=HEIGHT, ahead=True)
+                extra = self.inspect(
+                    "map", top=HEIGHT, ahead=True, privateInput=q.get("privateInput", False)
+                )
                 if extra["rev"] != rev or extra["height"] <= HEIGHT:
                     extra = None
                 else:
@@ -310,7 +315,7 @@ class Tab:
             self.acted = True
             self.gecko.run("scroll", rev=self.rev, y=q["follow"], immediate=True)
         for _ in range(2):
-            meta = self.inspect("map", top=top)
+            meta = self.inspect("map", top=top, privateInput=q.get("privateInput", False))
             if meta["rev"] != self.rev:
                 return {"refused": "changed"}, b""
             h = min(HEIGHT, meta["height"] - top)
@@ -431,7 +436,7 @@ class Tab:
             self.b.chrome("w.gBrowser.selectedBrowser.focus()")
         if (
             "refused" in result
-            or op in ("hover", "leave", "edit", "paste", "drag")
+            or op in ("hover", "leave", "edit", "paste", "insert", "drag")
             or (result.get("focus") and not (op == "key" and q["key"] == "Tab"))
         ):
             return dict(rev=self.rev, **result), b""

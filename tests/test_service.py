@@ -25,6 +25,12 @@ class Browser:
     def __init__(self, scratch):
         self.scratch = scratch
 
+    def running(self):
+        return True
+
+    def chrome(self, script, *args):
+        pass
+
     def switch(self, name):
         pass
 
@@ -69,7 +75,7 @@ class Scripted(Service):
         page.handle = f"window-{len(self.calls)}"
         page.tab = Document()
 
-    def perform(self, page, key, q):
+    def perform(self, page, key, q, *, private_input=False):
         if not page.handle:
             if q["op"] != "go":
                 return {"refused": "expired"}, b""
@@ -242,7 +248,11 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual((refused["refused"], refused["outcome"]), ("controller", "refused"))
         self.assertTrue(peer.pending(take))
         gate.set()
-        self.assertEqual(peer.wait(running)["outcome"], "done")
+        # Report that the click ran, but discard its late image and field details.
+        completed = peer.wait(running)
+        self.assertEqual(completed["outcome"], "done")
+        self.assertEqual((completed["refused"], completed["data"]), ("controller", b""))
+        self.assertNotIn("url", completed)
         record = peer.wait(take)["record"]
         self.assertEqual(
             (record["controller"], record["owner"], record["generation"]), ("owner", "phone", 2)
@@ -270,7 +280,8 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(
             peer.call("control", **handback, **{"as": watcher})["refused"], "controller"
         )
-        taken = peer.call("control", tab=tab, controller="owner", private=True, **{"as": watcher})
+        taken = peer.call("control", tab=tab, controller="owner", **{"as": watcher})
+        self.assertTrue(taken["record"]["private"])
         self.assertEqual((taken["record"]["owner"], taken["record"]["generation"]), ("laptop", 4))
         self.assertEqual(peer.wait(self.act(peer, owner, tab, None, inspect))["refused"], "private")
         self.assertEqual(peer.call("control", **handback, **{"as": owner})["refused"], "controller")

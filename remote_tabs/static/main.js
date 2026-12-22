@@ -12,7 +12,7 @@ const sites = {
 const errors = {
   request: 'Podaj poprawny publiczny adres HTTPS.',
   render: 'Firefox nie mógł pokazać tej strony.',
-  protected: 'To pole jest wyłączone w sesji testowej.',
+  protected: 'To pole jest niedostępne.',
   moved: 'Cel się zmienił. Sprawdź go przed ponownym kliknięciem.',
   focus: 'Pole straciło fokus. Kliknij je ponownie.',
   connection: 'Przerwano połączenie z przeglądarką.',
@@ -188,13 +188,39 @@ function navigate(q) {
   enqueue(q)
 }
 
+function append(list, q) {
+  const previous = list.at(-1)
+  // Edits inside text that has not left this device can travel together.
+  // Never merge across a paste, a focus change or an acknowledged edit.
+  if (
+    q.op === 'insert' &&
+    !q.paste &&
+    previous?.op === 'insert' &&
+    !previous.paste &&
+    previous.id === q.id &&
+    previous.rev === q.rev &&
+    previous.start <= q.start &&
+    previous.start + previous.text.length >= q.end &&
+    previous.length - previous.end + previous.start + previous.text.length === q.length
+  ) {
+    const { start, text } = previous
+    previous.text = text.slice(0, q.start - start) + q.text + text.slice(q.end - start)
+    if (!previous.text && start === previous.end) list.pop()
+    return
+  }
+  if (['edit', 'wheel', 'sync'].includes(q.op) && previous?.op === q.op && previous.id === q.id)
+    list.pop()
+  list.push(q)
+}
 function enqueue(q) {
   if (!interactive && q.op !== 'attach') return
-  const previous = queue.at(-1)
-  if (['edit', 'wheel', 'sync'].includes(q.op) && previous?.op === q.op && previous.id === q.id)
-    queue.pop()
-  queue.push({ ...q, rev: surface.rev, stamp: scrollStamp })
+  append(queue, { ...q, rev: surface.rev, stamp: scrollStamp })
   pump()
+}
+function cancelEdit(id) {
+  if (editor.el?.remoteId === id && editor.el.confirmed) editor.close()
+  while (queue[0]?.id === id && ['edit', 'paste', 'insert', 'key'].includes(queue[0].op))
+    queue.shift()
 }
 async function pump() {
   if (working) return
@@ -441,10 +467,16 @@ async function perform(q, foreground, draft) {
       !queue.some(a => a.op === 'point' || a.key === 'Tab')
     if (q.op === 'point') {
       if (draft) {
-        if (r.focus?.id === q.id && r.focus.multi === (draft.tagName === 'TEXTAREA')) {
+        if (
+          r.focus?.id === q.id &&
+          r.focus.multi === (draft.tagName === 'TEXTAREA') &&
+          (r.focus.login || null) === (draft.field.login || null)
+        ) {
           // Send the text before any later click can transfer remote focus.
-          const commands = editor.confirm(draft, r.focus)
-          queue.unshift(...commands.map(action => ({ ...action, rev: q.rev, stamp: q.stamp })))
+          const commands = []
+          for (const action of editor.confirm(draft, r.focus))
+            append(commands, { ...action, rev: q.rev, stamp: q.stamp })
+          queue.unshift(...commands)
           if (editor.el === draft) report('Edycja tekstu')
         } else if (editor.el === draft) {
           editor.close()
@@ -464,6 +496,10 @@ async function perform(q, foreground, draft) {
         keyboard = r.tabstop
         highlight()
       }
+    } else if (q.op === 'insert') {
+      editor.advance(q.id, r)
+      if (r.changed) cancelEdit(q.id)
+      askFrame(q.paste ? 0 : 85)
     } else if (q.op === 'edit' || q.op === 'paste') {
       if (q.op === 'paste') editor.pasted(q, r, queue)
       askFrame(q.op === 'paste' ? 0 : 85)
@@ -484,6 +520,7 @@ async function perform(q, foreground, draft) {
   } catch (e) {
     if (!current()) return
     const reason = e.message
+    if (['edit', 'paste', 'insert', 'key'].includes(q.op)) cancelEdit(q.id)
     const disconnected = ['expired', 'connection'].includes(reason) || e.name === 'TimeoutError'
     if (embedded && disconnected) {
       // The interrupted command may already have run. Only read the live tab.
@@ -523,10 +560,6 @@ async function perform(q, foreground, draft) {
       }
     } else {
       if (q.op === 'point' && draft && editor.el === draft) editor.close()
-      if (['edit', 'paste', 'key'].includes(q.op)) {
-        if (editor.el?.remoteId === q.id && editor.el.confirmed) editor.close()
-        while (queue[0]?.id === q.id && ['edit', 'paste', 'key'].includes(queue[0].op)) queue.shift()
-      }
       exact = null
       report(errors[reason] || errors.render, true)
       askFrame(20)
@@ -547,7 +580,7 @@ function aim() {
   if (exact.blocked || !exact.active) return null
   if (exact.id === predicted?.id) return predicted
   const [x, y, w, h] = exact.box || [pointer.x - 3, pointer.v - 3, 6, 6]
-  return { x, y, w, h, id: exact.id, field: exact.field, multi: exact.multi }
+  return { x, y, w, h, id: exact.id, field: exact.field, multi: exact.multi, login: exact.login }
 }
 function highlight() {
   let b = aim()
@@ -672,7 +705,13 @@ function activate(start, end) {
     const draft = target?.field ? editor.start(target) : null
     enqueue({ op: 'point', x, v, y, id, draft })
   } else {
-    if (exact?.blocked) report(errors.protected, true)
+    if (exact?.blocked) {
+      const login = embedded && exact.login
+      report(
+        login ? 'Użyj prywatnego logowania, żeby wpisać hasło lub kod.' : errors.protected,
+        true
+      )
+    }
     hoverSoon(0)
   }
 }
