@@ -414,7 +414,12 @@ function hit(x, v) {
 const settled = () => new Promise(resolve => window.requestAnimationFrame(() => resolve()))
 
 function hiddenOption(option) {
-  return !!option.closest('[hidden],[inert],[aria-hidden=true]')
+  const group = option.closest('optgroup')
+  return (
+    option.closest('[hidden],[inert],[aria-hidden=true]') ||
+    getComputedStyle(option).display === 'none' ||
+    (group && getComputedStyle(group).display === 'none')
+  )
 }
 
 function selectOption(q) {
