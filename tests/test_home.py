@@ -4,19 +4,21 @@
 import io
 import json
 import os
+import secrets
 import socket
 import tempfile
 import threading
 import unittest
-from contextlib import contextmanager, ExitStack
+from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
 from PIL import Image
 
-from remote_tabs import browser, protocol, tab
+from remote_tabs import browser, protocol, service, tab
 from remote_tabs.home import serve
+from remote_tabs.viewer import LocalServer
 
 
 class Site(BaseHTTPRequestHandler):
@@ -53,7 +55,7 @@ class HomeTest(unittest.TestCase):
                 lambda base, port: prefs(base, port) | {"network.proxy.no_proxies_on": "127.0.0.1"},
             )
         )
-        for module in (protocol, tab):
+        for module in (protocol, tab, service):
             self.enterContext(patch.object(module, "address", self.only_fixture))
 
     def only_fixture(self, url):
@@ -158,3 +160,387 @@ class HomeTest(unittest.TestCase):
                 image.verify()
             self.assertTrue(current("close")["closed"])
             self.assertTrue(connect("a", "1")("attach")["empty"])
+
+    @contextmanager
+    def broker(self):
+        with (
+            serve(self.state, os.getenv("FIREFOX", "firefox"), service=True) as home,
+            ExitStack() as stack,
+        ):
+            threading.Thread(target=home.serve_forever, args=(0.05,), daemon=True).start()
+            stack.callback(home.shutdown)
+            sock = stack.enter_context(socket.socket(socket.AF_UNIX))
+            sock.settimeout(30)
+            sock.connect(home.server_address)
+            source = stack.enter_context(sock.makefile("rb"))
+            ids = iter(range(1000))
+
+            def call(op, **params):
+                rid = next(ids)
+                sock.sendall(protocol.json_bytes(dict(params, id=rid, op=op)) + b"\n")
+                packet = protocol.read_reply(source)
+                end = 4 + int.from_bytes(packet[:4], "big")
+                self.data = packet[end:]
+                reply = json.loads(packet[4:end])
+                self.assertEqual(reply["id"], rid)
+                return reply
+
+            self.assertEqual(call("hello", protocol=1, role="broker")["lastId"], 0)
+
+            def agent(host, thread):
+                run = call("run", peer=host, environment="env", thread=thread, run="r")
+                who = dict(role="executor", peer=host, environment="env", thread=thread)
+                return dict(who, generation=run["generation"])
+
+            def command(who, tab, generation=None, **q):
+                return call("command", tab=tab, generation=generation, command=q, **{"as": who})
+
+            yield home, call, agent, command
+
+    def test_idle_firefox_exit(self):
+        """A worker without requests must stop advertising a dead Firefox to the supervisor."""
+        with serve(self.state, os.getenv("FIREFOX", "firefox"), service=True) as home:
+            worker = threading.Thread(target=home.serve_forever, args=(0.05,), daemon=True)
+            worker.start()
+            try:
+                home.browser.process.kill()
+                home.browser.process.wait(timeout=5)
+                worker.join(timeout=2)
+                self.assertFalse(worker.is_alive())
+                self.assertTrue(home.failed)
+            finally:
+                home.shutdown()
+
+    def test_private_login(self):
+        """Only the private holder may edit login fields, with no value echoed or replayed after handback."""
+        with self.broker() as (home, call, agent, command):
+            first = agent("host", "a")
+            tab = call("open", url=self.url, **{"as": first})["tab"]
+            owner = {"role": "owner", "peer": "phone"}
+            content = home.browser.content
+            content("""
+                document.body.innerHTML = `<form>
+                  <input aria-label="Email" type="email">
+                  <input aria-label="Password" type="password">
+                  <input aria-label="Code" autocomplete="one-time-code" type="number">
+                  <input aria-label="Card" autocomplete="cc-number">
+                </form>`
+                document.addEventListener("paste", e => {
+                    if (e.isTrusted) document.body.dataset.pasted = "yes"
+                })
+            """)
+            public = command(first, tab, op="inspect", privateInput=True, loginEditor="codepoints")
+            self.assertEqual([x["name"] for x in public["controls"]], ["Email"])
+            call("control", tab=tab, controller="owner", private=True, **{"as": owner})
+            # An earlier viewer would display the draft as ordinary text.
+            legacy = command(owner, tab, 2, op="attach")
+            self.assertEqual([x["name"] for x in legacy["controls"]], ["Email"])
+            earlier = command(owner, tab, 2, op="attach", loginEditor=True)
+            self.assertEqual([x["name"] for x in earlier["controls"]], ["Email"])
+            view = command(owner, tab, 2, op="attach", loginEditor="codepoints")
+            self.assertEqual([x["name"] for x in view["controls"]], ["Email", "Password", "Code"])
+
+            def act(op, **q):
+                return command(
+                    owner,
+                    tab,
+                    2,
+                    rev=view["rev"],
+                    frame=view["frame"],
+                    op=op,
+                    loginEditor="codepoints",
+                    **q,
+                )
+
+            def focus(index):
+                target = view["controls"][index]
+                return act("point", y=0, **{k: target[k] for k in ("x", "v", "id")})["focus"]
+
+            email = focus(0)
+            text = "test@example.org"
+            self.assertTrue(
+                act("edit", id=email["id"], start=len(text), end=len(text), value=text)["edited"]
+            )
+            value = secrets.token_hex(10) + "🧪"
+            password = focus(1)
+            self.assertNotIn("value", password)
+            self.assertEqual(password["login"], "password")
+            typed = {"id": password["id"], "start": 0, "end": 0, "text": value + "🔧", "length": 0}
+            self.assertTrue(act("insert", **typed)["inserted"])
+            self.assertEqual(act("insert", **typed)["refused"], "focus")
+            # Returning to the field must still let one Backspace remove a
+            # whole supplementary character, even after another such character.
+            returned = focus(1)
+            self.assertNotIn("value", returned)
+            self.assertEqual(returned["length"], len(value) + 1)
+            self.assertTrue(
+                act(
+                    "insert",
+                    id=returned["id"],
+                    length=returned["length"],
+                    start=len(value),
+                    end=len(value) + 1,
+                    text="",
+                )["inserted"]
+            )
+            self.assertEqual(
+                act("edit", id=password["id"], value="", start=0, end=0)["refused"], "focus"
+            )
+            code = focus(2)
+            self.assertEqual(code["login"], "otp")
+            otp = str(secrets.randbelow(900000) + 100000)
+            paste = {
+                "id": code["id"],
+                "text": otp,
+                "start": 0,
+                "end": 0,
+                "length": 0,
+                "paste": True,
+            }
+            self.assertFalse(act("insert", **paste)["changed"])
+            self.assertTrue(
+                content(
+                    """
+                const fields = document.querySelectorAll('input')
+                return document.body.dataset.pasted === "yes" &&
+                  Array.from(arguments).every((s, i) => fields[i].value === s)
+            """,
+                    text,
+                    value,
+                    otp,
+                )
+            )
+            self.assertEqual(command(first, tab, op="snapshot")["refused"], "private")
+            catalog = json.dumps(call("catalog"))
+            self.assertNotIn(value, catalog)
+            self.assertNotIn(json.dumps(otp), catalog)
+            content("document.querySelector('[type=password]').type = 'text'")
+            call("control", tab=tab, controller="executor", **{"as": owner})
+            self.assertEqual(
+                command(
+                    first,
+                    tab,
+                    3,
+                    op="insert",
+                    privateInput=True,
+                    loginEditor="codepoints",
+                    rev=view["rev"],
+                    **paste,
+                )["refused"],
+                "protected",
+            )
+            self.assertEqual(
+                [x["name"] for x in command(first, tab, op="inspect")["controls"]], ["Email"]
+            )
+
+    def test_idle_wake(self):
+        """Idling Firefox must preserve the private controller, document and focused password field."""
+        with self.broker() as (home, call, agent, command):
+            tab = call("open", url=self.url, **{"as": agent("host", "a")})["tab"]
+            owner = {"role": "owner", "peer": "desktop"}
+            call("control", tab=tab, controller="owner", private=True, **{"as": owner})
+            home.browser.content(
+                'document.body.innerHTML = `<input type="password" aria-label="Password">`'
+            )
+            view = command(owner, tab, 2, op="attach", loginEditor="codepoints")
+            field = view["controls"][0]
+            asleep = threading.Event()
+            activate = home.set_active
+
+            def observe(visible):
+                activate(visible)
+                if not visible:
+                    asleep.set()
+
+            def act(op, **q):
+                return command(
+                    owner,
+                    tab,
+                    2,
+                    op=op,
+                    rev=view["rev"],
+                    id=field["id"],
+                    loginEditor="codepoints",
+                    **q,
+                )
+
+            with (
+                patch.object(home, "set_active", observe),
+                patch.object(service, "IDLE_SECONDS", 0.1),
+            ):
+                result = act("point", x=field["x"], v=field["v"], y=0, frame=view["frame"])
+                self.assertEqual(result["focus"]["login"], "password")
+                self.assertTrue(asleep.wait(3))
+            active = "return w.gBrowser.selectedBrowser.docShellIsActive"
+            with home.lock:
+                self.assertFalse(home.browser.chrome(active))
+            self.assertTrue(act("insert", length=0, start=0, end=0, text="x")["inserted"])
+            with home.lock:
+                self.assertTrue(home.browser.chrome(active))
+                self.assertTrue(
+                    home.browser.content("return document.activeElement.value.length === 1")
+                )
+
+    def test_login_before_focus(self):
+        """Typing and leaving a password field before the click reply must neither lose nor redirect the draft."""
+        with (
+            self.broker() as (home, call, agent, command),
+            LocalServer(0, None, 60, thread=True) as server,
+            ExitStack() as stack,
+        ):
+            tab = call("open", url=self.url, **{"as": agent("host", "a")})["tab"]
+            owner = {"role": "owner", "peer": "desktop"}
+            call("control", tab=tab, controller="owner", private=True, **{"as": owner})
+            home.browser.content("""
+                document.body.innerHTML = `<form>
+                  <input aria-label="First" type="password"><input aria-label="Second">
+                  <input aria-label="Code" autocomplete="one-time-code" maxlength="1">
+                  <input aria-label="Next" autocomplete="one-time-code" maxlength="1">
+                  <input aria-label="Other">
+                </form>`
+                const advance = e => e.target.nextElementSibling.focus()
+                for (const input of document.querySelectorAll('[maxlength]')) input.oninput = advance
+            """)
+            # Adapt the loopback viewer to the private device's broker socket.
+            lock = threading.Lock()
+            edits = []
+
+            def exchange(_, q):
+                with lock:
+                    if q["op"] == "insert":
+                        edits.append(q["length"])
+                    reply = command(owner, tab, 2, loginEditor="codepoints", **q)
+                    return protocol.packet(reply, self.data)[4:]
+
+            server.bridge.thread = True
+            server.bridge.exchange = exchange
+            threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+            stack.callback(server.shutdown)
+            viewer = stack.enter_context(browser.firefox(os.getenv("FIREFOX", "firefox")))
+            viewer.navigate("go", f"http://127.0.0.1:{server.server_port}/")
+
+            def wait(expr):
+                viewer.content(
+                    "const done=arguments[0]; const check=()=>("
+                    + expr
+                    + ") ? done(true) : window.requestAnimationFrame(check); check()",
+                    async_=True,
+                )
+
+            wait("document.body.dataset.ready")
+            value = secrets.token_hex(8) + "ą🧪"
+            self.assertTrue(
+                viewer.content(
+                    """
+                const click = this.click = name => {
+                    const target = document.querySelector('[aria-label="Edytuj: '+name+'"]')
+                    const r = document.getElementById("view").getBoundingClientRect()
+                    const x=r.left+parseFloat(target.style.left)*r.width/1280
+                    const y=r.top+parseFloat(target.style.top)*r.height/800
+                    for (const type of ["mousemove", "mousedown", "mouseup"]) {
+                        window.synthesizeMouseEvent(type,x,y,{
+                          button:0,buttons:type==="mousedown"?1:0,clickCount:1,
+                          identifier:window.windowUtils.DEFAULT_MOUSE_POINTER_ID,
+                          inputSource:window.MouseEvent.MOZ_SOURCE_MOUSE
+                        },{toWindow:true})
+                    }
+                }
+                click("First")
+                document.execCommand("insertText", false, arguments[0].slice(0, 3) + "🔧")
+                document.execCommand("delete")
+                document.execCommand("insertText", false, arguments[0].slice(3))
+                const masked = document.activeElement.value === "•".repeat([...arguments[0]].length)
+                click("Second")
+                return masked
+            """,
+                    value,
+                )
+            )
+            wait("document.querySelector('#edit.confirmed')?.type === 'text'")
+            with lock:
+                self.assertEqual(edits, [0])
+                self.assertTrue(
+                    home.browser.content(
+                        """
+                    const [first, second] = document.querySelectorAll("input")
+                    return first.value === arguments[0] && !second.value && document.activeElement === second
+                """,
+                        value,
+                    )
+                )
+            # A segmented code can move to the next digit. It must stop at an
+            # unrelated input, even when a third key arrived before the reply.
+            viewer.content('this.click("Code")')
+            wait("document.querySelector('#edit.confirmed')?.maxLength === 1")
+            viewer.content("""
+                for (const key of "378") {
+                    if (document.activeElement.dispatchEvent(new KeyboardEvent(
+                        'keydown', {key, bubbles: true, cancelable: true}
+                    ))) document.execCommand('insertText', false, key)
+                }
+            """)
+            wait("!document.getElementById('edit')")
+            with lock:
+                self.assertTrue(
+                    home.browser.content("""
+                    const [, , a, b, other] = document.querySelectorAll("input")
+                    return a.value === "3" && b.value === "7" && !other.value
+                """)
+                )
+
+    def test_service(self):
+        """One broker must drive real tabs: containers per host and thread, agent input, owner takeover with pixels and close."""
+        with self.broker() as (_, call, agent, command):
+            first = agent("host", "a")
+            opened = call("open", url=self.url, **{"as": first})
+            tab = opened["tab"]
+            self.assertEqual((opened["title"], opened["record"]["state"]), ("Fixture", "live"))
+            self.assertFalse(self.data)
+            scene = command(first, tab, op="inspect")
+            target = next(x for x in scene["controls"] if x["name"] == "Increment")
+            click = dict(op="point", rev=scene["rev"], y=scene["y"], frame=0, metadataOnly=True)
+            click.update({k: target[k] for k in ("x", "v", "id")})
+            self.assertEqual(command(first, tab, 1, **click)["outcome"], "done")
+            self.assertIn("Count 1", command(first, tab, op="inspect")["text"])
+
+            # The same thread shares its container; the same thread ID on another host does not.
+            blank = call("open", **{"as": first})
+            self.assertTrue(blank["empty"])
+            go = dict(op="go", url=self.url, metadataOnly=True)
+            self.assertEqual(command(first, blank["tab"], 1, **go)["title"], "Fixture")
+            self.assertIn("Count 1", command(first, blank["tab"], op="inspect")["text"])
+            other = agent("other-host", "a")
+            elsewhere = call("open", url=self.url, **{"as": other})["tab"]
+            self.assertIn("Count 0", command(other, elsewhere, op="inspect")["text"])
+            self.assertEqual(command(other, tab, op="inspect")["refused"], "expired")
+
+            owner = dict(role="owner", peer="phone")
+            self.assertEqual(
+                call("control", tab=tab, controller="owner", **{"as": owner})["record"][
+                    "generation"
+                ],
+                2,
+            )
+            self.assertEqual(command(first, tab, 1, **click)["refused"], "controller")
+            view = command(owner, tab, op="attach", viewportOnly=True)
+            self.assertTrue(view["reset"])
+            self.assertIn("Count 1", view["text"])
+            self.assertTrue(self.data)
+            # Attaching a second client must not evict the first client's delta base.
+            desktop = {"role": "owner", "peer": "desktop"}
+            second = command(desktop, tab, op="attach", jxl=True)
+            self.assertTrue(second["reset"])
+            for who, frame in ((owner, view), (desktop, second)):
+                sync = command(
+                    who,
+                    tab,
+                    op="sync",
+                    frame=frame["frame"],
+                    y=frame["y"],
+                    rev=frame["rev"],
+                    force=True,
+                )
+                self.assertEqual(sync["base"], "frame")
+            self.assertTrue(call("close", tab=tab, generation=2, **{"as": owner})["closed"])
+            self.assertEqual(command(owner, tab, op="inspect")["refused"], "expired")
+            self.assertEqual(len(call("catalog")["catalog"]["tabs"]), 2)

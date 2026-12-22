@@ -249,7 +249,11 @@ function map(q) {
         )
           continue
       }
-      const kind = editable(target) ? (multiline(target) ? 2 : 1) : 0
+      let kind = 0
+      if (editable(target)) {
+        const login = loginKind(target)
+        kind = login === 'password' ? 3 : login === 'otp' ? 4 : multiline(target) ? 2 : 1
+      }
       entries.push([id, l, t - delta, right - l, bottom - t, kind, panel])
       if (controls && !controls.has(id) && controls.size < 130) {
         const x = Math.floor((l + right) / 2),

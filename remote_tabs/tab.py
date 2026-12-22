@@ -78,6 +78,9 @@ class Tab:
         self.encode = encoder or Encoder(WIDTH * DPR, HEIGHT * DPR)
         self.serial = 0
         self.thread = False
+        # Whether the last request reached the document. A later failure or
+        # refusal then leaves its outcome unknown rather than refused.
+        self.acted = False
         self.clear()
 
     def clear(self):
@@ -206,7 +209,10 @@ class Tab:
         refresh_top = False
         for attempt in range(2):
             meta = self.inspect(
-                "map", previous=0 if reset or refresh_top else self.rev, thread=self.thread
+                "map",
+                previous=0 if reset or refresh_top else self.rev,
+                thread=self.thread,
+                privateInput=q.get("privateInput", False),
             )
             rev, y = meta["rev"], meta["y"]
             reset = reset or rev != self.rev
@@ -217,7 +223,9 @@ class Tab:
             # At the origin one document snapshot can also cover the next screen.
             # Share its capture cost and avoid a round trip on the first scroll.
             if allow_extra and reset and not y and not meta["locked"] and meta["height"] > HEIGHT:
-                extra = self.inspect("map", top=HEIGHT, ahead=True)
+                extra = self.inspect(
+                    "map", top=HEIGHT, ahead=True, privateInput=q.get("privateInput", False)
+                )
                 if extra["rev"] != rev or extra["height"] <= HEIGHT:
                     extra = None
                 else:
@@ -304,9 +312,10 @@ class Tab:
         # Let IntersectionObserver and lazy-loaded images see a long gesture
         # while it is happening. Never move a newer viewport for an old strip.
         if "follow" in q and q["frame"] == self.frame:
+            self.acted = True
             self.gecko.run("scroll", rev=self.rev, y=q["follow"], immediate=True)
         for _ in range(2):
-            meta = self.inspect("map", top=top)
+            meta = self.inspect("map", top=top, privateInput=q.get("privateInput", False))
             if meta["rev"] != self.rev:
                 return {"refused": "changed"}, b""
             h = min(HEIGHT, meta["height"] - top)
@@ -356,6 +365,7 @@ class Tab:
 
     def request(self, q):
         op = q["op"]
+        self.acted = False
         if op == "attach":
             # The new viewer has no acknowledged pixels. Read the current
             # document without navigating, scrolling or replaying an action.
@@ -373,6 +383,7 @@ class Tab:
             if op in ("go", "sample"):
                 self.encode.jxl = q.get("jxl", False)
                 self.thread = q.get("thread", False)
+            self.acted = True
             try:
                 self.b.navigate(
                     "go" if op == "sample" else op, sample() if op == "sample" else q.get("url")
@@ -388,6 +399,7 @@ class Tab:
             if s["rev"] != self.rev:
                 return self.viewport(q, reset=True)
             if q["scroll"] and abs(s["y"] - q["y"]) > 0.25:
+                self.acted = True
                 self.gecko.run("scroll", rev=self.rev, y=q["y"])
             elif (
                 not q["force"]
@@ -417,13 +429,14 @@ class Tab:
                     return {"refused": "moved"}, b""
                 q = dict(q, y=pos["y"])
         result = self.gecko.run(**q)
+        self.acted = "refused" not in result
         if result.get("exited"):
             # Firefox sent focus into its own toolbar. The viewer takes over
             # at the boundary. Keep content ready for a later return.
             self.b.chrome("w.gBrowser.selectedBrowser.focus()")
         if (
             "refused" in result
-            or op in ("hover", "leave", "edit", "paste", "drag")
+            or op in ("hover", "leave", "edit", "paste", "insert", "drag")
             or (result.get("focus") and not (op == "key" and q["key"] == "Tab"))
         ):
             return dict(rev=self.rev, **result), b""

@@ -125,6 +125,8 @@ export async function exchange(q, lag, valid) {
   const before = interaction
   if (lag) await delay()
   if (q.op === 'go' || q.op === 'sample' || q.op === 'attach') q.jxl = await jxl
+  // Both ends must agree on the units used by the masked editor.
+  if (embedded) q.loginEditor = 'codepoints'
   const transfer = await request(q, valid, before)
   if (!transfer) return
   const { raw, elapsed } = transfer

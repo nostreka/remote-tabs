@@ -1,0 +1,811 @@
+# SPDX-License-Identifier: MPL-2.0
+"""One trusted Browser broker multiplexes every tab over the private socket.
+
+The worker owns the live tab catalog, controllers and run fencing. It keeps
+them beside the Firefox handles, so a broker restart loses no page, control
+choice or acknowledged outcome. Uncertain input is reported, never replayed.
+"""
+
+import collections
+import contextlib
+import hashlib
+import os
+import signal
+import socket
+import socketserver
+import threading
+import time
+import uuid
+from urllib.parse import urlsplit
+
+from .browser import BrowserError
+from .gecko import Gecko
+from .home import IDLE_SECONDS, SCOPES, Client, Home, Page, open_tab
+from .protocol import address, command, packet
+from .tab import Tab
+
+PROTOCOL = 1
+MAX_QUEUE = 32
+LEDGER = 16384
+# Control replies never wait for pixels. Large frames wait while this many
+# bytes are still on their way to the broker.
+SMALL = 64 * 1024
+BACKLOG = 8 * 1024 * 1024
+
+
+def name(value, limit=512):
+    if not isinstance(value, str) or not 0 < len(value) <= limit:
+        raise ValueError()
+    return value
+
+
+def caller(q):
+    who = q["as"]
+    if type(who) is not dict:
+        raise ValueError()
+    if who["role"] == "owner":
+        return dict(role="owner", peer=name(who["peer"]))
+    if who["role"] != "executor":
+        raise ValueError()
+    generation = who["generation"]
+    if type(generation) is not int:
+        raise ValueError()
+    return dict(
+        role="executor",
+        peer=name(who["peer"]),
+        environment=name(who["environment"]),
+        thread=name(who["thread"]),
+        generation=generation,
+    )
+
+
+def binding(item):
+    return item["peer"], item["environment"], item["thread"]
+
+
+def reads(q):
+    # Watchers and agents may read without control. Anything else can change the page.
+    op = q["op"]
+    return (
+        op in ("inspect", "snapshot", "attach")
+        or (op == "sync" and q.get("scroll") is not True)
+        or (op == "strip" and "follow" not in q)
+    )
+
+
+def origin(url):
+    parts = urlsplit(url or "")
+    if not parts.scheme or not parts.hostname:
+        return None
+    return f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}"
+
+
+class SharedPage(Page):
+    """One Firefox window, with independent frame acknowledgements per viewer."""
+
+    def __init__(self, scope):
+        super().__init__(scope)
+        self.viewers = {}
+
+    def viewer(self, peer, browser, encoder):
+        if peer not in self.viewers:
+            view = Page(self.scope)
+            view.handle, view.key = self.handle, self.key
+            view.tab = Tab(browser, encoder)
+            view.tab.thread = True
+            view.tab.rev = self.tab.rev
+            self.viewers[peer] = view
+        return self.viewers[peer]
+
+    def trim(self, now):
+        super().trim(now)
+        for view in self.viewers.values():
+            view.trim(now)
+
+
+class Job:
+    """Queued Gecko work, or a reply that must wait until the work before it is done."""
+
+    def __init__(self, conn, rid, kind, tab=None, **fields):
+        self.conn, self.rid, self.kind, self.tab = conn, rid, kind, tab
+        self.who = fields.get("who")
+        self.q = fields.get("q")
+        self.entry = fields.get("entry")
+        self.control = fields.get("control", False)
+        self.generation = fields.get("generation")
+        self.reply = fields.get("reply")
+        self.page = fields.get("page")
+        self.cancelled = None
+        self.private_input = False
+        self.dispatched_generation = None
+
+
+class Service(Home):
+    def __init__(self, state, browser):
+        # Guards the catalog, ledger and queues. Never held during Gecko work
+        # or a socket write. Lock order: browser lock, then this guard.
+        self.guard = threading.Condition()
+        self.worker = str(uuid.uuid4())
+        self.records = {}
+        self.revision = 0
+        self.runs = {}
+        self.generations = 0
+        self.ledger = collections.OrderedDict()
+        self.refs = {}
+        self.last_id = 0
+        self.jobs = collections.deque()
+        self.urgent = collections.deque()
+        self.broker = None
+        self.draining = False
+        super().__init__(state, browser, Broker)
+        threading.Thread(target=self.gecko_loop, daemon=True).start()
+
+    # Gecko adapters, replaced by tests that run without Firefox.
+
+    def create(self, page, key):
+        # Containers are keyed by the verified host, environment and thread.
+        page.handle = open_tab(self.browser, list(key), page.scope)
+        page.tab = Tab(self.browser, self.encoder)
+
+    def terminate(self):
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    # Catalog and ledger, always under the guard.
+
+    def touch(self, record):
+        self.revision += 1
+        record["version"] = self.revision
+        return record
+
+    def forget(self, tab):
+        if self.records.pop(tab, None):
+            self.pages.pop(tab, None)
+            self.revision += 1
+
+    def catalog(self):
+        return {"revision": self.revision, "tabs": [dict(r) for r in self.records.values()]}
+
+    def enter(self, rid, q, op, tab=None):
+        # Record the operation before it can act. A repeated reference returns
+        # the recorded disposition and never runs again.
+        ref = q.get("ref")
+        if ref is not None:
+            name(ref, 256)
+            if ref in self.refs:
+                return None, {"refused": "duplicate", "outcome": dict(self.ledger[self.refs[ref]])}
+        entry = dict(id=rid, ref=ref, op=op, tab=tab, disposition="queued", reason=None)
+        self.ledger[rid] = entry
+        if ref is not None:
+            self.refs[ref] = rid
+        while len(self.ledger) > LEDGER:
+            old = self.ledger.popitem(last=False)[1]
+            if old["ref"] is not None:
+                del self.refs[old["ref"]]
+        return entry, None
+
+    @staticmethod
+    def settle(entry, disposition, reason=None):
+        if entry is not None:
+            entry.update(disposition=disposition, reason=reason)
+
+    def deny(self, who, tab, control, generation=None):
+        # A tab ID alone grants nothing: an executor sees only its own thread's tabs.
+        # A private tab is visible only to the owner device that holds it.
+        record = self.records.get(tab)
+        if who["role"] == "executor":
+            bound = self.runs.get(binding(who))
+            if not bound or bound["generation"] != who["generation"]:
+                return "revoked"
+            if not record or binding(record) != binding(who):
+                return "expired"
+            if record["private"]:
+                return "private"
+            if control and record["controller"] != "executor":
+                return "controller"
+        elif not record:
+            return "expired"
+        elif not self.holds(who, record):
+            if record["private"]:
+                return "private"
+            if control:
+                return "controller"
+        if control and generation != record["generation"]:
+            return "controller"
+        return None
+
+    @staticmethod
+    def holds(who, record):
+        return record["controller"] == "owner" and record["owner"] == who["peer"]
+
+    def check(self, job):
+        # Rechecked when the authority changes and again just before dispatch.
+        if self.failed:
+            return "expired"
+        if job.conn is not self.broker:
+            return "revoked"
+        if job.cancelled:
+            return job.cancelled
+        if job.kind == "open":
+            bound = self.runs.get(binding(job.who))
+            if job.tab not in self.records:
+                return "expired"
+            return None if bound and bound["generation"] == job.who["generation"] else "revoked"
+        return self.deny(job.who, job.tab, job.control, job.generation)
+
+    def refuse(self, job, reason):
+        # Sent under the guard: a control reply never blocks, and it reaches the
+        # broker before any acknowledgement that the guard has not released yet.
+        if job.kind == "open":
+            self.forget(job.tab)
+        job.q = None
+        self.settle(job.entry, "refused", reason)
+        job.conn.send(self.finish(job, {"refused": reason}))
+
+    def purge(self):
+        kept = collections.deque()
+        for job in self.jobs:
+            reason = self.check(job)
+            if reason:
+                self.refuse(job, reason)
+            else:
+                kept.append(job)
+        self.jobs = kept
+        self.guard.notify_all()
+
+    def finish(self, job, meta):
+        meta = dict(meta, id=job.rid)
+        if job.tab:
+            meta["tab"] = job.tab
+            record = self.records.get(job.tab)
+            if (
+                record
+                and job.who
+                and (job.who["role"] == "owner" or binding(record) == binding(job.who))
+            ):
+                meta["record"] = dict(record)
+        if job.entry is not None:
+            meta["outcome"] = job.entry["disposition"]
+        return meta
+
+    # Broker connection.
+
+    def attach(self, conn, rid):
+        # A replacement broker fences the previous one. Its channels are gone,
+        # so are their run bindings. The snapshot follows any operation still
+        # running in Gecko, so the projection includes its result.
+        with self.guard:
+            if self.stopping:
+                raise ConnectionError("stopping")
+            previous, self.broker = self.broker, conn
+            self.runs.clear()
+            self.purge()
+            self.urgent.append(Job(conn, rid, "reply", reply=self.hello))
+        if previous:
+            previous.close()
+
+    def hello(self):
+        return dict(
+            protocol=PROTOCOL,
+            worker=self.worker,
+            lastId=self.last_id,
+            browser={"version": self.browser.version, "platform": self.browser.platform},
+            settings=self.settings(),
+            admission="held" if self.draining else "open",
+            catalog=self.catalog(),
+        )
+
+    def detach(self, conn):
+        with self.guard:
+            if self.broker is conn:
+                self.broker = None
+                self.runs.clear()
+                self.purge()
+        conn.close()
+
+    def request(self, conn, q):
+        rid = q.get("id")
+        with self.guard:
+            if conn is not self.broker:
+                return
+            if type(rid) is not int or not self.last_id < rid < 2**53:
+                reply, later = {"id": rid, "refused": "sequence"}, None
+            else:
+                self.last_id = rid
+                try:
+                    reply, later = self.handlers[q.get("op")](self, conn, rid, q)
+                except (KeyError, TypeError, ValueError):
+                    reply, later = {"refused": "request"}, None
+                self.purge()
+                if later:
+                    self.urgent.append(later)
+                    self.guard.notify_all()
+            if reply is not None:
+                reply = dict(reply, id=rid)
+        if reply is not None:
+            conn.send(reply)
+
+    def maintenance(self, q):
+        with self.guard:
+            live = sorted(t for t, r in self.records.items() if r["state"] == "live")
+            pending = len(self.records) - len(live)
+            digest = hashlib.sha256("\n".join(live).encode()).hexdigest()
+            action = q.get("action")
+            reply = {}
+            if action == "drain":
+                # Bind a restart to the displayed set, or to an idle worker.
+                expected = q.get("tabSet")
+                if not pending and (digest == expected if "tabSet" in q else not live):
+                    self.draining = True
+            elif action == "release":
+                self.draining = False
+            elif action not in ("status", "shutdown"):
+                reply["refused"] = "request"
+            reply.update(
+                liveTabs=len(live), pendingOpens=pending, tabSet=digest, draining=self.draining
+            )
+        if "id" in q:
+            reply["id"] = q["id"]
+        return reply
+
+    # Broker operations. Each returns an immediate reply, or a reply that
+    # follows the work already handed to Gecko.
+
+    def op_run(self, conn, rid, q):
+        key = name(q["peer"]), name(q["environment"]), name(q["thread"])
+        run = q["run"]
+        if run is not None:
+            name(run)
+        entry, duplicate = self.enter(rid, q, "run")
+        if duplicate:
+            return duplicate, None
+        self.runs.pop(key, None)
+        generation = None
+        if run is not None:
+            self.generations += 1
+            generation = self.generations
+            self.runs[key] = {"run": run, "generation": generation}
+        self.settle(entry, "done")
+        return None, Job(conn, rid, "reply", entry=entry, reply={"generation": generation})
+
+    def op_disconnect(self, conn, rid, q):
+        peer = name(q["peer"])
+        entry, duplicate = self.enter(rid, q, "disconnect")
+        if duplicate:
+            return duplicate, None
+        for key in [k for k in self.runs if k[0] == peer]:
+            del self.runs[key]
+        for job in self.jobs:
+            if job.who and job.who["peer"] == peer:
+                job.cancelled = "revoked"
+        self.settle(entry, "done")
+        return None, Job(conn, rid, "reply", entry=entry, reply={})
+
+    def op_open(self, conn, rid, q):
+        who = caller(q)
+        if who["role"] != "executor":
+            raise ValueError()
+        url = q.get("url")
+        if url is not None:
+            address(url)
+        entry, duplicate = self.enter(rid, q, "open")
+        if duplicate:
+            return duplicate, None
+        bound = self.runs.get(binding(who))
+        if not bound or bound["generation"] != who["generation"]:
+            reason = "revoked"
+        elif self.draining:
+            reason = "updating"
+        elif len(self.jobs) >= MAX_QUEUE:
+            reason = "busy"
+        else:
+            reason = None
+        if reason:
+            self.settle(entry, "refused", reason)
+            return {"refused": reason, "outcome": "refused"}, None
+        # Reserve the tab and freeze its storage partition before navigation.
+        # Without an address it stays blank until an explicit go creates it.
+        tab = str(uuid.uuid4())
+        entry["tab"] = tab
+        page = self.pages[tab] = SharedPage(self.scope)
+        page.key = binding(who)
+        self.records[tab] = self.touch(
+            dict(
+                tab=tab,
+                peer=who["peer"],
+                environment=who["environment"],
+                thread=who["thread"],
+                partition=self.scope,
+                controller="executor",
+                owner=None,
+                private=False,
+                generation=1,
+                state="opening" if url else "live",
+                origin=None,
+                title="",
+            )
+        )
+        job = Job(conn, rid, "open", tab, who=who, entry=entry, control=True)
+        if not url:
+            self.settle(entry, "done")
+            return self.finish(job, {"empty": True}), None
+        job.q = {"op": "go", "url": url, "metadataOnly": True}
+        self.jobs.append(job)
+        return None, None
+
+    def op_command(self, conn, rid, q):
+        who = caller(q)
+        tab = name(q["tab"], 64)
+        inner = q["command"]
+        op = inner["op"]
+        if op == "sample":
+            raise ValueError()
+        if op not in ("inspect", "snapshot"):
+            command(inner)
+        control = not reads(inner)
+        generation = q.get("generation")
+        entry = None
+        if control:
+            entry, duplicate = self.enter(rid, q, op, tab)
+            if duplicate:
+                return duplicate, None
+        reason = self.deny(who, tab, control, generation)
+        if not reason and op == "insert" and not self.records[tab]["private"]:
+            reason = "protected"
+        if not reason and len(self.jobs) >= MAX_QUEUE:
+            reason = "busy"
+        if reason:
+            self.settle(entry, "refused", reason)
+            job = Job(conn, rid, "reply", tab, who=who, entry=entry)
+            return self.finish(job, {"refused": reason}), None
+        job = Job(conn, rid, "command", tab, who=who, q=inner, entry=entry, control=control)
+        job.generation = generation
+        self.jobs.append(job)
+        return None, None
+
+    def op_control(self, conn, rid, q):
+        # Take over, hand back or go private. Any owner device may take over
+        # explicitly. Only the device holding the tab can hand it back. Commit
+        # now so earlier input stops, acknowledge after the running operation.
+        who = caller(q)
+        if who["role"] != "owner":
+            raise ValueError()
+        tab = name(q["tab"], 64)
+        controller = q["controller"]
+        if controller not in ("owner", "executor"):
+            raise ValueError()
+        entry, duplicate = self.enter(rid, q, "control", tab)
+        if duplicate:
+            return duplicate, None
+        record = self.records.get(tab)
+        job = Job(conn, rid, "reply", tab, who=who, entry=entry, reply={})
+        if not record:
+            reason = "expired"
+        elif "generation" in q and q["generation"] != record["generation"]:
+            reason = "controller"
+        elif controller == "executor" and not self.holds(who, record):
+            reason = "controller"
+        else:
+            reason = None
+        if reason:
+            self.settle(entry, "refused", reason)
+            return self.finish(job, {"refused": reason}), None
+        owner = controller == "owner"
+        record.update(
+            controller=controller,
+            owner=who["peer"] if owner else None,
+            # A second device can take over, but only an explicit handback
+            # from the current holder can end a private sign-in.
+            private=owner and (record["private"] or q.get("private") is True),
+            generation=record["generation"] + 1,
+        )
+        self.touch(record)
+        self.settle(entry, "done")
+        return None, job
+
+    def op_close(self, conn, rid, q):
+        who = caller(q)
+        tab = name(q["tab"], 64)
+        entry, duplicate = self.enter(rid, q, "close", tab)
+        if duplicate:
+            return duplicate, None
+        # Any owner device may close a page, even a private one, from a current view.
+        record = self.records.get(tab)
+        if who["role"] == "executor":
+            reason = self.deny(who, tab, True, q.get("generation"))
+        elif not record:
+            reason = "expired"
+        elif "generation" in q and q["generation"] != record["generation"]:
+            reason = "controller"
+        else:
+            reason = None
+        job = Job(conn, rid, "close", tab, who=who, entry=entry)
+        if reason:
+            self.settle(entry, "refused", reason)
+            return self.finish(job, {"refused": reason}), None
+        job.page = self.pages[tab]
+        self.forget(tab)
+        return None, job
+
+    def op_settings(self, conn, rid, q):
+        if caller(q)["role"] != "owner" or q["scope"] not in SCOPES:
+            raise ValueError()
+        revision = q["revision"]
+        if type(revision) is not int:
+            raise ValueError()
+        entry, duplicate = self.enter(rid, q, "settings")
+        if duplicate:
+            return duplicate, None
+        # A stale edit refreshes the setting and never overwrites a newer choice.
+        if revision != self.scope_revision:
+            self.settle(entry, "refused", "stale")
+            return {"refused": "stale", "outcome": "refused", "settings": self.settings()}, None
+        self.store_scope(q["scope"])
+        self.settle(entry, "done")
+        return {"outcome": "done", "settings": self.settings()}, None
+
+    def op_catalog(self, conn, rid, q):
+        return {"catalog": self.catalog()}, None
+
+    def op_outcome(self, conn, rid, q):
+        if "ref" in q:
+            ref = name(q["ref"], 256)
+            entry = self.ledger.get(self.refs.get(ref))
+            return {
+                "outcome": dict(entry) if entry else {"ref": ref, "disposition": "unknown"}
+            }, None
+        of = q["of"]
+        if type(of) is not int:
+            raise ValueError()
+        entry = self.ledger.get(of)
+        if entry:
+            return {"outcome": dict(entry)}, None
+        # An evicted or unrecorded request may have run. A higher one never arrived.
+        disposition = "unknown" if of <= self.last_id else "absent"
+        return {"outcome": {"id": of, "disposition": disposition}}, None
+
+    handlers = {
+        "run": op_run,
+        "disconnect": op_disconnect,
+        "open": op_open,
+        "command": op_command,
+        "control": op_control,
+        "close": op_close,
+        "settings": op_settings,
+        "catalog": op_catalog,
+        "outcome": op_outcome,
+    }
+
+    # The single Gecko thread. Firefox runs one operation at a time.
+
+    def set_active(self, visible):
+        # Leave the selected tab and its focused field in place. The other
+        # tabs are already in the background. Never hold the catalog guard
+        # while calling the driver, including during wake-up.
+        with self.lock:
+            if self.stopping or self.failed:
+                return
+            try:
+                Gecko(self.browser).active(visible)
+            except BrowserError:
+                pass  # The selected window may have closed.
+            except (ConnectionError, TimeoutError):
+                self.firefox_stopped()
+
+    def gecko_loop(self):
+        idle_at = None
+        sleeping = False
+        while True:
+            with self.guard:
+                timeout = None if idle_at is None else idle_at - time.monotonic()
+                self.guard.wait_for(lambda: self.urgent or self.jobs or self.stopping, timeout)
+                if self.stopping:
+                    return
+                queue = self.urgent or self.jobs
+                if queue and queue[0].kind == "reply":
+                    job = queue.popleft()
+                    meta = self.finish(job, job.reply() if callable(job.reply) else job.reply)
+                elif not queue or sleeping:
+                    # Timeout or first job after a pause. Leave the job in
+                    # the queue so a takeover during wake-up still fences it.
+                    job = None
+                else:
+                    job = queue.popleft()
+                    if job.kind != "close" and (reason := self.check(job)):
+                        self.refuse(job, reason)
+                        continue
+                    meta = None
+                    job.page = job.page or self.pages[job.tab]
+                    if job.kind == "command":
+                        # check() verified the holder under this lock. Also
+                        # require a viewer that knows how to mask local drafts.
+                        record = self.records[job.tab]
+                        job.private_input = (
+                            record["private"] and job.q.get("loginEditor") == "codepoints"
+                        )
+                        job.dispatched_generation = record["generation"]
+                    self.settle(job.entry, "dispatched")
+            if job is None:
+                sleeping = not sleeping
+                self.set_active(not sleeping)
+                idle_at = None if sleeping else time.monotonic() + IDLE_SECONDS
+                continue
+            if meta is not None:
+                job.conn.send(meta)
+                del job, meta
+                continue
+            meta, data = self.execute(job)
+            idle_at = time.monotonic() + IDLE_SECONDS
+            job.conn.send(meta, data)
+            # The next request can be minutes away. Do not retain the last
+            # keystroke or image in the idle Gecko thread.
+            del job, meta, data
+
+    def execute(self, job):
+        start = time.monotonic()
+        page = job.page
+        outcome = "done"
+        gone = False
+        with self.lock:
+            try:
+                if self.stopping or self.failed:
+                    raise BrowserError("stopping")
+                if job.kind == "close":
+                    self.destroy(page)
+                    meta, data = {"closed": True}, b""
+                else:
+                    if job.who["role"] == "owner" and page.handle:
+                        page = page.viewer(job.who["peer"], self.browser, self.encoder)
+                    meta, data = self.perform(
+                        page, page.key, job.q, private_input=job.private_input
+                    )
+                    if not page.handle and meta.get("refused") == "expired":
+                        meta["refused"] = "empty"  # A blank tab: only go can act.
+                    if "refused" in meta and not (page.tab and page.tab.acted):
+                        outcome = "refused"
+            except BrowserError as exc:
+                # The input may have reached the document. Report, never retry.
+                reason = exc.args[0]
+                meta, data = {"refused": "render"}, b""
+                if reason in ("changed", "no such frame"):
+                    meta["refused"] = "changed"
+                elif reason in ("no such window", "stopping"):
+                    meta["refused"] = "expired"
+                    gone = True
+                outcome = "unknown"
+            except (TypeError, ValueError, KeyError, AttributeError):
+                meta, data = {"refused": "request"}, b""
+                outcome = "unknown" if page.tab and page.tab.acted else "refused"
+            except (ConnectionError, TimeoutError):
+                # Marionette is gone with every tab. Let the supervisor restart us.
+                meta, data = {"refused": "expired"}, b""
+                outcome = "unknown"
+                gone = True
+                self.firefox_stopped()
+            finally:
+                page.used = time.monotonic()
+                if (self.browser.scratch / "frame.bgra").exists():
+                    self.scratch_at = page.used
+        with self.guard:
+            record = self.records.get(job.tab)
+            if record and (gone or job.kind == "open" and not page.handle):
+                self.forget(job.tab)
+            elif record:
+                changes = {}
+                if job.kind == "open":
+                    changes["state"] = "live"
+                if "url" in meta:
+                    changes["origin"] = origin(meta["url"])
+                if isinstance(meta.get("title"), str):
+                    changes["title"] = meta["title"]
+                if any(record[k] != v for k, v in changes.items()):
+                    self.touch(record).update(changes)
+            if job.control or job.kind == "close":
+                self.settle(
+                    job.entry, outcome, meta.get("refused") if outcome == "refused" else None
+                )
+            # An in-flight render may have finished after a takeover. Its
+            # disposition is still valid, its pixels and field details are not.
+            if job.kind == "command" and (
+                not record or record["generation"] != job.dispatched_generation
+            ):
+                meta, data = {"refused": "controller" if record else "expired"}, b""
+            if job.kind != "close":
+                meta.update(loginScope=page.scope, newTabScope=self.scope)
+            meta["ms"] = round((time.monotonic() - start) * 1000, 1)
+            meta = self.finish(job, meta)
+            if self.failed:
+                for queued in self.jobs:
+                    self.refuse(queued, "expired")
+                self.jobs.clear()
+        return meta, data
+
+    def stop(self):
+        super().stop()
+        with self.guard:
+            self.guard.notify_all()
+            broker = self.broker
+        if broker:
+            broker.close()
+
+
+class Broker(socketserver.StreamRequestHandler):
+    receive = Client.receive
+
+    def setup(self):
+        super().setup()
+        self.closed = False
+        self.frames = collections.deque()
+        self.backlog = 0
+        self.space = threading.Condition()
+
+    def handle(self):
+        try:
+            first = self.receive()
+        except (OSError, ValueError, RecursionError):
+            return
+        if first.get("op") == "maintenance":
+            # Installer and update control: no broker fencing, one reply.
+            reply = self.server.maintenance(first)
+            self.wfile.write(packet(reply))
+            self.wfile.flush()
+            if first.get("action") == "shutdown":
+                self.server.terminate()
+            return
+        if first.get("op") != "hello" or first.get("role") != "broker":
+            return
+        if first.get("protocol") != PROTOCOL:
+            self.wfile.write(
+                packet({"id": first.get("id"), "refused": "incompatible", "protocol": PROTOCOL})
+            )
+            return
+        try:
+            self.server.attach(self, first.get("id"))
+        except ConnectionError:
+            return
+        threading.Thread(target=self.write, daemon=True).start()
+        try:
+            while not self.closed:
+                self.server.request(self, self.receive())
+        except (OSError, ValueError, RecursionError):
+            pass
+        finally:
+            self.server.detach(self)
+
+    def send(self, meta, data=b""):
+        try:
+            frame = packet(meta, data)
+        except ValueError:
+            kept = {k: meta[k] for k in ("id", "tab", "record", "outcome") if k in meta}
+            frame = packet(dict(kept, refused="render"))
+        with self.space:
+            while len(frame) > SMALL and self.backlog > BACKLOG and not self.closed:
+                self.space.wait()
+            if not self.closed:
+                self.frames.append(frame)
+                self.backlog += len(frame)
+                self.space.notify_all()
+
+    def write(self):
+        # Network writes never hold the browser lock or the catalog guard.
+        try:
+            while True:
+                with self.space:
+                    while not (self.frames or self.closed):
+                        self.space.wait()
+                    if self.closed:
+                        return
+                    frame = self.frames.popleft()
+                self.connection.sendall(frame)
+                with self.space:
+                    self.backlog -= len(frame)
+                    self.space.notify_all()
+                del frame
+        except OSError:
+            self.close()
+
+    def close(self):
+        with self.space:
+            self.closed = True
+            self.space.notify_all()
+        with contextlib.suppress(OSError):
+            self.connection.shutdown(socket.SHUT_RDWR)

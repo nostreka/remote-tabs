@@ -84,7 +84,8 @@ class BrowserError(RuntimeError):
 
 
 class Browser:
-    def __init__(self, sock, scratch):
+    def __init__(self, sock, scratch, process):
+        self.process = process
         self.socket = sock
         self.reader = sock.makefile("rb")
         self.sequence = 0
@@ -136,6 +137,9 @@ class Browser:
         if not digits or int(digits) > 16_000_000:
             raise ConnectionError("invalid driver message")
         return json.loads(self.reader.read(int(digits)))
+
+    def running(self):
+        return self.process.poll() is None
 
     def driver(self, cmd, **params):
         self.sequence += 1
@@ -200,6 +204,8 @@ def firefox(binary="firefox", *, state=None):
                     "browser.privatebrowsing.autostart": False,
                     "privacy.userContext.enabled": True,
                     "browser.sessionstore.resume_from_crash": False,
+                    # Preserve site sign-ins, never session-restore form drafts.
+                    "browser.sessionstore.privacy_level": 2,
                     "browser.sessionstore.max_tabs_undo": 0,
                 }
             )
@@ -255,7 +261,7 @@ def firefox(binary="firefox", *, state=None):
                 tempfile.TemporaryDirectory(prefix="rt-", dir=shm) as scratch,
             ):
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                browser = Browser(sock, Path(scratch))
+                browser = Browser(sock, Path(scratch), process)
                 with browser.reader:
                     try:
                         yield browser

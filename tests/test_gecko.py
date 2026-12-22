@@ -57,6 +57,23 @@ class Interaction(unittest.TestCase):
         self.assertFalse(self.browser.content("return document.querySelector('#wrong').hidden"))
         self.assertEqual(self.browser.content("return window.wrappedJSObject.test.wrong"), 0)
 
+    def test_stationary_click(self):
+        """Clicking after a hover must neither synthesize another move nor skip the live hit check."""
+        self.browser.content("""
+            const button = document.getElementById('toggle')
+            button.addEventListener('mousemove', () => button.dataset.moves = (+button.dataset.moves || 0) + 1)
+        """)
+        x, v = self.coords("#toggle")
+        target = self.send("hover", x=x, v=v)["hit"]["id"]
+        self.assertNotIn("refused", self.send("point", x=x, v=v, id=target))
+        moves = self.browser.content("""
+            const button = document.getElementById('toggle')
+            button.replaceWith(button.cloneNode(true))
+            return button.dataset.moves
+        """)
+        self.assertEqual(moves, "1")
+        self.assertEqual(self.send("point", x=x, v=v, id=target)["refused"], "moved")
+
     def test_card_occlusion_and_destination_change(self):
         """A stretched link should work on its image but never through an overlay or after retargeting."""
         x, v = self.coords(".art")

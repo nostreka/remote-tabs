@@ -9,6 +9,7 @@ import json
 import os
 import signal
 import socketserver
+import sys
 import threading
 import time
 from pathlib import Path
@@ -18,6 +19,28 @@ from .host import send
 from .pixels import Encoder
 from .protocol import DPR, HEIGHT, MAX_COMMAND, WIDTH, command, json_bytes
 from .tab import Tab
+
+SCOPES = ("thread", "shared")
+IDLE_SECONDS = 8
+
+
+def load_settings(path):
+    # The default storage scope for new tabs and its revision, stored together.
+    # Earlier builds wrote only the scope as plain text.
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return "thread", 0
+    if text in SCOPES:
+        return text, 0
+    try:
+        value = json.loads(text)
+        scope, revision = value["scope"], value["revision"]
+    except (ValueError, TypeError, KeyError):
+        return "thread", 0
+    if scope not in SCOPES or type(revision) is not int or revision < 0:
+        return "thread", 0
+    return scope, revision
 
 
 def select(browser, handle):
@@ -63,6 +86,10 @@ class Page:
         self.jxl = False
         self.used = 0
 
+    def trim(self, now):
+        if self.used and now - self.used > IDLE_SECONDS:
+            self.forget_pixels()
+
     def forget_pixels(self):
         if self.tab:
             # Discard image references without expiring a focused input or
@@ -91,24 +118,48 @@ class Page:
 class Home(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
 
-    def __init__(self, state, browser):
+    def __init__(self, state, browser, handler=None):
         self.browser = browser
         browser.switch("content")
         self.start = browser.driver("WebDriver:GetWindowHandles")[0]
         self.pages = {}
         self.stopping = False
+        self.failed = False
         self.lock = threading.Lock()
         self.encoder = Encoder(WIDTH * DPR, HEIGHT * DPR)
         self.preference = state / "new-tabs"
-        self.scope = "thread"
-        if self.preference.exists() and self.preference.read_text() == "shared":
-            self.scope = "shared"
+        self.scope, self.scope_revision = load_settings(self.preference)
         self.scratch_at = None
         path = state / "gecko.sock"
         if path.is_socket():
             path.unlink()  # Exclusive state lock held through shutdown.
-        super().__init__(str(path), Client)
+        super().__init__(str(path), handler or Client)
         path.chmod(0o600)
+
+    def settings(self):
+        return {"scope": self.scope, "revision": self.scope_revision}
+
+    def store_scope(self, scope):
+        revision = self.scope_revision + 1
+        tmp = self.preference.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"scope": scope, "revision": revision}))
+        tmp.replace(self.preference)
+        self.scope, self.scope_revision = scope, revision
+
+    def stop(self):
+        # Called with the browser lock held, so no Gecko operation is running.
+        self.stopping = True
+        Path(self.server_address).unlink(missing_ok=True)
+
+    def create(self, page, key):
+        page.handle = open_tab(self.browser, key[:2], page.scope)
+        page.tab = Tab(self.browser, self.encoder)
+
+    def destroy(self, page):
+        if page.handle:
+            select(self.browser, page.handle)
+            self.browser.driver("WebDriver:CloseWindow")
+            select(self.browser, self.start)
 
     def bind(self, key, client):
         with self.lock:
@@ -124,20 +175,30 @@ class Home(socketserver.ThreadingUnixStreamServer):
                 page.client = None
                 page.forget_pixels()
 
+    def firefox_stopped(self):
+        if not self.failed:
+            self.failed = True
+            # shutdown() waits for the server loop, which may be our caller.
+            threading.Thread(target=self.shutdown, daemon=True).start()
+
     def service_actions(self):
         # One shared encoder and scratch file. Do not select or wake hidden
         # tabs to trim them, and do not hold up accepts during a navigation.
         if not self.lock.acquire(False):
             return
         try:
+            # A quiet worker may see only health checks for hours. Detect
+            # shutdown without waiting for a driver command to encounter EOF.
+            if not self.browser.running():
+                self.firefox_stopped()
+                return
             now = time.monotonic()
             if self.scratch_at and now - self.scratch_at > 1:
                 (self.browser.scratch / "frame.bgra").unlink(missing_ok=True)
                 self.encoder.release()
                 self.scratch_at = None
-            for page in self.pages.values():
-                if page.used and now - page.used > 8:
-                    page.forget_pixels()
+            for page in list(self.pages.values()):
+                page.trim(now)
         finally:
             self.lock.release()
 
@@ -169,27 +230,30 @@ class Home(socketserver.ThreadingUnixStreamServer):
     def dispatch(self, page, key, q):
         op = q["op"]
         if op == "profile":
-            if q["scope"] not in ("thread", "shared"):
+            if q["scope"] not in SCOPES:
                 raise ValueError()
-            tmp = self.preference.with_suffix(".tmp")
-            tmp.write_text(q["scope"])
-            tmp.replace(self.preference)
-            self.scope = q["scope"]
+            self.store_scope(q["scope"])
             return {}, b""
         if op == "close":
-            if page.handle:
-                select(self.browser, page.handle)
-                self.browser.driver("WebDriver:CloseWindow")
-                select(self.browser, self.start)
+            self.destroy(page)
             del self.pages[key]
             return {"closed": True}, b""
+        return self.perform(page, key, q)
+
+    def perform(self, page, key, q, *, private_input=False):
+        # One Gecko command for one page. The caller holds the browser lock.
+        op = q["op"]
         if op not in ("inspect", "snapshot"):
             metadata_only = q.get("metadataOnly") is True
             viewport_only = q.get("viewportOnly") is True
             q = command(q)
+            if private_input:
+                q["privateInput"] = True
+            elif op == "insert":
+                return {"refused": "protected"}, b""
             if viewport_only and op in ("attach", "sync"):
                 q["viewportOnly"] = True
-            if metadata_only and op in ("go", "point", "key", "sync"):
+            if metadata_only and op not in ("attach", "strip"):
                 q["metadataOnly"] = True
         if op == "sample":
             raise ValueError()
@@ -202,8 +266,7 @@ class Home(socketserver.ThreadingUnixStreamServer):
                 return {"empty": True}, b""
             if op != "go":
                 return {"refused": "expired"}, b""
-            page.handle = open_tab(self.browser, key[:2], page.scope)
-            page.tab = Tab(self.browser, self.encoder)
+            self.create(page, key)
         else:
             select(self.browser, page.handle)
         if op == "go":
@@ -254,36 +317,43 @@ class Client(socketserver.StreamRequestHandler):
 
 
 @contextlib.contextmanager
-def serve(state, binary):
+def serve(state, binary, *, service=False):
     state = state.absolute()
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     if state.is_symlink() or state.stat().st_uid != os.getuid() or state.stat().st_mode & 0o077:
         raise PermissionError("use a dedicated owner-only state directory")
+    server = Home
+    if service:
+        from .service import Service as server
     with (state / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with firefox(binary, state=state) as browser, Home(state, browser) as home:
+        with firefox(binary, state=state) as browser, server(state, browser) as home:
             try:
                 yield home
             finally:
                 with home.lock:
-                    home.stopping = True
-                    Path(home.server_address).unlink(missing_ok=True)
+                    home.stop()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--firefox", default="firefox")
     parser.add_argument("--state", required=True, type=Path)
+    parser.add_argument(
+        "--service", action="store_true", help="serve one Browser broker for every tab"
+    )
     args = parser.parse_args()
 
     def stop(*_):
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, stop)
-    with serve(args.state, args.firefox) as server:
+    with serve(args.state, args.firefox, service=args.service) as server:
         print("Gecko ready", flush=True)
         with contextlib.suppress(KeyboardInterrupt):
             server.serve_forever()
+    if server.failed:
+        sys.exit("Firefox stopped")
 
 
 if __name__ == "__main__":

@@ -30,7 +30,7 @@ python3 -m remote_tabs.viewer -- python3 -m remote_tabs.host --firefox /opt/fire
 
 Open [localhost:57119](http://localhost:57119/) in a regular tab. It starts with a Polish Wikipedia article. You can also start on [Onet](http://localhost:57119/#onet), [MDN](http://localhost:57119/#mdn) or the [offline fixture](http://localhost:57119/#sample). The footer shows the remote browser version and platform. Use `--port` and `--idle` before `--` to change the viewer port and session idle timeout in seconds. Stop the viewer with Ctrl+C.
 
-## Dedicated Firefox for thread tabs
+## Local per-tab socket
 
 After `make`, start one Linux host for one user. Choose a new state directory on a trusted machine. The command creates it with mode `0700` and takes an exclusive lock.
 
@@ -38,11 +38,38 @@ After `make`, start one Linux host for one user. Choose a new state directory on
 python3 -m remote_tabs.home --state "$HOME/.local/state/remote-tabs" --firefox /opt/firefox/firefox
 ```
 
-Use a Seszat build with the Gecko adapter and set `SESZAT_GECKO_SOCKET` to the absolute path of `gecko.sock` inside that directory. For a Nostreka build with the embedded viewer, set `REMOTE_TABS_VIEWER` to the absolute path of `remote_tabs/static` at build time. The viewer runs in a sandboxed iframe and exchanges commands and lossless patches over a `MessagePort`. These options require matching application builds. For a separate work host, use the Connect configuration in Nostreka’s operator guide (`connect/OWNER.md`). Run this service beside the Tet home. Only Tet needs access to `gecko.sock`. The Seszat broker on the other machine uses its own private relay socket.
+This interface is for a trusted local broker that opens one connection per tab. Older Seszat builds can use it via `SESZAT_GECKO_SOCKET`. For personal hosts connected through Fleet, use the [Browser service](#browser-service) below. Nostreka packages the embedded viewer from a pinned Remote Tabs revision. It runs in a sandboxed iframe and exchanges commands and lossless patches over a `MessagePort`.
 
 The socket (`0600`) trusts the broker to authenticate callers, enforce control and bind the environment, thread and tab. Keep it private to the broker. Never mount it in a workspace or expose it to agents, other users or the network. The agent can inspect text and controls without rendering an image. An explicit screenshot still captures the full viewport.
 
 By default each environment and thread pair gets a Firefox container. The owner can choose shared site storage for new tabs across threads. Changing this preference leaves open tabs in their original containers. The profile, persistent site data and preference survive a clean restart. Live documents, drafts and history survive a viewer disconnect while Firefox keeps running. After a short interruption the embedded viewer reconnects to the existing tab. It never replays input or navigation. Restarting Firefox does not reopen those tabs. Stop the host with Ctrl+C.
+
+## Browser service
+
+Nostreka AI can install this worker, its codecs and a verified Mozilla build with `nostreka-ai setup --role browser`. Use a separate installation and OS account per person. The desktop and each personal Seszat host reach the Browser service independently through Connect. The following command is for testing the worker with a local broker.
+
+Add `--service` to serve one trusted Browser broker instead of per-tab connections. The broker authenticates peers, binds runs and fans out to viewers. The worker owns the live tab catalog, controllers, run fencing and a ledger of operation outcomes. All of them live in the worker process beside the Firefox handles, so a broker restart loses none of them. A restarted worker reports a new `worker` ID, and every earlier tab is gone. The state directory holds `.lock`, `gecko.sock`, the Firefox `profile` and `new-tabs`, which stores the default scope and its revision as JSON.
+
+```sh
+python3 -m remote_tabs.home --state "$HOME/.local/state/remote-tabs" --firefox /opt/firefox/firefox --service
+```
+
+Each request is one JSON line. Each gets exactly one reply frame: a big-endian `u32` with the length of the rest, a `u32` JSON length, the JSON with the request `id`, then any image data. Replies can arrive out of order. Firefox runs one operation at a time in request order. The first line selects the connection.
+
+- `{"op":"maintenance","action":"status|drain|release|shutdown","tabSet":"…"}` gets one reply `{liveTabs, pendingOpens, tabSet, draining}` and then the connection closes. `tabSet` is a digest of the live tab IDs. `drain` stops new opens only if no open is pending and either the worker is idle or `tabSet` still matches. Existing tabs keep working. `shutdown` replies, then quits Firefox cleanly.
+- `{"id":0,"op":"hello","protocol":1,"role":"broker"}` replaces the previous broker. That connection closes, its queued work is refused and every run binding ends. The reply follows any operation still running in Gecko. It includes `worker`, `lastId`, `settings`, `admission` and the `catalog`.
+
+After `hello`, every broker request `id` must be an integer greater than `lastId`, or it is refused as `sequence`. An optional `ref` names the originating request, and a repeated `ref` is refused as `duplicate` with the recorded outcome. The ledger holds the last 16,384 changes and never stores input or page content. Tab operations name a caller in `as`: `{"role":"executor","peer","environment","thread","generation"}` or `{"role":"owner","peer"}`.
+
+- `run {peer, environment, thread, run}` returns a fresh execution `generation`. `run: null` ends it, and `disconnect {peer}` ends all of that peer's runs. Their queued work is refused. The reply follows the operation already in Gecko.
+- `open {as, url}` reserves a UUID tab and freezes its storage partition before navigation. A tab opened without `url` stays blank until a `go`. Executors only.
+- `command {tab, as, generation, command}` runs one Gecko command from the protocol above, or `inspect` or `snapshot`. `inspect`, `snapshot`, `attach`, `sync` without `scroll` and `strip` without `follow` are reads. Any owner device and the executor of the tab's thread may read, but only the owner device holding a private tab can see it. Every other command needs the current controller `generation`, from the current controller.
+- `control {tab, as, controller, private, generation}` lets any owner device take over, optionally in private. Private control persists across disconnects and takeovers by other owner devices. Only the current holder can end it by handing the tab back. The change applies at once. The reply follows the operation already in Gecko. A late reply reports the operation's outcome without returning its pixels or field data.
+- A viewer with a masking editor sets `loginEditor: "codepoints"` on each Gecko command. Only the private holder can use `insert {rev, id, length, start, end, text, paste}`. A masked field uses one bullet per Unicode code point. Firefox checks the focused field and its current length, then converts the offsets to UTF-16 for the native editor. The viewer sends a change with selection offsets, or the text from one paste. Focus replies expose length and selection without the field value. A segmented code can advance to an adjacent empty code box if the site moves focus there. Input is never retried after a disconnect.
+- `close {tab, as, generation}` is open to any owner device. An executor can close only while it controls the tab.
+- `settings {scope, revision}` is owner-only and conditional on the revision. `catalog` and `outcome {of | ref}` complete the set.
+
+A tab record holds its `tab`, host `peer`, `environment`, `thread`, storage `partition`, `controller`, `owner`, `private`, `generation`, `state`, `origin`, `title` and catalog `version`. It never holds a path or query. Refusals name the reason: `revoked`, `controller`, `private`, `stale`, `expired`, `empty`, `busy`, `updating`, `sequence`, `duplicate`, `request`, or a Gecko check. Changes also report `outcome`: `done`, `refused` or `unknown`. An unknown outcome means Firefox may have acted, and the worker never retries it.
 
 ## Open a standalone viewer in a thread
 
@@ -93,6 +120,8 @@ The standalone viewer binds to IPv4 loopback and checks Host and Origin. Its dis
 
 Use an isolated, trusted host. The browser has its own profile and a filtering proxy for public HTTPS destinations on port 443. These controls do not replace OS isolation or a network policy. Marionette runs with privileged system access inside Firefox. Never point it at a personal profile or expose the viewer or control channel to a network.
 
-The standalone host and viewer were tested on Mozilla’s stock Firefox 153.9.0 ESR, 162.0.1 and 163.0b6 binaries. The dedicated host was tested with Firefox 162.0.1 on Linux. No engine patches or browser binaries are included. Use an up-to-date release and run the tests on upgrades because the privileged Gecko interfaces can change.
+The standalone host and viewer were tested on Mozilla’s stock Firefox 153.9.0 ESR, 162.0.1 and 163.0b6 binaries. The dedicated host was tested with Firefox 162.0.1 and 162.0.2 on Linux. No engine patches or browser binaries are included. Use an up-to-date release and run the tests on upgrades because the privileged Gecko interfaces can change.
 
-The prototype targets reading, links and ordinary text, search, URL, telephone and multiline fields. Password, one-time code and file inputs are excluded. The profile setting controls storage only. A complete sign-in flow has not been verified. Embedded documents, complex rich-text editors, native dialogs, video, audio and passkeys are outside this version. Search covers up to 500 matches in the main document flow. Sticky surfaces and hover predictions can briefly lag on highly dynamic layouts. A fast jump beyond prefetched content still needs a network round trip.
+Only the Browser service with private control enables password and one-time-code fields. The standalone demo and per-tab socket leave them disabled. Private control hides the page from agents and other viewers. Trust the remote Firefox host and the site with anything you enter. Tabs that share storage can still share a sign-in. Check what is visible before handing the page back, especially if a site displays a code or reveals a password.
+
+The viewer supports ordinary text, search, URL, telephone, email and multiline fields. File pickers, embedded documents, complex rich-text editors, native dialogs, video, audio and access to your device’s passkeys are outside this version. Search covers up to 500 matches in the main document flow. Sticky surfaces and hover predictions can briefly lag on highly dynamic layouts. A fast jump beyond prefetched content still needs a network round trip.

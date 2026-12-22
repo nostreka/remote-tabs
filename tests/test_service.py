@@ -1,0 +1,499 @@
+# SPDX-License-Identifier: MPL-2.0
+"""Browser service lifecycle against a scripted Gecko: control, run fencing and recovery."""
+
+import contextlib
+import json
+import socket
+import tempfile
+import threading
+import unittest
+import uuid
+from pathlib import Path
+from unittest.mock import patch
+
+from remote_tabs import home, protocol
+from remote_tabs.browser import BrowserError
+from remote_tabs.service import Service, reads
+
+POINT = dict(op="point", rev=1, x=20, v=15, y=0, frame=0, id=1)
+KEY = dict(op="key", key="Enter", rev=1, id=1, frame=0)
+
+
+class Browser:
+    version, platform = "test", "test"
+
+    def __init__(self, scratch):
+        self.scratch = scratch
+
+    def running(self):
+        return True
+
+    def chrome(self, script, *args):
+        pass
+
+    def switch(self, name):
+        pass
+
+    def driver(self, cmd, **params):
+        return ["start"]
+
+
+class Encoder:
+    jxl = False
+
+    def __init__(self, *_):
+        pass
+
+    def release(self):
+        pass
+
+
+class Document:
+    def __init__(self):
+        self.acted = False
+        self.rev = 1
+
+    def clear(self):
+        pass
+
+
+class Scripted(Service):
+    """Stands in for Gecko. An operation can be held open like a slow navigation."""
+
+    def __init__(self, state):
+        self.calls = []
+        self.containers = []
+        self.hold = {}
+        self.fail = {}
+        self.running = threading.Event()
+        self.terminated = threading.Event()
+        with patch.object(home, "Encoder", Encoder):
+            super().__init__(state, Browser(state))
+
+    def create(self, page, key):
+        self.containers.append(key)
+        page.handle = f"window-{len(self.calls)}"
+        page.tab = Document()
+
+    def perform(self, page, key, q, *, private_input=False):
+        if not page.handle:
+            if q["op"] != "go":
+                return {"refused": "expired"}, b""
+            self.create(page, key)
+        self.calls.append(q["op"])
+        page.tab.acted = False
+        if gate := self.hold.pop(q["op"], None):
+            self.running.set()
+            gate.wait(5)
+        if error := self.fail.pop(q["op"], None):
+            page.tab.acted = q["op"] != "go"
+            raise error
+        page.tab.acted = not reads(q)
+        meta = {"rev": 1, "url": "https://example.org/page?q=1#x", "title": "Fixture"}
+        return meta, b"" if q.get("metadataOnly") else b"pixels"
+
+    def destroy(self, page):
+        self.calls.append("closed")
+
+    def terminate(self):
+        self.terminated.set()
+
+
+class Peer:
+    """A broker connection. Replies arrive out of order and are matched by id."""
+
+    def __init__(self, path):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(5)
+        self.sock.connect(path)
+        self.source = self.sock.makefile("rb")
+        self.replies = {}
+        self.order = []
+        self.eof = False
+        self.ready = threading.Condition()
+        self.last = 0
+
+    def close(self):
+        with contextlib.suppress(OSError):
+            self.sock.shutdown(socket.SHUT_RDWR)
+        self.source.close()
+        self.sock.close()
+
+    def write(self, value):
+        self.sock.sendall(protocol.json_bytes(value) + b"\n")
+
+    def read(self):
+        packet = protocol.read_reply(self.source)
+        end = 4 + int.from_bytes(packet[:4], "big")
+        return json.loads(packet[4:end]), packet[end:]
+
+    def listen(self):
+        try:
+            while True:
+                meta, data = self.read()
+                with self.ready:
+                    self.replies[meta["id"]] = dict(meta, data=data)
+                    self.order.append(meta["id"])
+                    self.ready.notify_all()
+        except (ConnectionError, OSError):
+            with self.ready:
+                self.eof = True
+                self.ready.notify_all()
+
+    def hello(self, wait=True):
+        self.write(dict(id=0, op="hello", protocol=1, role="broker"))
+        threading.Thread(target=self.listen, daemon=True).start()
+        return self.welcome() if wait else None
+
+    def welcome(self):
+        reply = self.wait(0)
+        self.last = reply["lastId"]
+        return reply
+
+    def send(self, op, **params):
+        self.last += 1
+        self.write(dict(params, id=self.last, op=op))
+        return self.last
+
+    def call(self, op, **params):
+        return self.wait(self.send(op, **params))
+
+    def wait(self, rid):
+        with self.ready:
+            if not self.ready.wait_for(lambda: rid in self.replies or self.eof, 5):
+                raise TimeoutError(rid)
+            return self.replies[rid]
+
+    def pending(self, rid):
+        with self.ready:
+            return rid not in self.replies
+
+    def closed(self):
+        with self.ready:
+            return self.ready.wait_for(lambda: self.eof, 5)
+
+
+class ServiceTest(unittest.TestCase):
+    def setUp(self):
+        self.state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.start()
+
+    def start(self):
+        self.service = Scripted(self.state)
+        threading.Thread(target=self.service.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(self.service.server_close)
+        self.addCleanup(self.service.shutdown)
+        self.addCleanup(self.stop, self.service)
+
+    def stop(self, service):
+        with service.lock:
+            service.stop()
+
+    def peer(self):
+        peer = Peer(self.service.server_address)
+        self.addCleanup(peer.close)
+        return peer
+
+    def maintain(self, action, **params):
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(5)
+            sock.connect(self.service.server_address)
+            sock.sendall(protocol.json_bytes(dict(params, op="maintenance", action=action)) + b"\n")
+            with sock.makefile("rb") as source:
+                packet = protocol.read_reply(source)
+                self.assertEqual(source.read(), b"")
+        return json.loads(packet[4:])
+
+    def agent(self, peer, thread="t1", host="host"):
+        generation = peer.call("run", peer=host, environment="env", thread=thread, run="r")[
+            "generation"
+        ]
+        return {
+            "role": "executor",
+            "peer": host,
+            "environment": "env",
+            "thread": thread,
+            "generation": generation,
+        }
+
+    def open(self, peer, agent, **params):
+        reply = peer.call("open", url="https://example.org/", **{"as": agent}, **params)
+        self.assertEqual(reply["outcome"], "done", reply)
+        return reply["tab"]
+
+    def act(self, peer, who, tab, generation, cmd=POINT, **params):
+        return peer.send(
+            "command", tab=tab, generation=generation, command=cmd, **{"as": who}, **params
+        )
+
+    def test_takeover(self):
+        """A takeover must stop queued agent input at once and be acknowledged only after Gecko finishes the input it is running."""
+        peer = self.peer()
+        peer.hello()
+        agent = self.agent(peer)
+        owner = {"role": "owner", "peer": "phone"}
+        opened = peer.call("open", url="https://example.org/", **{"as": agent})
+        tab = opened["tab"]
+        self.assertEqual(
+            {k: opened["record"][k] for k in ("controller", "generation", "state", "origin")},
+            dict(controller="executor", generation=1, state="live", origin="https://example.org"),
+        )
+        self.assertNotIn("/page", json.dumps(opened["record"]))
+        gate = self.service.hold["point"] = threading.Event()
+        running = self.act(peer, agent, tab, 1)
+        self.assertTrue(self.service.running.wait(5))
+        queued = self.act(peer, agent, tab, 1, KEY)
+        take = peer.send("control", tab=tab, controller="owner", **{"as": owner})
+        refused = peer.wait(queued)
+        self.assertEqual((refused["refused"], refused["outcome"]), ("controller", "refused"))
+        self.assertTrue(peer.pending(take))
+        gate.set()
+        # Report that the click ran, but discard its late image and field details.
+        completed = peer.wait(running)
+        self.assertEqual(completed["outcome"], "done")
+        self.assertEqual((completed["refused"], completed["data"]), ("controller", b""))
+        self.assertNotIn("url", completed)
+        record = peer.wait(take)["record"]
+        self.assertEqual(
+            (record["controller"], record["owner"], record["generation"]), ("owner", "phone", 2)
+        )
+        self.assertLess(peer.order.index(running), peer.order.index(take))
+        self.assertEqual(self.service.calls, ["go", "point"])
+
+        self.assertEqual(peer.wait(self.act(peer, agent, tab, 2))["refused"], "controller")
+        self.assertNotIn("refused", peer.wait(self.act(peer, agent, tab, None, {"op": "inspect"})))
+        watcher = {"role": "owner", "peer": "laptop"}
+        self.assertEqual(peer.wait(self.act(peer, watcher, tab, 2))["refused"], "controller")
+        self.assertEqual(peer.wait(self.act(peer, owner, tab, 2))["outcome"], "done")
+        self.assertNotIn(
+            "refused", peer.wait(self.act(peer, watcher, tab, None, {"op": "inspect"}))
+        )
+
+        # Private: only the holding device sees the page and can hand it back.
+        peer.call("control", tab=tab, controller="owner", private=True, **{"as": owner})
+        inspect = {"op": "inspect"}
+        for who in (agent, watcher):
+            self.assertEqual(
+                peer.wait(self.act(peer, who, tab, None, inspect))["refused"], "private"
+            )
+        handback = dict(tab=tab, controller="executor")
+        self.assertEqual(
+            peer.call("control", **handback, **{"as": watcher})["refused"], "controller"
+        )
+        taken = peer.call("control", tab=tab, controller="owner", **{"as": watcher})
+        self.assertTrue(taken["record"]["private"])
+        self.assertEqual((taken["record"]["owner"], taken["record"]["generation"]), ("laptop", 4))
+        self.assertEqual(peer.wait(self.act(peer, owner, tab, None, inspect))["refused"], "private")
+        self.assertEqual(peer.call("control", **handback, **{"as": owner})["refused"], "controller")
+        stale = peer.call("control", **handback, generation=3, **{"as": watcher})
+        self.assertEqual((stale["refused"], stale["record"]["generation"]), ("controller", 4))
+        back = peer.call("control", **handback, generation=4, **{"as": watcher})
+        self.assertEqual((back["record"]["private"], back["record"]["generation"]), (False, 5))
+        self.assertEqual(peer.wait(self.act(peer, agent, tab, 5))["outcome"], "done")
+
+        # Any owner device can still close a private page from a current view.
+        peer.call("control", tab=tab, controller="owner", private=True, **{"as": owner})
+        self.assertEqual(
+            peer.call("close", tab=tab, generation=5, **{"as": watcher})["refused"], "controller"
+        )
+        self.assertTrue(peer.call("close", tab=tab, generation=6, **{"as": watcher})["closed"])
+
+    def test_run_fencing(self):
+        """A replaced or ended run must lose queued work and stale handles, while the thread keeps its tab."""
+        peer = self.peer()
+        peer.hello()
+        old = self.agent(peer)
+        tab = self.open(peer, old)
+        gate = self.service.hold["point"] = threading.Event()
+        running = self.act(peer, old, tab, 1)
+        self.assertTrue(self.service.running.wait(5))
+        queued = self.act(peer, old, tab, 1, KEY)
+        rebind = peer.send("run", peer="host", environment="env", thread="t1", run="r2")
+        self.assertEqual(peer.wait(queued)["refused"], "revoked")
+        self.assertTrue(peer.pending(rebind))
+        gate.set()
+        generation = peer.wait(rebind)["generation"]
+        self.assertEqual(peer.wait(running)["outcome"], "done")
+        self.assertLess(peer.order.index(running), peer.order.index(rebind))
+        self.assertLess(peer.order.index(queued), peer.order.index(rebind))
+        self.assertGreater(generation, old["generation"])
+        self.assertEqual(peer.wait(self.act(peer, old, tab, 1))["refused"], "revoked")
+        current = dict(old, generation=generation)
+        self.assertEqual(peer.wait(self.act(peer, current, tab, 1))["outcome"], "done")
+
+        # Overlapping thread IDs on another host or thread grant nothing.
+        for other in (self.agent(peer, "t2"), self.agent(peer, "t1", "other-host")):
+            self.assertEqual(peer.wait(self.act(peer, other, tab, 1))["refused"], "expired")
+            self.assertNotIn(
+                "record", peer.wait(self.act(peer, other, tab, None, {"op": "inspect"}))
+            )
+        peer.call("disconnect", peer="host")
+        self.assertEqual(peer.wait(self.act(peer, current, tab, 1))["refused"], "revoked")
+        ended = self.agent(peer)
+        peer.call("run", peer="host", environment="env", thread="t1", run=None)
+        self.assertEqual(
+            peer.call("open", url="https://example.org/", **{"as": ended})["refused"], "revoked"
+        )
+        self.assertEqual(self.service.calls, ["go", "point", "point"])
+
+    def test_broker_restart(self):
+        """A new broker must fence the old one yet keep pages, controllers and acknowledged outcomes, without replaying input."""
+        old = self.peer()
+        old.hello()
+        agent = self.agent(old)
+        owner = {"role": "owner", "peer": "phone"}
+        tab = self.open(old, agent)
+        old.call("control", tab=tab, controller="owner", **{"as": owner})
+        done = self.act(old, owner, tab, 2, ref="phone:1")
+        self.assertEqual(old.wait(done)["outcome"], "done")
+        gate = self.service.hold["key"] = threading.Event()
+        running = self.act(old, owner, tab, 2, KEY, ref="phone:2")
+        self.assertTrue(self.service.running.wait(5))
+        queued = self.act(old, owner, tab, 2, ref="phone:3")
+
+        new = self.peer()
+        new.hello(wait=False)
+        self.assertTrue(old.closed())
+        self.assertTrue(new.pending(0))
+        gate.set()
+        hello = new.welcome()
+        self.assertEqual(hello["lastId"], queued)
+        self.assertEqual(hello["admission"], "open")
+        (record,) = hello["catalog"]["tabs"]
+        self.assertEqual(
+            {k: record[k] for k in ("tab", "controller", "owner", "generation", "title", "origin")},
+            dict(
+                tab=tab,
+                controller="owner",
+                owner="phone",
+                generation=2,
+                title="Fixture",
+                origin="https://example.org",
+            ),
+        )
+        outcomes = [new.call("outcome", of=rid)["outcome"] for rid in (done, running, queued)]
+        self.assertEqual([o["disposition"] for o in outcomes], ["done", "done", "refused"])
+        self.assertEqual(outcomes[2]["reason"], "revoked")
+        self.assertEqual(new.call("outcome", ref="phone:2")["outcome"]["id"], running)
+        self.assertEqual(new.call("outcome", of=10**6)["outcome"]["disposition"], "absent")
+
+        # A replayed request is rejected by id and by reference, and never reaches Gecko.
+        new.write(
+            dict(id=done, op="command", tab=tab, generation=2, command=POINT, **{"as": owner})
+        )
+        self.assertEqual(new.wait(done)["refused"], "sequence")
+        duplicate = new.wait(self.act(new, owner, tab, 2, ref="phone:1"))
+        self.assertEqual(
+            (duplicate["refused"], duplicate["outcome"]["disposition"]), ("duplicate", "done")
+        )
+        self.assertEqual(
+            new.wait(self.act(new, agent, tab, None, {"op": "inspect"}))["refused"], "revoked"
+        )
+        self.assertEqual(new.wait(self.act(new, owner, tab, 2))["outcome"], "done")
+        self.assertEqual(self.service.calls, ["go", "point", "key", "point"])
+
+        # A stale owner view cannot close the page; a closed tab stays closed.
+        self.assertEqual(
+            new.call("close", tab=tab, generation=1, **{"as": owner})["refused"], "controller"
+        )
+        self.assertEqual(
+            new.call("close", tab=tab, generation=2, **{"as": owner})["outcome"], "done"
+        )
+        self.assertEqual(new.call("catalog")["catalog"]["tabs"], [])
+        self.assertEqual(new.wait(self.act(new, owner, tab, 2))["refused"], "expired")
+
+    def test_blank_open(self):
+        """A tab opened without an address must stay blank until an explicit navigation creates it in its host's container."""
+        peer = self.peer()
+        peer.hello()
+        agent = self.agent(peer)
+        blank = peer.call("open", **{"as": agent})
+        tab = blank["tab"]
+        self.assertTrue(blank["empty"])
+        self.assertEqual(str(uuid.UUID(tab)), tab)
+        self.assertEqual((blank["record"]["state"], blank["outcome"]), ("live", "done"))
+        self.assertEqual(peer.wait(self.act(peer, agent, tab, 1))["refused"], "empty")
+        go = dict(op="go", url="https://example.org/", metadataOnly=True)
+        self.assertEqual(
+            peer.wait(self.act(peer, agent, tab, 1, go))["record"]["origin"], "https://example.org"
+        )
+        self.assertEqual(self.service.containers, [("host", "env", "t1")])
+        self.assertEqual(self.service.calls, ["go"])
+
+    def test_uncertain_input(self):
+        """An input interrupted inside Gecko must be reported as unknown, never retried, and a lost window must expire its tab."""
+        peer = self.peer()
+        peer.hello()
+        agent = self.agent(peer)
+        tab = self.open(peer, agent)
+        self.service.fail["point"] = BrowserError("changed")
+        reply = peer.wait(self.act(peer, agent, tab, 1, ref="seszat:1"))
+        self.assertEqual((reply["refused"], reply["outcome"]), ("changed", "unknown"))
+        self.assertEqual(peer.call("outcome", ref="seszat:1")["outcome"]["disposition"], "unknown")
+        self.assertEqual(self.service.calls.count("point"), 1)
+        self.service.fail["key"] = BrowserError("no such window")
+        self.assertEqual(peer.wait(self.act(peer, agent, tab, 1, KEY))["refused"], "expired")
+        self.assertEqual(peer.call("catalog")["catalog"]["tabs"], [])
+
+    def test_maintenance(self):
+        """An update hold must be atomic with opens, bound to the displayed tabs, and leave the broker connected."""
+        idle = self.maintain("status")
+        self.assertEqual(
+            {k: idle[k] for k in ("liveTabs", "pendingOpens", "draining")},
+            dict(liveTabs=0, pendingOpens=0, draining=False),
+        )
+        peer = self.peer()
+        peer.hello()
+        agent = self.agent(peer)
+        tab = self.open(peer, agent)
+        status = self.maintain("status", id=7)
+        self.assertEqual((status["id"], status["liveTabs"]), (7, 1))
+        self.assertNotEqual(status["tabSet"], idle["tabSet"])
+        self.assertFalse(self.maintain("drain")["draining"])
+        self.assertFalse(self.maintain("drain", tabSet=idle["tabSet"])["draining"])
+        self.assertTrue(self.maintain("drain", tabSet=status["tabSet"])["draining"])
+        self.assertEqual(
+            peer.call("open", url="https://example.org/", **{"as": agent})["refused"], "updating"
+        )
+        self.assertEqual(peer.wait(self.act(peer, agent, tab, 1))["outcome"], "done")
+        self.assertFalse(self.maintain("release")["draining"])
+
+        gate = self.service.hold["go"] = threading.Event()
+        opening = peer.send("open", url="https://example.org/", **{"as": agent})
+        self.assertTrue(self.service.running.wait(5))
+        busy = self.maintain("drain", tabSet=status["tabSet"])
+        self.assertEqual((busy["pendingOpens"], busy["draining"]), (1, False))
+        gate.set()
+        self.assertEqual(peer.wait(opening)["record"]["state"], "live")
+        self.assertEqual(self.maintain("nonsense")["refused"], "request")
+        self.assertFalse(self.service.terminated.is_set())
+        self.assertEqual(self.maintain("shutdown")["liveTabs"], 2)
+        self.assertTrue(self.service.terminated.wait(5))
+
+    def test_settings(self):
+        """A stale profile edit must not overwrite a newer choice, and open tabs keep their storage partition."""
+        self.stop(self.service)
+        self.service.shutdown()
+        self.service.server_close()
+        (self.state / "new-tabs").write_text("shared")
+        self.start()
+        peer = self.peer()
+        self.assertEqual(peer.hello()["settings"], {"scope": "shared", "revision": 0})
+        agent = self.agent(peer)
+        owner = {"role": "owner", "peer": "phone"}
+        first = self.open(peer, agent)
+        changed = peer.call("settings", scope="thread", revision=0, **{"as": owner})
+        self.assertEqual(changed["settings"], {"scope": "thread", "revision": 1})
+        stale = peer.call("settings", scope="shared", revision=0, **{"as": owner})
+        self.assertEqual((stale["refused"], stale["settings"]["scope"]), ("stale", "thread"))
+        self.assertEqual(
+            peer.call("settings", scope="shared", revision=1, **{"as": agent})["refused"], "request"
+        )
+        second = self.open(peer, agent)
+        partitions = {r["tab"]: r["partition"] for r in peer.call("catalog")["catalog"]["tabs"]}
+        self.assertEqual(partitions, {first: "shared", second: "thread"})
+        self.assertEqual(home.load_settings(self.state / "new-tabs"), ("thread", 1))
+
+
+if __name__ == "__main__":
+    unittest.main()

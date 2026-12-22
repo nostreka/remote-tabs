@@ -32,6 +32,10 @@ if (!this.state || this.state.doc !== document) {
   this.state = { doc: document, serial: 0, ids: new WeakMap(), strips: new Map(), loads: 0 }
 }
 const store = this.state
+// Scoped to a single worker dispatch. The same document can be handed back
+// while the editor is still focused, or viewed from a different device.
+let privateInput = false
+const loginFields = new WeakMap()
 function identity(el) {
   if (!el) return 0
   let entry = store.ids.get(el)
@@ -51,13 +55,27 @@ function identity(el) {
 function control(el) {
   return el?.localName === 'label' && el.control ? el.control : el
 }
+function loginKind(el) {
+  if (el?.localName !== 'input') return null
+  const known = loginFields.get(el)
+  if (known) return known
+  const hint = el.getAttribute('autocomplete') || ''
+  const kind = /one-time-code/i.test(hint)
+    ? 'otp'
+    : el.type === 'password' || /password/i.test(hint)
+      ? 'password'
+      : null
+  // Keep the protection if the site toggles "show password".
+  if (kind) loginFields.set(el, kind)
+  return kind
+}
 function protectedField(element) {
   const el = control(element)
-  return (
-    el &&
-    (el.matches('input[type="file" i],input[type="password" i],iframe,embed,object') ||
-      /password|one-time-code|cc-|webauthn/i.test(el.getAttribute('autocomplete') || ''))
-  )
+  if (!el) return false
+  const hint = el.getAttribute('autocomplete') || ''
+  if (el.matches('input[type="file" i],iframe,embed,object') || /cc-/i.test(hint)) return true
+  if (el.localName !== 'input') return /password|one-time-code|webauthn/i.test(hint)
+  return !privateInput && (loginKind(el) || /webauthn/i.test(hint))
 }
 function editable(el) {
   return (
@@ -66,7 +84,9 @@ function editable(el) {
     !el.readOnly &&
     !protectedField(el) &&
     (el.localName === 'textarea' ||
-      (el.localName === 'input' && ['search', 'text', 'url', 'tel'].includes(el.type)))
+      (el.localName === 'input' &&
+        (['search', 'text', 'url', 'tel', 'email'].includes(el.type) ||
+          (privateInput && (el.type === 'password' || (el.type === 'number' && loginKind(el)))))))
   )
 }
 function multiline(el) {
@@ -133,9 +153,20 @@ function activeElement() {
   return el
 }
 
+// Email and number inputs have a native text editor, but no Web selection API.
+function selectRange(el, start, end) {
+  if (el.selectionStart !== null) el.setSelectionRange(start, end)
+  else if (!el.value.length) el.select()
+  else {
+    const text = el.editor.rootElement.firstChild
+    el.editor.selection.setBaseAndExtent(text, start, text, end)
+  }
+}
+
 function field(bind) {
   const el = activeElement()
   if (!editable(el) || el.value.length > 16000) return null
+  const login = loginKind(el)
   const previous = store.editing
   // A search form may replace its focused input when autocomplete loads.
   // Match its submission target and field, not just its screen position.
@@ -148,6 +179,7 @@ function field(bind) {
   if (
     !bind &&
     previous &&
+    !login &&
     previous.el !== el &&
     (!store.thread || (search && search === previous.search && !previous.el.isConnected)) &&
     (!previous.el.isConnected || !previous.el.getClientRects().length) &&
@@ -160,15 +192,19 @@ function field(bind) {
     store.ids.get(el).id = previous.id
   }
   const id = identity(el)
-  store.editing = { el, id, type: el.type, box, value: el.value, search }
+  store.editing = { el, id, type: el.type, box, value: login ? undefined : el.value, search }
   const style = getComputedStyle(el)
+  const selection = el.selectionStart === null ? el.editor.selection : null
+  // Private editors know only the number of bullets. Convert DOM offsets
+  // here so the viewer never needs the value or the positions of surrogates.
+  const offset = n => login ? [...el.value.slice(0, n)].length : n
   const focus = {
     id,
     box,
     multi: multiline(el),
-    value: el.value,
-    start: el.selectionStart,
-    end: el.selectionEnd,
+    ...(login ? { login, length: [...el.value].length } : { value: el.value }),
+    start: offset(el.selectionStart ?? Math.min(selection.anchorOffset, selection.focusOffset)),
+    end: offset(el.selectionEnd ?? Math.max(selection.anchorOffset, selection.focusOffset)),
     font: parseFloat(style.fontSize),
     pad: parseFloat(style.paddingLeft),
     limit: el.maxLength < 0 ? 16000 : Math.min(el.maxLength, 16000),
@@ -197,7 +233,7 @@ function field(bind) {
 
 function edit(q) {
   const focus = field(false)
-  if (focus?.id !== q.id || q.value.length > focus.limit) return false
+  if (focus?.id !== q.id || focus.login || q.value.length > focus.limit) return false
   const { el } = store.editing
   const before = el.value,
     after = q.value
@@ -210,37 +246,75 @@ function edit(q) {
     // Selection offsets use UTF-16. Never split a surrogate pair.
     if (i && /[\uD800-\uDBFF]/.test(before[i - 1])) i--
     if (n && /[\uDC00-\uDFFF]/.test(before[before.length - n])) n--
-    el.setSelectionRange(i, before.length - n)
+    selectRange(el, i, before.length - n)
     const insert = after.slice(i, after.length - n)
     document.execCommand(insert ? 'insertText' : 'delete', false, insert)
   }
   if (el.value !== after || !el.isConnected) return false
   store.editing.value = after
-  el.setSelectionRange(q.start, q.end)
+  selectRange(el, q.start, q.end)
   return true
+}
+
+function pasteText(el, value) {
+  const data = Cc['@mozilla.org/widget/transferable;1'].createInstance(Ci.nsITransferable)
+  data.init(null)
+  data.addDataFlavor('text/plain')
+  const text = Cc['@mozilla.org/supports-string;1'].createInstance(Ci.nsISupportsString)
+  text.data = value
+  data.setTransferData('text/plain', text)
+  // Target this editor directly. The host's system clipboard is never read or changed.
+  el.editor.pasteTransferable(data)
 }
 
 function paste(q) {
   const focus = field(false)
   if (
     focus?.id !== q.id ||
+    focus.login ||
     focus.value !== q.value ||
     q.value.length - (q.end - q.start) + q.text.length > focus.limit
   )
     return { refused: 'focus' }
   const { el } = store.editing
-  const data = Cc['@mozilla.org/widget/transferable;1'].createInstance(Ci.nsITransferable)
-  data.init(null)
-  data.addDataFlavor('text/plain')
-  const text = Cc['@mozilla.org/supports-string;1'].createInstance(Ci.nsISupportsString)
-  text.data = q.text
-  data.setTransferData('text/plain', text)
-  el.setSelectionRange(q.start, q.end)
-  // Target this editor directly. The host's system clipboard is never read or changed.
-  el.editor.pasteTransferable(data)
+  selectRange(el, q.start, q.end)
+  pasteText(el, q.text)
   const result = field(false)
-  if (result?.id !== q.id) return { refused: 'focus' }
+  if (result?.id !== q.id || result.login) return { refused: 'focus' }
   return { pasted: true, value: result.value, start: result.start, end: result.end }
+}
+
+function insert(q) {
+  if (!privateInput) return { refused: 'protected' }
+  const focus = field(false)
+  if (focus?.id !== q.id || !focus.login || focus.length !== q.length) return { refused: 'focus' }
+  const { el } = store.editing
+  // Firefox selection and maxlength use UTF-16 code units.
+  const points = [...el.value]
+  const start = points.slice(0, q.start).join('').length
+  const end = start + points.slice(q.start, q.end).join('').length
+  const size = el.value.length - (end - start) + q.text.length
+  // Some one-time-code widgets distribute a single paste across several boxes.
+  if (size > focus.limit && !(q.paste && focus.login === 'otp')) return { refused: 'focus' }
+  // Only follow an automatic jump to the neighbouring code box that was
+  // already present when we typed this digit. Never guess a paste target.
+  let next
+  if (!q.paste && focus.login === 'otp' && focus.limit === 1 && /^\d$/.test(q.text)) {
+    const form = el.form?.elements
+    const after = form ? form[Array.prototype.indexOf.call(form, el) + 1] : el.nextElementSibling
+    if (loginKind(after) === 'otp' && after.maxLength === 1 && !after.value) next = after
+  }
+  selectRange(el, start, end)
+  if (q.paste) pasteText(el, q.text)
+  else if (q.text || q.start !== q.end)
+    document.execCommand(q.text ? 'insertText' : 'delete', false, q.text)
+  // A page may cancel or transform the edit, submit, or move focus. Never
+  // resend it, nor copy a value back into an acknowledgement.
+  const active = activeElement()
+  const changed = active !== el || el.value.length !== size
+  if (next && active === next && !next.value && el.value === q.text)
+    return { inserted: true, changed, focus: field(true) }
+  return { inserted: true, changed }
 }
 
 // Use the browser's keyboard path in the same task as the target check. A
@@ -312,8 +386,9 @@ function hit(x, v) {
   const el = at(x, v)
   const target = action(el)
   const owner = target || el
-  if (!owner || control(owner)?.disabled || protectedField(el) || protectedField(owner))
-    return { blocked: true }
+  if (!owner || control(owner)?.disabled) return { blocked: true }
+  if (protectedField(el) || protectedField(owner))
+    return { blocked: true, login: loginKind(control(owner)) }
   const box = Array.from(owner.getClientRects()).find(
     r => x >= r.left && x < r.right && v >= r.top && v < r.bottom
   )
@@ -326,6 +401,7 @@ function hit(x, v) {
     id: identity(owner),
     box: box ? rect(box) : null,
     field: editable(owner),
+    login: loginKind(owner),
     multi: multiline(owner),
     active: !!target,
     url,
@@ -342,6 +418,7 @@ async function interact(q) {
     return { cleared: dispatchKey('Escape') }
   }
   if (q.op === 'paste') return paste(q)
+  if (q.op === 'insert') return insert(q)
   if (q.op === 'edit') return edit(q) ? { edited: true } : { refused: 'focus' }
   if (q.op === 'key') return key(q)
   if (q.op === 'leave') {
@@ -365,12 +442,20 @@ async function interact(q) {
     node.scrollTo({ top: q.top, behavior: 'instant' })
     return { inner: node.scrollTop }
   }
-  // Hover can open a menu over the original button. Validate the new hit
-  // and dispatch down/up in this same JS task without a second pointer move.
-  store.pointer = { x, v }
-  mouse('mousemove', x, v)
-  if (q.op === 'hover') return { hit: hit(x, v) }
-  await settled()
+  // Hover can open a menu over the original button. A stationary click
+  // can use the frame already scheduled by that move, but never its hit.
+  const last = store.pointer
+  if (q.op === 'hover' || last?.x !== x || last.v !== v || last.y !== q.y || last.id !== q.id) {
+    mouse('mousemove', x, v)
+    store.pointer = { x, v, y: q.y, id: q.id, ready: settled() }
+    if (q.op === 'hover') {
+      const current = hit(x, v)
+      store.pointer.id = current.id
+      return { hit: current }
+    }
+  }
+  await store.pointer.ready
+  // The target check and the button events must run in the same JS task.
   if (q.rev !== revision() || Math.abs(scrollY - q.y) > 0.25) return { refused: 'moved' }
   const current = hit(x, v)
   if (current.blocked) return { refused: 'protected' }
@@ -381,6 +466,7 @@ async function interact(q) {
 }
 
 function run(q) {
+  privateInput = q.privateInput === true
   // A new document can be observed before its parser creates the root.
   root = document.scrollingElement || document.documentElement
   if (!root || (!document.body && document.readyState === 'loading')) return null

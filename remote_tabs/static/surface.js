@@ -441,6 +441,7 @@ export class Surface {
           h,
           field: !!flag,
           multi: flag === 2,
+          login: flag === 3 ? 'password' : flag === 4 ? 'otp' : null,
           pinned: !!panel,
           top: flag,
           max: entry[6],

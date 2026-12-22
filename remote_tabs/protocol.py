@@ -62,6 +62,7 @@ def command(d):
         "key",
         "edit",
         "paste",
+        "insert",
         "wheel",
     ):
         raise ValueError()
@@ -90,7 +91,7 @@ def command(d):
         return q
     if op in ("point", "drag", "range", "wheel", "hover"):
         q.update(x=number("x", WIDTH - 1), v=number("v", HEIGHT - 1))
-    if op in ("point", "wheel", "edit", "paste"):
+    if op in ("point", "wheel", "edit", "paste", "insert"):
         q.update(id=number("id", positive=True))
     if op == "drag" and d.get("word") is True:
         return dict(q, word=True)
@@ -109,6 +110,22 @@ def command(d):
         q.update(frame=number("frame"), strips=ids)
     if op == "sync":
         q.update(scroll=d.get("scroll") is True, force=d.get("force") is True)
+    if op == "insert":
+        # A private editor sends only the change and code point offsets. Never
+        # copy a field's previous value into the command or its reply.
+        n = number("length", 16000)
+        text = d["text"]
+        if (
+            not isinstance(text, str)
+            or "\n" in text
+            or "\r" in text
+            or len(text.encode("utf-16-le")) > 32000
+        ):
+            raise ValueError()
+        start, end = number("start", n), number("end", n)
+        if start > end or n - (end - start) + len(text) > 16000:
+            raise ValueError()
+        q.update(text=text, length=n, start=start, end=end, paste=d.get("paste") is True)
     if op in ("edit", "paste"):
         value = d["value"]
         if not isinstance(value, str):
