@@ -188,7 +188,7 @@ class Browser:
 
 
 @contextlib.contextmanager
-def firefox(binary="firefox", *, state=None):
+def firefox(binary="firefox", *, state=None, downloads=False):
     exe = shutil.which(binary)
     if not exe:
         raise FileNotFoundError("Firefox executable not found")
@@ -197,6 +197,13 @@ def firefox(binary="firefox", *, state=None):
         profile = (state or base) / "profile"
         profile.mkdir(mode=0o700, exist_ok=state is not None)
         prefs = preferences(base, proxy.server_port)
+        if downloads:
+            (base / "downloads").mkdir(mode=0o700)
+            prefs.update({
+                "browser.download.always_ask_before_handling_new_types": False,
+                "browser.download.useDownloadDir": True,
+                "browser.download.alwaysOpenPanel": False,
+            })
         if state is not None:
             # One dedicated, locked home. Never use a user's desktop profile.
             prefs.update(
@@ -264,6 +271,14 @@ def firefox(binary="firefox", *, state=None):
                 browser = Browser(sock, Path(scratch), process)
                 with browser.reader:
                     try:
+                        if downloads:
+                            browser.download_dir = base / "downloads"
+                            if not browser.chrome(
+                                (HERE / "downloads.js").read_text(),
+                                str(browser.download_dir),
+                                async_=True,
+                            ):
+                                raise BrowserError("downloads")
                         yield browser
                     finally:
                         if state is not None and process.poll() is None:

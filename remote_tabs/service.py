@@ -13,9 +13,11 @@ import os
 import signal
 import socket
 import socketserver
+import stat
 import threading
 import time
 import uuid
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from .browser import BrowserError
@@ -86,6 +88,41 @@ class SharedPage(Page):
     def __init__(self, scope):
         super().__init__(scope)
         self.viewers = {}
+        self.download_since = 0
+        self.downloads = {}
+
+    def list_downloads(self, browser, generation):
+        items = browser.chrome("return w.remoteTabDownloads(arguments[0])", self.download_since)
+        self.downloads = {}
+        result = []
+        for item in items:
+            path = Path(item.pop("path"))
+            if path.parent != browser.download_dir:
+                continue
+            try:
+                info = path.lstat()
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode) and info.st_size == item["sizeBytes"]:
+                self.downloads[item["id"]] = (generation, path, info)
+                result.append(dict(item, fileName=path.name))
+        return result
+
+    def download(self, q, generation):
+        # A caller supplies only an opaque ID from this tab and control period.
+        source = self.downloads.get(q["download"])
+        offset = q["offset"]
+        if source and source[0] == generation and offset <= source[2].st_size:
+            _, path, expected = source
+            try:
+                with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as f:
+                    info = os.fstat(f.fileno())
+                    if os.path.samestat(info, expected) and info.st_size == expected.st_size:
+                        f.seek(offset)
+                        return {}, f.read(2 * 1024 * 1024)
+            except OSError:
+                pass
+        return {"refused": "expired"}, b""
 
     def viewer(self, peer, browser, encoder):
         if peer not in self.viewers:
@@ -439,12 +476,19 @@ class Service(Home):
         op = inner["op"]
         if op == "sample":
             raise ValueError()
-        if op not in ("inspect", "snapshot"):
+        files = op == "download" or (op == "inspect" and inner.get("includeDownloads") is True)
+        if files and who["role"] != "executor":
+            raise ValueError()
+        if op == "download":
+            name(inner["download"], 64)
+            if type(inner["offset"]) is not int or inner["offset"] < 0:
+                raise ValueError()
+        elif op not in ("inspect", "snapshot"):
             command(inner)
-        control = not reads(inner)
+        control = files or not reads(inner)
         generation = q.get("generation")
         entry = None
-        if control:
+        if control and not files:
             entry, duplicate = self.enter(rid, q, op, tab)
             if duplicate:
                 return duplicate, None
@@ -490,6 +534,8 @@ class Service(Home):
             self.settle(entry, "refused", reason)
             return self.finish(job, {"refused": reason}), None
         owner = controller == "owner"
+        # Also exclude downloads that started under private control but finish later.
+        self.pages[tab].download_since = time.time_ns() // 1_000_000
         record.update(
             controller=controller,
             owner=who["peer"] if owner else None,
@@ -652,12 +698,18 @@ class Service(Home):
                 if job.kind == "close":
                     self.destroy(page)
                     meta, data = {"closed": True}, b""
+                elif job.q["op"] == "download":
+                    meta, data = page.download(job.q, job.dispatched_generation)
+                    if "refused" in meta:
+                        outcome = "refused"
                 else:
                     if job.who["role"] == "owner" and page.handle:
                         page = page.viewer(job.who["peer"], self.browser, self.encoder)
                     meta, data = self.perform(
                         page, page.key, job.q, private_input=job.private_input
                     )
+                    if job.q["op"] == "inspect" and job.q.get("includeDownloads") is True and page.handle:
+                        meta["downloads"] = page.list_downloads(self.browser, job.dispatched_generation)
                     if not page.handle and meta.get("refused") == "expired":
                         meta["refused"] = "empty"  # A blank tab: only go can act.
                     if "refused" in meta and not (page.tab and page.tab.acted):

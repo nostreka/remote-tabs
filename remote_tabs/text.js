@@ -56,7 +56,9 @@ function projectedControl(el, id, x, v, budget) {
     return { id, x, v, name, options }
   }
   if (!name) return null
-  return { id, x, v, name, link, field }
+  const item = { id, x, v, name, link, field }
+  if (el.getAttribute('aria-selected') === 'true') item.selected = true
+  return item
 }
 
 function viewportText(nodes, clip) {

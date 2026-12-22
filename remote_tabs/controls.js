@@ -21,6 +21,7 @@ const selector = [
   '[role="tab"]',
   '[role="menuitem"]',
   '[role="option"]',
+  '[role="gridcell"][aria-selected]',
   '[role="switch"]',
   '[role="checkbox"]',
   '[role="radio"]',
@@ -485,13 +486,14 @@ async function interact(q) {
   if (q.op === 'drag' || q.op === 'range') return selection(q)
   if (q.op === 'wheel') {
     let node = scroller(at(x, v))
-    if (q.embedded) {
-      // An agent names a visible control, never a scroller in the outer viewer.
+    const relative = q.deltaY !== undefined
+    if (q.embedded || relative) {
+      // Agent scrolls name a visible control. The viewer names the scroller itself.
       if (hit(x, v).id !== q.id || !exposed(at(x, v))) return { refused: 'moved' }
       if (!node && !status().locked) node = root
     }
-    if (!node || (!q.embedded && identity(node) !== q.id)) return { refused: 'moved' }
-    node.scrollTo({ top: q.top, behavior: 'instant' })
+    if (!node || (!relative && !q.embedded && identity(node) !== q.id)) return { refused: 'moved' }
+    node.scrollTo({ top: relative ? node.scrollTop + q.deltaY : q.top, behavior: 'instant' })
     return { inner: node.scrollTop }
   }
   // Hover can open a menu over the original button. A stationary click

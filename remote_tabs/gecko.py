@@ -127,7 +127,7 @@ class Gecko:
 
     def frame_action(self, q):
         route = self.routes.get(q["id"])
-        if not route or q["op"] not in ("point", "select", "edit", "paste", "key", "wheel"):
+        if not route or q["op"] not in ("point", "hover", "select", "edit", "paste", "key", "wheel"):
             return {"refused": "moved"}
 
         def dispatch(q, index=0):

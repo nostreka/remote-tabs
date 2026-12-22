@@ -34,6 +34,7 @@ class Site(BaseHTTPRequestHandler):
               <input aria-label="Caption" oninput="document.querySelector('p').textContent=this.value">
               <select aria-label="Size"><option>Small</option><option>Large</option></select>
               <input aria-label="Secret" type="password"><textarea>Draft</textarea>
+              <div role="gridcell" aria-selected="true"><img alt="Lake" width=30 height=30></div>
               <div style="height:600px"></div><button>More</button>"""
         else:
             return self.send_error(403)
@@ -94,6 +95,7 @@ class Frames(unittest.TestCase):
         self.assertEqual(self.scene["y"], 100)
         self.assertEqual(self.scene["height"], 2000)
         self.assertIn("Shared photos", self.scene["text"])
+        self.assertTrue(next(c for c in self.scene["controls"] if c["name"] == "Lake")["selected"])
         self.assertNotIn("Draft", self.scene["text"])
         self.assertNotIn("Secret", str(self.scene))
         self.assertNotIn("More", str(self.scene))
@@ -119,7 +121,8 @@ class Frames(unittest.TestCase):
         self.assertIn("Clicked", [c["name"] for c in current["controls"]])
         self.browser.content("document.querySelector('input').focus({preventScroll:true})")
         self.assertIn("refused", self.act("edit", id=focus["id"], value="No", start=2, end=2))
-        self.assertGreater(self.act("wheel", **point, top=600)["inner"], 0)
+        self.assertEqual(self.act("hover", **point)["hit"]["id"], point["id"])
+        self.assertGreater(self.act("wheel", **point, deltaY=600)["inner"], 0)
         scrolled = self.page.inspect(False)[0]
         self.assertEqual(scrolled["y"], 100)
         self.assertIn("More", [c["name"] for c in scrolled["controls"]])
