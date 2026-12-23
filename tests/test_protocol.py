@@ -87,6 +87,12 @@ class Boundaries(unittest.TestCase):
             with self.assertRaises(ValueError):
                 command(move | args)
 
+    def test_kept_fields(self):
+        """Only the Browser service knows who may keep a field and who may see it."""
+        for q in (dict(op="keep", rev=1, y=0, id=1), dict(op="reveal", rev=1, y=0, kept="x")):
+            with self.assertRaises(ValueError):
+                command(q)
+
     def test_pipelined_replies(self):
         """Two commands can overlap, but a truncated reply must never be given to the next caller."""
         with ThreadPoolExecutor(2) as pool:

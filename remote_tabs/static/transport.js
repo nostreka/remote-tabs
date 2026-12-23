@@ -30,6 +30,8 @@ export let signIn = null
 // Opens a link or saves a file on this computer.
 export let handOver = null
 export let picked
+// Says whether the field that the application asked for is on the page.
+export let revealed = () => {}
 // Every resize of the page gets a new number. The host refuses a position
 // that was read from another shape.
 let shape
@@ -54,7 +56,13 @@ function channel() {
       for (const el of document.querySelectorAll('nav, #view, #find, #pages')) el.inert = !interactive
       if (interactive && event.data.describe) port.postMessage({ type: 'pickerReady' })
       picked = (token, item) => port.postMessage({ type: 'picked', token, item })
+      if (interactive && event.data.reveal) port.postMessage({ type: 'revealReady' })
+      revealed = (kept, found) => port.postMessage({ type: 'revealed', kept, found })
       port.onmessage = ({ data }) => {
+        if (interactive && data?.type === 'reveal') {
+          updates.dispatchEvent(new CustomEvent('reveal', { detail: data.kept }))
+          return
+        }
         if (interactive && data?.type === 'pick') {
           updates.dispatchEvent(new CustomEvent('pick', { detail: data.token }))
           return

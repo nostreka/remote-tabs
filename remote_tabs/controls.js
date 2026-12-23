@@ -796,6 +796,7 @@ async function interact(q) {
   if (q.rev !== revision()) return { refused: 'changed' }
   if (q.embedded && ['edit', 'paste', 'insert', 'key'].includes(q.op) && !focused())
     return { refused: 'focus' }
+  if (['keep', 'seek', 'show'].includes(q.op)) return keptField(q)
   if (q.op === 'find') return find(q.text)
   if (q.op === 'drop') return drop(q)
   // A held button follows the pointer wherever the page scrolled meanwhile.

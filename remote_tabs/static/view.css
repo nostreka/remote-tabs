@@ -227,7 +227,7 @@ svg {
   translate: 0 calc(-1 * var(--first, 0px));
   pointer-events: none;
 }
-#paper.holding :is(#range, #hint, #edit) {
+#paper.holding :is(#range, #hint, #kept, #edit) {
   visibility: hidden;
 }
 #strips,
@@ -278,6 +278,28 @@ svg {
 #hint.down {
   background: #0d8c7333;
   outline-color: var(--teal);
+}
+/* The rings alternate, so one of them stands out on any page. */
+#kept {
+  position: absolute;
+  z-index: 4;
+  pointer-events: none;
+  border-radius: 5px;
+  box-shadow:
+    0 0 0 2px #fff,
+    0 0 0 5px #0a7d66,
+    0 0 0 7px #fff,
+    0 0 0 8px #0a3d33;
+  animation: arrive 0.45s ease-out 2;
+}
+@keyframes arrive {
+  from {
+    box-shadow:
+      0 0 0 10px #fff0,
+      0 0 0 14px #0a7d66,
+      0 0 0 16px #fff,
+      0 0 0 17px #0a3d33;
+  }
 }
 #edit {
   z-index: 5;
@@ -743,7 +765,8 @@ footer {
   #lag span:after {
     transition: none;
   }
-  #edit.rich:focus {
+  #edit.rich:focus,
+  #kept {
     animation: none;
   }
 }

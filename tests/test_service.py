@@ -80,6 +80,20 @@ class Document:
     def clear(self):
         pass
 
+    def inspect(self):
+        return {"rev": 1, "url": "https://example.org/page?q=1#x"}
+
+    @property
+    def gecko(self):
+        return self
+
+    def keep(self, q, kept, live):
+        return {"field": {"details": {"label": "Street"}, "frames": []}}
+
+    def reveal(self, kept, field, live, rev):
+        self.sought = field, live
+        return {"id": 7, "box": [1, 2, 3, 4]}
+
 
 class Scripted(Service):
     """Stands in for Gecko. An operation can be held open, or a page can keep loading."""
@@ -844,6 +858,62 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(self.service.calls, ["go", "point"])
         self.assertEqual(self.service.containers, [("host", "env", "t1")])
         self.assertEqual(peer.wait(self.act(peer, agent, blank, tabs[blank]["generation"]))["refused"], "empty")
+
+    def test_kept_fields(self):
+        """An agent must learn only an opaque ID, only the owner in control may use it, and it must end with its tab but survive an update."""
+        self.enterContext(patch.object(service, "QUIET_SECONDS", 0))
+        peer = self.peer()
+        self.assertTrue(peer.hello()["keptFields"])
+        agent, owner = self.agent(peer), {"role": "owner", "peer": "phone"}
+        tab = self.open(peer, agent)
+        by_id = dict(op="keep", id=1, rev=1, y=0)
+        act = lambda *args: peer.wait(self.act(peer, *args))
+        replies = [act(agent, tab, 1, cmd) for cmd in (by_id, dict(op="keep", kind="password"))]
+        for reply in replies:
+            self.assertEqual(reply["origin"], "https://example.org")
+            self.assertEqual(str(uuid.UUID(reply["kept"])), reply["kept"])
+            self.assertNotIn("Street", str(reply))
+        self.assertEqual(replies[0].keys(), replies[1].keys())
+        for bad in (dict(by_id, kind="code"), dict(op="keep"), dict(op="keep", kind="email"), dict(op="keep", id=1)):
+            self.assertEqual(act(agent, tab, 1, bad)["refused"], "request", bad)
+
+        kept = [r["kept"] for r in replies]
+        look = dict(op="reveal", kept=kept[0])
+        self.assertEqual(act(agent, tab, 1, look)["refused"], "protected")
+        self.assertEqual(act(owner, tab, 1, look)["refused"], "controller")
+        peer.call("control", tab=tab, controller="owner", private=True, **{"as": owner})
+        self.assertEqual(act(agent, tab, 2, look)["refused"], "private")
+        self.assertEqual(act(owner, tab, 2, by_id)["refused"], "request")
+        found = act(owner, tab, 2, look)
+        self.assertEqual((found["found"], found["target"], found["box"]), (True, 7, [1, 2, 3, 4]))
+        self.assertEqual(act(owner, tab, 2, dict(look, frame="x"))["refused"], "request")
+        with self.service.guard:
+            self.service.pages[tab].fields[kept[1]]["origin"] = "https://elsewhere.org"
+        for missing in (kept[1], "unknown"):
+            gone = act(owner, tab, 2, dict(op="reveal", kept=missing))
+            self.assertEqual((gone["found"], gone["reason"]), (False, "changed"))
+            self.assertNotIn("target", gone)
+
+        # The ninth takes the place of the first.
+        peer.call("control", tab=tab, controller="executor", **{"as": owner})
+        newer = [act(agent, tab, 3, by_id)["kept"] for _ in range(7)]
+        self.assertEqual(list(self.service.pages[tab].fields), [kept[1], *newer])
+
+        peer.call("run", peer="host", environment="env", thread="t1", run=None)
+        self.assertTrue(self.maintain("drain", unused=True)["draining"])
+        self.stop(self.service)
+        self.service.shutdown()
+        self.service.server_close()
+        self.start()
+        peer = self.peer()
+        generation = peer.hello()["catalog"]["tabs"][0]["generation"]
+        self.assertNotIn("Street", str(peer.call("catalog")))
+        peer.call("control", tab=tab, controller="owner", **{"as": owner})
+        self.assertTrue(act(owner, tab, generation + 1, dict(op="reveal", kept=newer[0]))["found"])
+        peer.call("close", tab=tab, **{"as": owner})
+        other = self.open(peer, self.agent(peer))
+        peer.call("control", tab=other, controller="owner", **{"as": owner})
+        self.assertFalse(act(owner, other, 2, dict(op="reveal", kept=newer[0]))["found"])
 
     def test_unused_tabs_close(self):
         """A forgotten page must not hold back updates forever, and a page still in use must survive."""

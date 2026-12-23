@@ -5,6 +5,7 @@ import { picker } from './point.js'
 import { Choices } from './choices.js'
 import { Editor } from './editor.js'
 import { Grab, touchAreas } from './grab.js'
+import { KeptField } from './kept.js'
 import { Finder, PageSelection, paintSelection, previewSelection } from './text.js'
 import { showBlocked, showQuestion } from './question.js'
 import { pageKey } from './rich.js'
@@ -88,6 +89,8 @@ const choices = new Choices(surface, enqueue, list => {
   highlight()
 })
 const finder = new Finder(surface, enqueue, report, activity)
+// The page takes nothing else while it asks a question.
+const kept = new KeptField(surface, () => valid() && $('question').hidden, enqueue, report)
 const id = $('url'),
   hint = $('hint')
 const thread = document.body.hasAttribute('data-thread')
@@ -354,6 +357,7 @@ async function pump() {
       if (q.op === 'sync' && q.scroll && !(await prepareJump(q))) continue
       const result = await perform({ ...q, ...surface.references, chain: push }, true, draft)
       if (gesture) selection.finish(gesture, result, q.y)
+      if (q.op === 'reveal') kept.answer(q.kept, result)
     }
   } finally {
     working = false
@@ -636,6 +640,7 @@ async function perform(q, foreground, draft) {
       report('')
       activity()
     }
+    if (q.op === 'reveal' && !r.found) return
     if (!r.reset && r.rev !== surface.rev) return
     // A quick reversal can land on the same frame Firefox already confirmed.
     // Finish this gesture even when the host has no pixels to send.
@@ -658,6 +663,7 @@ async function perform(q, foreground, draft) {
         if (!draft?.rich) return
       }
       if (r.reset) resized()
+      if (r.reset && !reshaped && q.op !== 'reveal') kept.restart()
       if (resize && !r.reset || reshaped) finder.reflow()
       if (!down && selection.current?.text) paintSelection()
       if (r.reset || (q.stamp === scrollStamp && (!scrolling || q.scroll || foreground))) {
@@ -690,6 +696,7 @@ async function perform(q, foreground, draft) {
       } else if (rich) editor.close()
       editor.position()
       choices.position()
+      kept.follow(q.op)
       frameErrors = 0
       if (!scrolling) {
         project(r)
@@ -774,6 +781,7 @@ async function perform(q, foreground, draft) {
       if (thread && document.hidden && !r.reset) askFrame(90)
       if (!r.reset && pointer && !editor.el) hoverSoon()
     }
+    if (q.op === 'reveal') return r
   } catch (e) {
     if (!current()) return
     const reason = e.message
