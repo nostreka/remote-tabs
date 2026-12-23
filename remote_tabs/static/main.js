@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import { $, view, place, Surface, H } from './surface.js'
+import { picker } from './point.js'
 import { Choices } from './choices.js'
 import { Editor } from './editor.js'
 import { Finder, PageSelection, paintSelection, previewSelection } from './text.js'
@@ -77,6 +78,16 @@ let lastWheel = null,
 let push = false,
   listening = 0,
   hovered = null
+
+if (embedded) picker(surface, report, () => {
+  move++
+  pointer = exact = down = null
+  hint.hidden = true
+  editor.close()
+  choices.close()
+  selection.clear()
+  askFrame()
+})
 
 function selectText(params, target) {
   const draft = target?.rich ? editor.start(target) : null

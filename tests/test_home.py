@@ -715,6 +715,81 @@ class HomeTest(unittest.TestCase):
             )
             self.assertEqual(reply["focus"]["value"], "ulica 12")
 
+    def test_describe(self):
+        """A pick must match the displayed frame without clicking the page or exposing protected values."""
+        with (
+            patch.object(gecko, "address", self.only_fixture),
+            self.broker() as (home, call, agent, command),
+        ):
+            who = agent("host", "pick")
+            tab = call("open", url=self.url, **{"as": who})["tab"]
+            owner = {"role": "owner", "peer": "desktop"}
+            call("control", tab=tab, controller="owner", **{"as": owner})
+            content = home.browser.content
+            content("""
+                const done = arguments[0]
+                document.body.innerHTML = `
+                    <button>Pay<input type=password value=hidden></button>
+                    <div contenteditable style="width:85px">Draft text</div>`
+                const add = (doc, path, ready) => {
+                    const el = doc.createElement('iframe')
+                    el.style.cssText = 'position:absolute;left:100px;top:50px;width:460px;height:340px;border:0'
+                    el.onload = () => ready(el.contentDocument)
+                    el.src = path
+                    doc.body.append(el)
+                }
+                add(document, '/', doc => {
+                    doc.body.replaceChildren()
+                    add(doc, '/frame', child => {
+                        this.child = child
+                        for (const input of child.querySelectorAll('input')) input.value = 'hidden'
+                        done(true)
+                    })
+                })
+            """, async_=True)
+            view = command(owner, tab, 2, op="attach")
+
+            def describe(x, v, end=None, peer=owner, generation=2):
+                return command(peer, tab, generation, op="range", describe=True, rev=view["rev"],
+                               frame=view["frame"], y=0, x=x, v=v, endX=end or x, endY=v)
+
+            def synced(x, v, end=None):
+                nonlocal view
+                for _ in range(12):
+                    time.sleep(0.08)
+                    view = command(owner, tab, 2, op="sync", force=True, scroll=False,
+                                   rev=view["rev"], frame=view["frame"], y=0)
+                    reply = describe(x, v, end)
+                    if reply.get("refused") != "changed":
+                        return reply
+                self.fail("Page did not settle")
+
+            picked = synced(220, 115)
+            self.assertNotIn("draft", picked)
+            self.assertFalse(picked["record"]["edited"])
+            item = picked["description"]
+            self.assertEqual((item["text"], len(item["frames"])), ("Open", 2))
+            self.assertEqual(item["box"], [200, 100, 160, 30])
+            self.assertEqual(content("return this.child.querySelector('button').innerText"), "Open")
+            selected = synced(201, 275, 253)
+            self.assertIn("Head", selected["description"]["text"])
+            self.assertFalse(selected["record"]["edited"])
+            for x, v, name in ((16, 20, "Pay"), (220, 175, "Frame password"),
+                               (220, 205, "Frame code"), (220, 235, "Frame card")):
+                item = synced(x, v)["description"]
+                self.assertEqual(item["text"], name)
+                self.assertTrue(item["redacted"])
+                self.assertNotIn("hidden", str(item))
+            editor = synced(16, 42)["description"]
+            self.assertEqual(editor["text"], "Draft text")
+            self.assertFalse(editor["redacted"])
+            self.assertEqual(describe(220, 115, peer=dict(owner, peer="phone"))["refused"], "controller")
+            content("this.child.querySelector('button').textContent = 'New'")
+            time.sleep(0.1)
+            self.assertEqual(describe(220, 115)["refused"], "changed")
+            call("control", tab=tab, controller="owner", private=True, **{"as": owner})
+            self.assertEqual(describe(220, 115, generation=3)["refused"], "protected")
+
     def test_idle_wake(self):
         """Idling Firefox must preserve the private controller, document and focused password field."""
         with self.broker() as (home, call, agent, command):

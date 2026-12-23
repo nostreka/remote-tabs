@@ -508,6 +508,7 @@ class Service(Home):
     def hello(self):
         return dict(
             protocol=PROTOCOL,
+            describe=True,
             worker=self.worker,
             lastId=self.last_id,
             uploads=True,
@@ -736,6 +737,9 @@ class Service(Home):
         if not reason and content:
             job = Job(conn, rid, "reply", tab, who=who)
             return self.finish(job, self.uploads.write(tab, who, inner)), None
+        if not reason and op == "range" and inner.get("describe") is True:
+            if who["role"] != "owner" or self.records[tab]["private"]:
+                reason = "protected"
         if not reason and len(self.jobs) >= MAX_QUEUE:
             reason = "busy"
         if reason:

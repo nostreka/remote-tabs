@@ -112,6 +112,8 @@ def command(d):
         return dict(q, word=True)
     if op in ("drag", "range"):
         q.update(endX=number("endX", WIDTH - 1), endY=number("endY", HEIGHT - 1))
+    if op == "range" and d.get("describe") is True:
+        q.update(describe=True, frame=number("frame", positive=True))
     if op == "wheel":
         if "deltaY" in d:
             q.update(deltaY=number("deltaY", 34_000_000, minimum=-34_000_000, fraction=True))

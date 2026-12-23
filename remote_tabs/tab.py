@@ -449,7 +449,7 @@ class Tab:
                 return self.reply(q, question)
             if op in NAVIGATION:
                 self.b.answer(question, False)  # Leaving closes it, as in any browser.
-            elif op in INPUT:
+            elif op in INPUT or q.get("describe"):
                 return {"refused": "dialog"}, b""
             elif op == "sync":
                 q = dict(q, scroll=False)
@@ -499,6 +499,10 @@ class Tab:
                 return dict(unchanged=True, rev=self.rev), b""
             return self.viewport(q)
 
+        if q.get("describe"):
+            if q["frame"] != self.frame or self.partial:
+                return {"refused": "changed"}, b""
+            q = dict(q, paint=self.state["paint"])
         if op in ("range", "find"):
             return dict(rev=self.rev, **self.gecko.run(**q)), b""
 

@@ -83,6 +83,12 @@ class Gecko:
             return self.frame_action(args)
         state = self.content(args)
         if "frames" in state:
+            # A remote frame can paint without repainting its parent. Its new
+            # map may postdate the pixels, so compare picks with the paint
+            # observed in the last map, before this capture started.
+            self.previous_paints = {
+                rev: frame["childPaint"] for route in self.routes.values() for frame, rev, _ in route
+            }
             self.routes = {}
             self.remaining = 12
             self.project(state, params.get("privateInput", False))
@@ -157,6 +163,7 @@ class Gecko:
                             "rev": rev,
                         }
                     )
+                    frame["childPaint"] = child["paint"]
                     path = (*route, (frame, child["rev"], child["y"]))
                     self.routes[child["base"] // FRAME_BASE] = path
                     options = self.project(child, private_input, path)
@@ -229,12 +236,21 @@ class Gecko:
                         continue
                     x, v = local[0]
                     child = dict(q, rev=rev, y=y, x=x, v=v, embedded=True)
+                    if q.get("describe"):
+                        child.update(paint=self.previous_paints.get(rev), clip=frame["clip"], context=frame["id"])
                     if len(local) == 2:
                         child["endX"], child["endY"] = local[1]
                     result = dispatch(child, depth + 1)
                 # An untouched frame says nothing about the page around it.
                 if result.pop("draft", None):
                     result["draft"] = "frame"
+                if item := result.get("description"):
+                    item["box"] = translate(frame, item["box"])
+                    parent = self.b.content(FRAME, frame, points, False, item["box"], q["paint"])
+                    if not parent or parent.get("refused"):
+                        return {"refused": parent["refused"] if parent else "moved"}
+                    item["frames"].insert(0, parent["selector"])
+                    item["redacted"] |= parent["redacted"]
                 for key in ("focus", "hit", "rich"):
                     if (item := result.get(key)) and item.get("box"):
                         item["box"] = translate(frame, item["box"])
