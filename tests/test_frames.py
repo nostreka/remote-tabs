@@ -35,6 +35,12 @@ class Site(BaseHTTPRequestHandler):
               <select aria-label="Size"><option>Small</option><option>Large</option></select>
               <input aria-label="Secret" type="password"><textarea>Draft</textarea>
               <div role="gridcell" aria-selected="true"><img alt="Lake" width=30 height=30></div>
+              <div id="host"></div>
+              <script>
+                const sr = document.getElementById('host').attachShadow({mode: 'closed'})
+                sr.innerHTML = '<p>Shadow note</p><button>Accept</button><input aria-label="Shadow box">'
+                sr.querySelector('button').onclick = e => { if (e.isTrusted) e.target.textContent = 'Accepted' }
+              </script>
               <div style="height:600px"></div><button>More</button>"""
         else:
             return self.send_error(403)
@@ -95,6 +101,7 @@ class Frames(unittest.TestCase):
         self.assertEqual(self.scene["y"], 100)
         self.assertEqual(self.scene["height"], 2000)
         self.assertIn("Shared photos", self.scene["text"])
+        self.assertIn("Shadow note", self.scene["text"])
         self.assertTrue(next(c for c in self.scene["controls"] if c["name"] == "Lake")["selected"])
         self.assertNotIn("Draft", self.scene["text"])
         self.assertNotIn("Secret", str(self.scene))
@@ -119,6 +126,12 @@ class Frames(unittest.TestCase):
         current = self.page.inspect(False)[0]
         self.assertIn("Test", current["text"])
         self.assertIn("Clicked", [c["name"] for c in current["controls"]])
+        self.scene = current
+        self.assertNotIn("refused", self.act("point", **self.point("Accept")))
+        shadow_focus = self.act("point", **self.point("Shadow box"))["focus"]
+        self.assertTrue(self.act("edit", id=shadow_focus["id"], value="Hi", start=2, end=2)["edited"])
+        after_shadow = self.page.inspect(False)[0]
+        self.assertIn("Accepted", [c["name"] for c in after_shadow["controls"]])
         self.browser.content("document.querySelector('input').focus({preventScroll:true})")
         self.assertIn("refused", self.act("edit", id=focus["id"], value="No", start=2, end=2))
         self.assertEqual(self.act("hover", **point)["hit"]["id"], point["id"])

@@ -353,6 +353,82 @@ class Interaction(unittest.TestCase):
         self.assertTrue(hit["active"])
         self.assertEqual(hit["id"], hint)
 
+    def test_shadow_controls(self):
+        """Open, closed and nested shadow roots must expose text and controls while keeping checks and masking."""
+        self.browser.content("""
+            document.body.innerHTML = '<div id="open"></div><div id="closed"></div><div id="outer"></div><div id="hidden" aria-hidden="true"></div>'
+            this.roots = {}
+            const fill = (root, tag, card) => {
+              root.innerHTML = `
+                <p style="width:90px;margin:2px 0">Wrapped ${tag} banner ${card || ''}</p>
+                <input aria-label="${tag} field">
+                <button>${tag} go</button>
+                <select aria-label="${tag} list"><option value="a">Alpha</option><option value="b">Beta</option></select>
+                <input type="password" aria-label="${tag} secret" value="pw">
+                ${card ? `<input autocomplete="cc-number" aria-label="${tag} card" value="${card}">` : ''}`
+              root.querySelector('button').onclick = e => {
+                if (e.isTrusted) e.target.textContent = tag + ' clicked'
+              }
+              return root
+            }
+            this.roots.open = fill(document.getElementById('open').attachShadow({mode: 'open'}), 'Open', '5555 2222 3333')
+            this.roots.closed = fill(document.getElementById('closed').attachShadow({mode: 'closed'}), 'Closed', '4444 1111 2222')
+            const outer = document.getElementById('outer').attachShadow({mode: 'closed'})
+            outer.innerHTML = '<div id="inner"></div>'
+            this.roots.nested = fill(outer.getElementById('inner').attachShadow({mode: 'closed'}), 'Nested', '')
+            const hidden = document.getElementById('hidden').attachShadow({mode: 'closed'})
+            hidden.innerHTML = '<p>Invisible shadow</p><button>Hidden btn</button>'
+        """)
+        self.tab.thread = True
+        scene = self.tab.inspect("map", thread=True)
+        self.assertIn("Wrapped Open banner", scene["text"])
+        self.assertIn("Wrapped Closed banner", scene["text"])
+        self.assertIn("Wrapped Nested banner", scene["text"])
+        self.assertNotIn("Invisible shadow", scene["text"])
+        self.assertNotIn("5555 2222 3333", scene["text"])
+        self.assertNotIn("4444 1111 2222", scene["text"])
+        self.assertIn("•••• •••• ••••", scene["text"])
+
+        names = [c["name"] for c in scene["controls"]]
+        for tag in ("Open", "Closed", "Nested"):
+            self.assertIn(f"{tag} field", names)
+            self.assertIn(f"{tag} go", names)
+            self.assertIn(f"{tag} list", names)
+            self.assertNotIn(f"{tag} secret", names)
+            self.assertNotIn(f"{tag} card", names)
+        self.assertNotIn("Hidden btn", names)
+
+        for key, tag in (("open", "Open"), ("closed", "Closed"), ("nested", "Nested")):
+            scene = self.tab.inspect("map", thread=True)
+            by_name = {c["name"]: c for c in scene["controls"]}
+            btn = by_name[f"{tag} go"]
+            self.assertNotIn("refused", self.send("point", x=btn["x"], v=btn["v"], id=btn["id"]))
+            self.assertEqual(
+                self.browser.content("return this.roots[arguments[0]].querySelector('button').textContent", key),
+                f"{tag} clicked",
+            )
+            inp = by_name[f"{tag} field"]
+            focus = self.send("point", x=inp["x"], v=inp["v"], id=inp["id"])["focus"]
+            self.assertEqual(focus["id"], inp["id"])
+            self.assertTrue(self.send("edit", id=focus["id"], value=tag, start=len(tag), end=len(tag))["edited"])
+            self.assertEqual(
+                self.browser.content("return this.roots[arguments[0]].querySelector('input').value", key),
+                tag,
+            )
+            lst = by_name[f"{tag} list"]
+            opt = lst["options"][1]
+            q = command(dict(op="select", rev=self.rev, y=0, id=lst["id"], x=lst["x"], v=lst["v"], option=opt["id"]))
+            self.assertEqual(self.tab.request(dict(q, metadataOnly=True))[0]["selected"], ["b"])
+
+        # Replaced or moved controls inside a closed shadow root must be refused.
+        scene = self.tab.inspect("map", thread=True)
+        btn = next(c for c in scene["controls"] if c["name"] == "Closed clicked")
+        self.browser.content("""
+            const b = this.roots.closed.querySelector('button')
+            b.replaceWith(b.cloneNode(true))
+        """)
+        self.assertEqual(self.send("point", x=btn["x"], v=btn["v"], id=btn["id"])["refused"], "moved")
+
     def test_static(self):
         """An idle tab must skip all snapshot and encoding work after its last paint."""
         self.browser.content("document.getElementById('nested').style.scrollbarWidth='none'")

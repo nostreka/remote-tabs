@@ -123,7 +123,12 @@ function remoteFrame(frame, points, enter, crop, paint) {
   if (crop) {
     const selector = pathTo(el)
     if (!selector || !points.every(visible)) return null
-    return { selector, ...checkCrop(crop, paint, el) }
+    cardFields = null
+    try {
+      return { selector, ...checkCrop(crop, paint, el) }
+    } finally {
+      cardFields = null
+    }
   }
   return points.map(visible)
 }
