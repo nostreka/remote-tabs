@@ -330,6 +330,11 @@ def firefox(binary="firefox", *, state=None, downloads=False):
                 {
                     "browser.privatebrowsing.autostart": False,
                     "privacy.userContext.enabled": True,
+                    # A return to a site reads its scripts and photos from
+                    # disk. Each container keeps its own copies.
+                    "browser.cache.disk.enable": True,
+                    "browser.cache.disk.smart_size.enabled": False,
+                    "browser.cache.disk.capacity": 256 * 1024,
                     "browser.sessionstore.resume_from_crash": False,
                     # Preserve site sign-ins, never session-restore form drafts.
                     "browser.sessionstore.privacy_level": 2,
