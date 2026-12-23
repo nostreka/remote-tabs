@@ -142,14 +142,12 @@ function map(q) {
     clips = new Map()
   const controls = screen && q.thread ? new Map() : null
   const optionBudget = { remaining: q.options ?? 64000 }
-  if (controls) {
+  if (screen) {
     store.frames = new Map()
     state.frames = []
-  }
-  if (screen) {
     store.thread = !!q.thread
     // Resolve a remounted search field before assigning any hit points.
-    if (store.editing) {
+    if (store.editing && (!q.clip || document.hasFocus())) {
       const prev = store.editing.id
       const f = field(false)
       if (f && f.id === prev) state.field = { id: f.id, box: f.box, font: f.font, pad: f.pad }
@@ -306,11 +304,12 @@ function map(q) {
     const el = node.nodeType === 1 ? node : node.parentElement
     if (!el || seen.has(el)) continue
     const panel = layer(el)
-    if (controls && el.localName === 'iframe' && store.frames.size < 12) {
+    if (screen && el.localName === 'iframe' && store.frames.size < 12) {
       const frame = frameView(el)
       if (frame && !store.frames.has(frame.id)) {
         const [l, t, right, bottom] = clips.get(el) || page
         const { x, v, sx, sy } = frame
+        frame.panel = panel
         frame.clip = [
           Math.max(0, (l - x) / sx),
           Math.max(0, (t - v) / sy),
@@ -371,7 +370,21 @@ function map(q) {
     state.controls = Array.from(controls.values()).sort((a, b) => a.v - b.v || a.x - b.x)
     state.text = viewportText(nodes, q.clip)
     state.optionsLeft = optionBudget.remaining
-    if (q.clip) return state
+  }
+  // Only the frame currently under the pointer contributes a fresh hit.
+  if (screen && q.pointer && (q.clip || q.pointer.rev === state.rev)) {
+    const { x, v } = q.pointer
+    state.pointer = { x, v, ...hit(x, v) }
+    const el = at(x, v)
+    const frame = el && state.frames.find(f => store.frames.get(f.id) === el)
+    if (frame) frame.pointer = { x: (x - frame.x) / frame.sx, v: (v - frame.v) / frame.sy }
+  }
+  if (q.clip) {
+    // The child document scrolls inside its embedding element. Its fixed
+    // descendants move with that element in the viewer, too.
+    if (!state.locked && state.height > innerHeight)
+      scrolls.push([identity(root), 0, 0, innerWidth, innerHeight, state.y, state.height - innerHeight, -1])
+    return { ...state, base: store.base, boxes, scrolls }
   }
   if (screen) {
     store.fixed = fixedNodes
@@ -394,10 +407,6 @@ function map(q) {
           moved++
       }
       if (loaded || (moved && moved >= records.length / 3)) state.stale.push(top)
-    }
-    if (store.pointer) {
-      const { x, v } = store.pointer
-      state.pointer = { x, v, ...hit(x, v) }
     }
   }
   if (!screen || state.y === 0) {
