@@ -32,6 +32,42 @@ function maskCardNumbers(text) {
   return text
 }
 
+function browserInputLabel(el) {
+  if (el.localName !== 'input') return ''
+  if (el.type === 'submit' || el.type === 'reset')
+    return Array.from(InspectorUtils.getChildrenForNode(el, true, false), n => n.textContent).join('')
+  if (el.type === 'file') {
+    for (const child of InspectorUtils.getChildrenForNode(el, true, false)) {
+      if (child.localName === 'button') return child.textContent
+    }
+  }
+  return ''
+}
+
+function controlKind(el, host) {
+  if (host) return 'Rich text'
+  if (el.localName === 'textarea') return 'Text field'
+  if (el.localName === 'button') return 'Button'
+  if (el.localName === 'select') return 'List'
+  if (el.localName === 'input') {
+    if (el.type === 'checkbox') return 'Check box'
+    if (el.type === 'radio') return 'Radio button'
+    if (el.type === 'file') return 'File upload'
+    if (el.type === 'submit') return 'Submit'
+    if (el.type === 'reset') return 'Reset'
+    if (el.type === 'button' || el.type === 'image') return 'Button'
+    if (el.type === 'range') return 'Slider'
+    if (el.type === 'color') return 'Color'
+    return 'Text field'
+  }
+  const role = el.getAttribute('role')
+  if (role === 'checkbox') return 'Check box'
+  if (role === 'radio') return 'Radio button'
+  if (role === 'switch') return 'Switch'
+  if (role === 'combobox') return 'Combo box'
+  return ''
+}
+
 function projectedControl(el, id, x, v, budget) {
   if (!exposed(el) || protectedField(at(x, v))) return null
   const host = editingHost(el)
@@ -40,13 +76,26 @@ function projectedControl(el, id, x, v, budget) {
   const field = editable(el)
   const link = el.matches('a[href],[role=link]')
   const label = el.labels?.[0]
-  // A label or clickable container may wrap other form controls. Don't
-  // include their contents, even when the wrapper itself is readable.
+  // A label or clickable container may wrap other form controls. Read only
+  // the wrapper's own visible text, never the contents of fields inside it.
   const caption = node => {
-    if (!node || node.matches('input,textarea,select') || node.querySelector('textarea,[contenteditable]'))
-      return ''
-    return node.innerText
+    if (!node || node.matches('input,textarea,select')) return ''
+    if (!node.querySelector('input,textarea,select,[contenteditable]')) return node.innerText.trim()
+    const nodes = document.createNodeIterator(node, NodeFilter.SHOW_TEXT)
+    let text = ''
+    for (let n; (n = nodes.nextNode());) {
+      const owner = n.parentElement
+      if (!owner || owner.closest('input,textarea,select,[contenteditable],script,style') || !exposed(owner))
+        continue
+      text += n.data
+      if (text.length > 400) break
+    }
+    return text.trim()
   }
+  const buttonValue =
+    el.localName === 'input' &&
+    ((['button', 'submit', 'reset'].includes(el.type) && el.value.trim() && el.value) ||
+      (el.type === 'image' && el.getAttribute('alt')))
   let name = maskCardNumbers(
     el.getAttribute('aria-label') ||
     (label && exposed(label) && caption(label)) ||
@@ -54,8 +103,10 @@ function projectedControl(el, id, x, v, budget) {
     el.getAttribute('aria-placeholder') ||
     // The text in an editor belongs to the person, like the value of a field.
     (!host && caption(el)) ||
+    buttonValue ||
     el.getAttribute('title') ||
     el.querySelector('img[alt]')?.alt ||
+    browserInputLabel(el) ||
     ''
   ).trim().replace(/\s+/g, ' ').slice(0, 160).toWellFormed()
   if (el instanceof window.HTMLSelectElement && !el.multiple) {
@@ -73,7 +124,7 @@ function projectedControl(el, id, x, v, budget) {
     }
     return { id, x, v, name, options }
   }
-  if (!name && host) name = 'Rich text'
+  if (!name) name = controlKind(el, host)
   if (!name) return null
   const item = { id, x, v, name, link, field }
   if (host) item.rich = true

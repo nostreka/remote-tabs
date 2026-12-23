@@ -97,6 +97,57 @@ class Interaction(unittest.TestCase):
         self.assertEqual(choose(second)["refused"], "moved")
         self.assertEqual(self.browser.content("return this.events"), ["input", "change"] * 2)
 
+    def test_unnamed_controls(self):
+        """Usable controls without a label must appear for agents without leaking typed values or adding container noise."""
+        self.browser.content("""
+            document.body.innerHTML = `
+              <form id="up">
+                <input id="file" type="file" name="file">
+                <input id="submit" type="submit" value="Upload">
+                <input type="submit">
+                <input type="reset">
+                <input type="button" value="Run">
+                <input type="button">
+              </form>
+              <form id="wf">
+                <label>Textarea <textarea name="my-textarea">Initial</textarea></label>
+                <input type="text" value="typed-secret">
+                <input type="checkbox">
+                <input type="password" value="pw-secret">
+                <input autocomplete="cc-number" value="4111222233334444">
+                <div onclick="this.dataset.hit=1" style="width:40px;height:20px"></div>
+                <a href="#empty" style="display:inline-block;width:40px;height:20px"></a>
+              </form>`
+        """)
+        self.tab.thread = True
+        without_uploads = self.tab.inspect("map", thread=True)
+        names_no_upload = [c["name"] for c in without_uploads["controls"]]
+        self.assertNotIn("Browse\u2026", names_no_upload)
+        self.assertNotIn("File upload", names_no_upload)
+
+        scene = self.tab.inspect("map", thread=True, uploads=True)
+        names = [c["name"] for c in scene["controls"]]
+        self.assertCountEqual(
+            names,
+            ["Browse\u2026", "Upload", "Submit Query", "Reset", "Run", "Button", "Textarea", "Text field", "Check box"],
+        )
+        self.assertNotIn("Initial", str(scene["controls"]) + scene["text"])
+        self.assertNotIn("typed-secret", str(scene["controls"]) + scene["text"])
+        self.assertNotIn("pw-secret", str(scene["controls"]) + scene["text"])
+        self.assertNotIn("4111222233334444", str(scene["controls"]) + scene["text"])
+
+        area = next(c for c in scene["controls"] if c["name"] == "Textarea")
+        self.assertTrue(area["field"])
+        focus = self.send("point", x=area["x"], v=area["v"], id=area["id"])["focus"]
+        self.assertTrue(self.send("edit", id=focus["id"], value="Typed secret", start=12, end=12)["edited"])
+        after = self.tab.inspect("map", thread=True, uploads=True)
+        self.assertIn("Textarea", [c["name"] for c in after["controls"]])
+        self.assertNotIn("Typed secret", str(after["controls"]) + after["text"])
+
+        box = next(c for c in scene["controls"] if c["name"] == "Check box")
+        self.assertNotIn("refused", self.send("point", x=box["x"], v=box["v"], id=box["id"]))
+        self.assertTrue(self.browser.content("return document.querySelector('[type=checkbox]').checked"))
+
     def test_edits(self):
         """An unsaved field, choice or rich text must be reported until the page sends it, or an idle page would close over a draft."""
         self.browser.content("""
