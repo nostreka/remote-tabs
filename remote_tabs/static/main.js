@@ -862,16 +862,18 @@ view.addEventListener('pointerleave', () => {
   }
 })
 // A middle click, or a click with the shortcut key of this computer, opens a
-// link in another tab. Only the service has one.
+// link in another tab. An older worker cannot do that and would follow the link
+// in this one.
 const mac = /Mac/.test(navigator.platform)
-const elsewhere = e => windows && (e.button === 1 || (e.button === 0 && (mac ? e.metaKey : e.ctrlKey)))
+const elsewhere = e => e.button === 1 || (e.button === 0 && (mac ? e.metaKey : e.ctrlKey))
 view.addEventListener('pointerdown', e => {
   if (elsewhere(e) && canPoint() && e.pointerType !== 'touch' && e.target !== editor.el) {
     activity()
     e.preventDefault()
     track(e)
     const id = aim()?.id || exact?.id
-    if (id) enqueue({ op: 'point', button: 'middle', x: pointer.x, v: pointer.v, y: surface.y, id })
+    if (!windows) report('Ta przeglądarka nie otwiera jeszcze linków w nowych kartach.', true)
+    else if (id) enqueue({ op: 'point', button: 'middle', x: pointer.x, v: pointer.v, y: surface.y, id })
     return
   }
   if (e.button !== 0 || !canPoint() || e.target === editor.el || e.pointerType === 'touch') return

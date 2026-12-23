@@ -1279,7 +1279,11 @@ class Service(Home):
                 # It belongs to the same thread and uses the same storage. Whoever
                 # held the page when it opened the tab holds this one, too.
                 opener = self.pages[base["tab"]]
-                held = next((h for until, h in opener.holders if item["at"] <= until), holding(base))
+                at = item["at"]
+                held = [h for until, h in opener.holders if at <= until] + [holding(base)]
+                # After a change in the same millisecond it could be either one.
+                either = 1 + sum(at == until for until, _ in opener.holders)
+                held = max(held[:either], key=lambda h: h["private"])
                 front = time.monotonic() > opener.behind
                 who = {k: base[k] for k in ("peer", "environment", "thread")}
                 who.update(role="executor", generation=0)
@@ -1305,8 +1309,13 @@ class Service(Home):
             self.loading[job.tab] = job
         self.tell(opener, base["tab"])
         if not front:
-            select_tab(self.browser, opener.handle, opener.id)
-            self.shown(opener)
+            try:
+                select_tab(self.browser, opener.handle, opener.id)
+                self.shown(opener)
+            except BrowserError:
+                # That page closed itself meanwhile. The new tab stays.
+                select_tab(self.browser, self.start)
+                self.shown(None)
 
     def closed_itself(self, tab):
         with self.guard:
