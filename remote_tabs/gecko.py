@@ -49,6 +49,10 @@ def geometry(state, child, frame):
         if pointer.get("box"):
             pointer["box"] = translate(frame, pointer["box"])
         state["pointer"] = dict(pointer, x=state["pointer"]["x"], v=state["pointer"]["v"])
+    state["editors"].extend(child["editors"])
+    if rich := child.get("rich"):
+        rich["box"] = translate(frame, rich["box"])
+        state["rich"] = rich
     if field := child.get("field"):
         field["box"] = translate(frame, field["box"])
         state["field"] = field
@@ -227,7 +231,7 @@ class Gecko:
                     if len(local) == 2:
                         child["endX"], child["endY"] = local[1]
                     result = dispatch(child, depth + 1)
-                for key in ("focus", "hit"):
+                for key in ("focus", "hit", "rich"):
                     if (item := result.get(key)) and item.get("box"):
                         item["box"] = translate(frame, item["box"])
                 if choices := result.get("choices"):

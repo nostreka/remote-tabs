@@ -250,6 +250,32 @@ class Viewer(unittest.TestCase):
         self.assertEqual(selects[0]["title"], "Chose Three")
         self.assertEqual(selects[1]["refused"], "option")
 
+    def test_rich_text(self):
+        """Keys pressed before Firefox answers must reach a rich text editor once and in order."""
+        self.show("""<!doctype html><meta charset=utf-8><body style="margin:0;height:800px">
+            <div contenteditable style="position:absolute;inset:80px;outline:1px solid"></div>""")
+        exchange = self.bridge.exchange
+        replies = []
+
+        def slow(owner, q):
+            body = exchange(owner, q)
+            meta = json.loads(body[4 : 4 + int.from_bytes(body[:4], "big")])
+            replies.append((q["op"], meta.get("rich", {}).get("selection")))
+            time.sleep(0.15 if q["op"] in ("point", "insert", "key") else 0)
+            return body
+
+        with patch.object(self.bridge, "exchange", slow):
+            self.viewer.content("this.clickAt(.5, .5)")
+            # Home, Delete, End and Backspace remove the first and last letter.
+            self.press(*"xZażółć gęśląx", "\ue011", "\ue017", "\ue010", "\ue003", *" jaźń")
+            self.shortcut("a")
+            deadline = time.monotonic() + 10
+            while not any(text for _, text in replies) and time.monotonic() < deadline:
+                time.sleep(0.03)
+        self.assertEqual(next((text for _, text in replies if text), None), "Zażółć gęślą jaźń")
+        # Text that waits for a reply must travel together, or fast typing falls behind.
+        self.assertLess([op for op, _ in replies].count("insert"), 6)
+
     def test_release(self):
         """Leaving the viewer must release the host before the idle timeout."""
         released = threading.Event()

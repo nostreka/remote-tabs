@@ -121,7 +121,7 @@ async function request(q, valid, before) {
 }
 export async function exchange(q, lag, valid) {
   const started = performance.now()
-  if (['point', 'drag', 'wheel', 'key'].includes(q.op)) interaction++
+  if (['point', 'drag', 'wheel', 'key', 'insert'].includes(q.op)) interaction++
   const before = interaction
   if (lag) await delay()
   if (q.op === 'go' || q.op === 'sample' || q.op === 'attach') q.jxl = await jxl

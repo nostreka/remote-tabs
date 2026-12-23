@@ -13,7 +13,12 @@ NAVIGATION = ("go", "sample", "back", "forward", "reload")
 INPUT = (
     "hover", "leave", "point", "select", "drag", "wheel", "escape", "key", "edit", "paste", "insert"
 )
-KEYS = ("Enter", "Tab", "Escape", "ArrowDown", "ArrowUp", " ")
+KEYS = (
+    "Enter", "Tab", "Escape", " ", "Backspace", "Delete", "Home", "End", "PageUp", "PageDown",
+    "ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight",
+)
+# Page shortcuts with Ctrl. Copy, cut and paste would use the host's clipboard.
+SHORTCUTS = set("abdefghijklmnopqrstuwyz0123456789")
 
 
 def address(url):
@@ -113,7 +118,7 @@ def command(d):
         else:
             q.update(top=number("top", 34_000_000, fraction=True))
     if op in ("sync", "point", "wheel", "key", "escape", "dialog") or (
-        op == "select" and "frame" in d
+        op in ("select", "insert") and "frame" in d
     ):
         ids = d.get("strips", [])
         if (
@@ -132,7 +137,20 @@ def command(d):
         ):
             raise ValueError()
         q.update(accept=d["accept"], text=text)
-    if op == "insert":
+    if op == "insert" and "length" not in d:
+        # Rich text goes in at the caret. Only a paste can contain line breaks.
+        text = d["text"]
+        paste = d.get("paste") is True
+        if (
+            not isinstance(text, str)
+            or not text
+            or len(text.encode("utf-16-le")) > 32000
+            or not paste
+            and any(ord(c) < 32 for c in text)
+        ):
+            raise ValueError()
+        q.update(text=text, paste=paste)
+    elif op == "insert":
         # A private editor sends only the change and code point offsets. Never
         # copy a field's previous value into the command or its reply.
         n = number("length", 16000)
@@ -164,11 +182,14 @@ def command(d):
                 raise ValueError()
             q["text"] = text
     if op == "key":
-        if d["key"] not in KEYS:
+        ctrl = d.get("ctrl") is True
+        if d["key"] not in KEYS and not (ctrl and d["key"] in SHORTCUTS):
             raise ValueError()
         if d["key"] != "Tab" or "id" in d:
             q.update(id=number("id", positive=True))
-        q.update(key=d["key"], shift=d["key"] == "Tab" and d.get("shift") is True)
+        q.update(key=d["key"], shift=d.get("shift") is True, ctrl=ctrl)
+        if "count" in d:
+            q.update(count=number("count", 100, positive=True))
     return q
 
 

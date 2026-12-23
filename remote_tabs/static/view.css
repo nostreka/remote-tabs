@@ -287,6 +287,37 @@ svg {
   box-shadow: none;
   caret-color: currentColor;
 }
+/* The remote page paints the text. Show only a caret and composed text. */
+#edit.rich {
+  width: 2px;
+  padding: 0;
+  overflow: hidden;
+  border-left: 2px solid var(--caret, transparent);
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  color: transparent;
+  caret-color: transparent;
+  white-space: pre;
+  pointer-events: none;
+}
+#edit.rich:focus {
+  animation: blink 1.1s step-end infinite;
+}
+@keyframes blink {
+  50% {
+    border-color: transparent;
+  }
+}
+#composing {
+  position: absolute;
+  z-index: 5;
+  white-space: pre;
+  color: #152824;
+  background: #fff;
+  text-decoration: underline;
+  pointer-events: none;
+}
 #edit::selection {
   background: #b4e2d5;
 }
@@ -639,6 +670,9 @@ footer {
   }
   #lag span:after {
     transition: none;
+  }
+  #edit.rich:focus {
+    animation: none;
   }
 }
 

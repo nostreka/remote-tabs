@@ -4,6 +4,7 @@ import { Choices } from './choices.js'
 import { Editor } from './editor.js'
 import { Finder, PageSelection, paintSelection, previewSelection } from './text.js'
 import { showQuestion } from './question.js'
+import { pageKey } from './rich.js'
 import { embedded, exchange, fastLink, interactive, simulatedRTT, updates } from './transport.js'
 
 const sites = {
@@ -27,7 +28,7 @@ const editor = new Editor(surface, enqueue, report)
 const selection = new PageSelection(editor, report)
 const choices = new Choices(surface, enqueue, list => {
   // Firefox kept the focus on the control, so its keys work again at once.
-  keyboard = { id: list.id, space: true, list: true }
+  keyboard = focused = { id: list.id, space: true, list: true }
   highlight()
 })
 const finder = new Finder(surface, enqueue, report, activity)
@@ -45,6 +46,7 @@ let epoch = 0,
 let sceneURL,
   nextPage,
   keyboard = null,
+  focused = null, // The page control that takes keys, highlighted or not.
   pointer = null,
   exact = null,
   down = null
@@ -70,8 +72,9 @@ let lastWheel = null,
   frameErrors = 0,
   clearNotice
 
-function selectText(params) {
-  enqueue({ op: 'drag', ...params, gesture: selection.start() })
+function selectText(params, target) {
+  const draft = target?.rich ? editor.start(target) : null
+  enqueue({ op: 'drag', ...params, gesture: selection.start(), draft })
 }
 
 function report(text = '', warn = false, duration = 3200) {
@@ -135,7 +138,7 @@ function project(scene) {
         editor.close()
         selection.clear()
         move++
-        keyboard = pointer = exact = down = null
+        keyboard = focused = pointer = exact = down = null
         hint.hidden = true
         view.focus({ preventScroll: true })
         enqueue({ op: 'point', id, x, v, y: scene.y })
@@ -166,7 +169,7 @@ function stop(message) {
   $('lookup').disabled = true
   loading = false
   $('back').disabled = $('forward').disabled = $('reload').disabled = true
-  keyboard = pointer = exact = down = null
+  keyboard = focused = pointer = exact = down = null
   report('')
   delete document.body.dataset.ready
   $('splash').hidden = false
@@ -183,7 +186,7 @@ function navigate(q) {
   editor.close()
   choices.close()
   queue.length = 0
-  keyboard = pointer = exact = down = null
+  keyboard = focused = pointer = exact = down = null
   move++
   loading = true
   finder.reset()
@@ -207,10 +210,26 @@ function navigate(q) {
 
 function append(list, q) {
   const previous = list.at(-1)
+  // Rich text and held keys that wait for Firefox travel in one command.
+  if (previous?.op === q.op && previous.id === q.id && previous.rev === q.rev) {
+    if (q.op === 'insert' && q.length === undefined && !q.paste && !previous.paste) {
+      if (previous.text.length + q.text.length <= 16000) {
+        previous.text += q.text
+        return
+      }
+    } else if (q.op === 'key' && q.count && previous.count && previous.key === q.key) {
+      const count = previous.count + q.count
+      if (!previous.shift === !q.shift && !previous.ctrl === !q.ctrl && count <= 100) {
+        previous.count = count
+        return
+      }
+    }
+  }
   // Edits inside text that has not left this device can travel together.
   // Never merge across a paste, a focus change or an acknowledged edit.
   if (
     q.op === 'insert' &&
+    q.length !== undefined &&
     !q.paste &&
     previous?.op === 'insert' &&
     !previous.paste &&
@@ -428,7 +447,7 @@ async function perform(q, foreground, draft) {
       selection.reset()
       $('lookup').disabled = !interactive
       move++
-      keyboard = pointer = down = exact = null
+      keyboard = focused = pointer = down = exact = null
       hint.hidden = true
       view.style.cursor = 'default'
       failedStrips.clear()
@@ -466,7 +485,7 @@ async function perform(q, foreground, draft) {
       const resize = r.height !== surface.height
       if (!surface.draw(q, r, images, parts)) {
         askFrame()
-        return
+        if (!draft?.rich) return
       }
       if (resize && !r.reset) finder.reflow()
       if (!down && selection.current?.text) paintSelection()
@@ -494,6 +513,10 @@ async function perform(q, foreground, draft) {
       if (pointer && !scrolling && !down) {
         exact = r.pointer?.x === pointer.x && r.pointer?.v === pointer.v ? r.pointer : null
       }
+      const rich = editor.el?.confirmed && editor.el.rich
+      if (rich && r.rich?.id === editor.el.remoteId) {
+        rich.update(r.rich, !queue.some(a => a.id === r.rich.id), r.y)
+      } else if (rich) editor.close()
       editor.position()
       choices.position()
       frameErrors = 0
@@ -508,8 +531,20 @@ async function perform(q, foreground, draft) {
       document.activeElement === view &&
       !queue.some(a => a.op === 'point' || a.key === 'Tab')
     if (r.choices && canFocus) choices.open(r.choices)
+    if (['point', 'key'].includes(q.op)) focused = r.tabstop || null
+    const rich = draft?.rich || (r.rich && canFocus && ['point', 'drag', 'key'].includes(q.op))
+    if (rich && !r.rich) {
+      if (editor.el === draft) editor.close()
+    } else if (rich) {
+      const el = draft || editor.start({ ...r.rich, rich: true })
+      const commands = []
+      for (const action of el.rich.confirm(r.rich))
+        append(commands, { ...action, rev: q.rev, stamp: q.stamp })
+      queue.unshift(...commands)
+      if (editor.el === el) report('Edycja tekstu')
+    }
     if (q.op === 'point') {
-      if (draft) {
+      if (draft && !draft.rich) {
         if (
           r.focus?.id === q.id &&
           r.focus.multi === (draft.tagName === 'TEXTAREA') &&
@@ -531,18 +566,22 @@ async function perform(q, foreground, draft) {
       if (!r.frame) askFrame(60)
     } else if (q.op === 'key' && (q.key === 'ArrowDown' || q.key === 'ArrowUp')) {
       if (r.focus?.id === q.id && !queue.some(a => a.id === q.id)) editor.update(q.id, r.focus)
-      askFrame()
+      if (!r.frame) askFrame()
+      if (r.tabstop && canFocus) {
+        keyboard = r.tabstop
+        highlight()
+      }
     } else if (q.op === 'key' && canFocus && !r.reset) {
       if (r.exited) (q.shift ? $(thread ? 'lookup' : 'delay') : id).focus()
       else if (r.focus && q.key === 'Tab') editor.open(r.focus)
-      else if (r.tabstop && q.key === 'Tab') {
+      else if (r.tabstop && q.key !== 'Enter' && q.key !== ' ') {
         keyboard = r.tabstop
         highlight()
       }
     } else if (q.op === 'insert') {
       editor.advance(q.id, r)
       if (r.changed) cancelEdit(q.id)
-      askFrame(q.paste ? 0 : 85)
+      if (!r.frame) askFrame(q.paste ? 0 : 85)
     } else if (q.op === 'edit' || q.op === 'paste') {
       if (q.op === 'paste') editor.pasted(q, r, queue)
       askFrame(q.op === 'paste' ? 0 : 85)
@@ -555,7 +594,7 @@ async function perform(q, foreground, draft) {
       const wait = r.reset ? 65 : surface.scene?.loading ? 95 : [160, 300, 650, 1300, 2600, 4200][idle]
       checkAt = now() + Math.max(wait, now() - lastUser > 4500 ? 1400 : 0)
     }
-    if (q.op === 'point' || q.op === 'key') {
+    if (['point', 'key', 'insert'].includes(q.op)) {
       checkAt = Math.min(checkAt, now() + 90)
       if (thread && document.hidden && !r.reset) askFrame(90)
       if (!r.reset && pointer && !editor.el) hoverSoon()
@@ -602,7 +641,7 @@ async function perform(q, foreground, draft) {
         scrolling = false
       }
     } else {
-      if (q.op === 'point' && draft && editor.el === draft) editor.close()
+      if (draft && editor.el === draft) editor.close()
       exact = null
       report(errors[reason] || errors.render, true)
       askFrame(20)
@@ -623,7 +662,8 @@ function aim() {
   if (exact.blocked || !exact.active) return null
   if (exact.id === predicted?.id) return predicted
   const [x, y, w, h] = exact.box || [pointer.x - 3, pointer.v - 3, 6, 6]
-  return { x, y, w, h, id: exact.id, field: exact.field, multi: exact.multi, login: exact.login }
+  const { id, field, multi, login, rich } = exact
+  return { x, y, w, h, id, field, multi, login, rich }
 }
 function highlight() {
   let b = aim()
@@ -634,7 +674,7 @@ function highlight() {
       b = { id: keyboard.id, x, y, w, h }
     } else keyboard = null
   }
-  const cursor = b ? (b.field ? 'text' : 'pointer') : exact?.cursor === 'text' ? 'text' : 'default'
+  const cursor = b ? (b.field || b.rich ? 'text' : 'pointer') : exact?.cursor === 'text' ? 'text' : 'default'
   view.style.cursor = keyboard ? 'default' : cursor
   hint.hidden = !b || !!down?.drag || editor.el?.remoteId === b?.id
   if (!hint.hidden) place(hint, b.x, b.y + surface.y, b.w, b.h)
@@ -716,7 +756,7 @@ view.addEventListener('pointerdown', e => {
   activity()
   e.preventDefault()
   editor.close()
-  keyboard = null
+  keyboard = focused = null
   selection.clear()
   view.focus({ preventScroll: true })
   view.setPointerCapture(e.pointerId)
@@ -743,9 +783,9 @@ function activate(start, end) {
   }
   const { x, v, y, id, target } = start
   if (start.drag) {
-    selectText({ x, v, y, endX: end.x, endY: end.v })
+    selectText({ x, v, y, endX: end.x, endY: end.v }, target)
   } else if (id) {
-    const draft = target?.field ? editor.start(target) : null
+    const draft = target?.field || target?.rich ? editor.start(target) : null
     enqueue({ op: 'point', x, v, y, id, draft })
   } else {
     if (exact?.blocked) {
@@ -774,10 +814,12 @@ view.addEventListener('click', e => {
 view.addEventListener('dblclick', e => {
   if (!canPoint() || e.button !== 0 || e.target === editor.el || e.pointerType === 'touch') return
   const { x, v } = surface.location(e)
-  if (surface.target(x, v) || exact?.active || exact?.blocked) return
+  const target = surface.target(x, v)
+  const rich = target?.rich || exact?.rich
+  if (!rich && (target || exact?.active || exact?.blocked)) return
   e.preventDefault()
   selection.clear()
-  selectText({ x, v, y: surface.y, word: true })
+  selectText({ x, v, y: surface.y, word: true }, rich && (target?.rich ? target : { ...exact, x, y: v }))
 })
 view.addEventListener(
   'wheel',
@@ -822,29 +864,35 @@ view.addEventListener('blur', () => {
 })
 view.addEventListener('keydown', e => {
   activity()
+  const key = e.target === view && focused?.keys && !focused.list && valid() && pageKey(e)
+  if (key && !['Tab', 'Enter', 'Escape'].includes(key.key)) {
+    e.preventDefault()
+    enqueue({ op: 'key', id: focused.id, ...key, count: 1 })
+    return
+  }
   if (e.target !== view || e.metaKey || e.ctrlKey || e.altKey || !valid()) return
   if (e.key === 'Tab') {
     // At the start of the view Shift+Tab returns to the local toolbar.
     if (e.shiftKey && !keyboard) return
     e.preventDefault()
     move++
-    keyboard = pointer = exact = null
+    keyboard = focused = pointer = exact = null
     hint.hidden = true
     selection.clear()
     enqueue({ op: 'key', key: 'Tab', shift: e.shiftKey })
-  } else if (keyboard?.list && ['Enter', ' ', 'ArrowDown', 'ArrowUp'].includes(e.key)) {
+  } else if (focused?.list && ['Enter', ' ', 'ArrowDown', 'ArrowUp'].includes(e.key)) {
     // Space is the key that opens a list in Firefox on Linux.
     e.preventDefault()
-    if (!e.repeat) enqueue({ op: 'key', key: ' ', id: keyboard.id })
-  } else if (keyboard && (e.key === 'Enter' || (e.key === ' ' && keyboard.space))) {
+    if (!e.repeat) enqueue({ op: 'key', key: ' ', id: focused.id })
+  } else if (focused && (e.key === 'Enter' || (e.key === ' ' && focused.space))) {
     e.preventDefault()
-    if (!e.repeat) enqueue({ op: 'key', key: e.key, id: keyboard.id })
+    if (!e.repeat) enqueue({ op: 'key', key: e.key, id: focused.id })
   } else if (!e.shiftKey && ['Home', 'End'].includes(e.key)) {
     e.preventDefault()
     enqueue({ op: 'sync', scroll: true, force: true, y: e.key === 'Home' ? 0 : surface.height - H })
   }
   if (e.key === 'Escape' && finder.box.hidden) {
-    keyboard = null
+    keyboard = focused = null
     selection.clear()
     enqueue({ op: 'escape' })
     hint.hidden = true

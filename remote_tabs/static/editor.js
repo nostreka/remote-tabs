@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+import { RichEditor } from './rich.js'
 import { $, place, view } from './surface.js'
 
 // One bullet per code point. A Backspace in the masked field must never
@@ -26,6 +27,7 @@ export class Editor {
     Object.assign(this, { surface, send, report })
   }
   close() {
+    this.el?.rich?.close()
     if (this.el?.field.login) {
       this.el.value = ''
       this.el.digits = null
@@ -35,6 +37,11 @@ export class Editor {
   }
   start(f) {
     this.close()
+    if (f.rich) {
+      this.el = new RichEditor(f, this.surface.y, this.send, this.report).el
+      this.el.focus({ preventScroll: true })
+      return this.el
+    }
     const el = document.createElement(f.multi ? 'textarea' : 'input')
     el.id = 'edit'
     el.setAttribute('aria-label', 'Tekst w zdalnym polu')
@@ -52,10 +59,6 @@ export class Editor {
     el.spellcheck = false
     el.remoteId = f.id
     el.confirmed = false
-    el.oncompositionstart = () => {
-      if (f.login) el.range = [el.selectionStart, el.selectionEnd]
-      el.composing = true
-    }
     const changed = () => {
       el.dirty = true
       if (!f.login) {
@@ -74,9 +77,14 @@ export class Editor {
     el.oninput = e => {
       if (!e.isComposing && !el.composing) changed()
     }
-    el.oncompositionend = () => {
-      el.composing = false
-      changed()
+    // Chrome sends no input event after a composition. A masked field would
+    // read its own bullets in the one that Firefox adds, so leave it out.
+    if (!f.login) {
+      el.addEventListener('compositionstart', () => (el.composing = true))
+      el.addEventListener('compositionend', () => {
+        el.composing = false
+        changed()
+      })
     }
     el.onpaste = e => {
       e.preventDefault()
@@ -122,6 +130,7 @@ export class Editor {
     return el
   }
   paste(el, text) {
+    if (el.rich) return el.rich.paste(text)
     if (!text) return
     const insert = el.field.multi ? text.replace(/\r\n?/g, '\n') : text.replace(/[\n\r]/g, '')
     if (!insert) return
@@ -281,6 +290,7 @@ export class Editor {
   }
   position() {
     if (!this.el) return
+    if (this.el.rich) return this.el.rich.position()
     const el = this.el,
       f = el.field
     const [x, y, w, h] = f.box

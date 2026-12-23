@@ -274,7 +274,7 @@ class Home(socketserver.ThreadingUnixStreamServer):
             q = command(q)
             if private_input:
                 q["privateInput"] = True
-            elif op == "insert":
+            elif op == "insert" and "length" in q:
                 return {"refused": "protected"}, b""
             if viewport_only and op in ("attach", "sync"):
                 q["viewportOnly"] = True
