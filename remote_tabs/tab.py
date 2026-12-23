@@ -174,16 +174,20 @@ class Tab:
         data += self.encode.unpack(self.strips[ids[1]].pixels, 0, n - len(data))
         return (data, ids) if len(data) == n else (None, None)
 
+    def narrow(self, q):
+        return (
+            q["op"] == "sync"
+            and not (q["force"] or q["scroll"])
+            and self.current(q)
+            and time.monotonic() - self.full_at <= 0.7
+        )
+
     def animation_band(self, q, meta):
         # A ticker/caret often changes just a few scanlines. Limit speculative
         # reads to background polls with the same geometry and a recent full view.
         if (
             not self.band
-            or q["op"] != "sync"
-            or q["force"]
-            or q["scroll"]
-            or not self.current(q)
-            or time.monotonic() - self.full_at > 0.7
+            or not self.narrow(q)
             or any(
                 self.state.get(k) != meta.get(k)
                 for k in (
@@ -223,13 +227,30 @@ class Tab:
         allow_extra = not q.get("viewportOnly")
         refresh_top = False
         for attempt in range(2):
+            # Firefox rasterizes the page while the page itself maps its
+            # targets. Only a narrow band has to wait for the map.
+            before = self.inspect()
+            fresh = reset or before["rev"] != self.rev
+            two = allow_extra and fresh and not before["y"] and not before["locked"]
+            two = two and before["height"] > HEIGHT
+            early = min(before["height"], 2 * HEIGHT) if two else HEIGHT
+            if self.band and not (attempt or fresh) and self.narrow(q):
+                early = None
+            else:
+                self.gecko.capture(before["rev"], 0, early, viewport=not two)
             meta = self.inspect(
                 "map",
                 previous=0 if reset or refresh_top else self.rev,
+                since=before["photos"],
                 thread=self.thread,
                 privateInput=q.get("privateInput", False),
             )
             rev, y = meta["rev"], meta["y"]
+            painted = early is not None and meta["paint"] != before["paint"]
+            if early is not None:
+                # The picture is as old as this state. A target that moved since
+                # causes a paint, and the next look brings both together again.
+                meta.update({k: before[k] for k in ("paint", "loads")})
             reset = reset or rev != self.rev
             refresh_top = not y and (reset or refresh_top or 0 in meta["stale"])
             band = self.animation_band(q, meta) if not (attempt or reset) else None
@@ -239,14 +260,21 @@ class Tab:
             # Share its capture cost and avoid a round trip on the first scroll.
             if allow_extra and reset and not y and not meta["locked"] and meta["height"] > HEIGHT:
                 extra = self.inspect(
-                    "map", top=HEIGHT, ahead=True, privateInput=q.get("privateInput", False)
+                    "map",
+                    top=HEIGHT,
+                    ahead=True,
+                    since=before["photos"],
+                    privateInput=q.get("privateInput", False),
                 )
                 if extra["rev"] != rev or extra["height"] <= HEIGHT:
                     extra = None
                 else:
                     h = min(meta["height"], extra["height"], 2 * HEIGHT)
             try:
-                raw = self.gecko.image(rev, top, h, viewport=not extra)
+                if (early, two, before["rev"], before["y"]) == (h, bool(extra), rev, y):
+                    raw = self.gecko.captured(h)
+                else:
+                    raw = self.gecko.image(rev, top, h, viewport=not extra)
             except BrowserError as exc:
                 if exc.args[0] in ("changed", "capture") and not attempt:
                     allow_extra = False
@@ -267,7 +295,7 @@ class Tab:
                 raw, ahead = raw[:split], raw[split:]
             base, source = self.reference(q, y)
             shift = 0
-            self.partial = bool(band) or moved
+            self.partial = bool(band) or moved or painted
             if band:
                 a = top * DPR * ROW
                 b = a + len(raw)
@@ -291,7 +319,7 @@ class Tab:
                         self.band = (first, end - first)
             if "wait" in q and source == "frame" and not (patches or shift or meta["stale"]):
                 # Firefox painted the same picture again. Keep waiting.
-                quiet = ("paint", "loads")
+                quiet = ("paint", "loads", "photos")
                 if all(self.state.get(k) == v for k, v in meta.items() if k not in quiet):
                     self.state = meta
                     return dict(unchanged=True, rev=rev), b""

@@ -171,26 +171,43 @@ class Interaction(unittest.TestCase):
         self.assertTrue(580 < left + width <= 581)
 
     def test_link_moves_during_capture(self):
-        """A reflow between measurement and capture must move the hit box with the image."""
+        """A reflow around the measurement or the capture must move the hit box with the image."""
         self.browser.content("""
             const link = document.createElement('a')
             link.id = 'moving'
             link.href = '#moving'
-            link.style = 'position:absolute;left:540px;top:340px;width:160px;height:60px;z-index:99'
+            link.style = 'position:absolute;top:340px;width:160px;height:60px;z-index:99;background:#010203'
             document.body.append(link)
         """)
-        image = self.tab.gecko.image
+        start, collect = self.tab.gecko.capture, self.tab.gecko.captured
+        left = 540
 
-        def move(*args, **kwargs):
-            self.browser.content("document.getElementById('moving').style.left = '845px'")
-            return image(*args, **kwargs)
+        def move():
+            self.browser.content(f"document.getElementById('moving').style.left = '{left}px'")
 
-        with patch.object(self.tab.gecko, "image", side_effect=move) as snapshot:
-            scene = self.send("sync", force=True)
-        self.assertEqual(snapshot.call_count, 2)
-        link = self.send("hover", x=860, v=360)["hit"]["id"]
-        self.assertEqual(self.target(860, 360, scene), link)
-        self.assertTrue(all(b[1] == 845 for b in scene["boxes"] if b[0] == link))
+        def started(*args, **kwargs):
+            start(*args, **kwargs)
+            move()
+
+        def collected(*args):
+            move()
+            return collect(*args)
+
+        for name, seam in (("capture", started), ("captured", collected)):
+            move()
+            left += 100
+            with self.subTest(name), patch.object(self.tab.gecko, name, side_effect=seam) as calls:
+                scene = self.send("sync", force=True)
+                if name == "capture":
+                    # The picture is older than the map. The next look repairs it.
+                    self.assertEqual(calls.call_count, 1)
+                    scene = self.send("sync")
+                self.assertEqual(calls.call_count, 2)
+                link = self.send("hover", x=left + 20, v=360)["hit"]["id"]
+                self.assertEqual(self.target(left + 20, 360, scene), link)
+                self.assertTrue(all(b[1] == left for b in scene["boxes"] if b[0] == link))
+                pixel = (360 * ROW + (left + 20) * 4) * 2
+                self.assertEqual(bytes(self.tab.raw[pixel : pixel + 3]), b"\x03\x02\x01")
 
     def test_text_focus(self):
         """Unicode editing and selection must reach the intended control and stop when it loses focus."""

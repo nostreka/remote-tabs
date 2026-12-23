@@ -281,9 +281,15 @@ class Gecko:
 
     def image(self, rev, top=0, height=HEIGHT, *, viewport=True):
         """Capture pixels in place. The next capture overwrites the returned view."""
+        self.capture(rev, top, height, viewport=viewport)
+        return self.captured(height)
+
+    def capture(self, rev, top=0, height=HEIGHT, *, viewport=True):
+        # Firefox rasterizes in its parent process. The page can answer other
+        # questions until captured() collects the pixels.
         shared = self.b.shared
         shared.used = True
-        result = self.b.chrome(
+        self.b.chrome(
             SNAPSHOT,
             rev,
             str(shared.path),
@@ -294,8 +300,10 @@ class Gecko:
             viewport,
             WIDTH * HEIGHT * DPR**2 * 4,
             shared.size,
-            async_=True,
         )
+
+    def captured(self, height=HEIGHT):
+        result = self.b.chrome("this.capturing.then(arguments[0])", async_=True)
         if result != "ok":
             raise BrowserError(result)
-        return shared.view(WIDTH * DPR * height * DPR * 4)
+        return self.b.shared.view(WIDTH * DPR * height * DPR * 4)
