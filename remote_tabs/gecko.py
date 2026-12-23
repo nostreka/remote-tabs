@@ -209,11 +209,19 @@ class Gecko:
                         state["text"].append({"x": point[0], "v": point[1], "text": item["text"]})
                     elif len(state["text"]) < 12000:
                         state["text"] = (state["text"] + " " + item["text"])[:12000].lstrip()
-                elif len(controls) < 130:
+                else:
                     item["x"], item["v"] = point
                     controls.append(item)
         if controls is not None:
-            controls.sort(key=lambda c: (c["v"], c["x"]))
+            primary = sorted((c for c in controls if not c.get("unnamed")), key=lambda c: (c["v"], c["x"]))[:130]
+            room = max(0, 130 - len(primary))
+            extra = sorted((c for c in controls if c.get("unnamed")), key=lambda c: (c["v"], c["x"]))[:room]
+            merged = sorted(primary + extra, key=lambda c: (c["v"], c["x"]))
+            if not route:
+                for item in merged:
+                    if item.pop("unnamed", None):
+                        item["name"] = f'{item["name"]} ({item["x"]}, {item["v"]})'
+            state["controls"] = merged
         return options
 
     def frame_action(self, q):

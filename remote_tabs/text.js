@@ -104,6 +104,8 @@ function controlKind(el, host) {
   if (role === 'radio') return 'Radio button'
   if (role === 'switch') return 'Switch'
   if (role === 'combobox') return 'Combo box'
+  if (role === 'gridcell' && el.hasAttribute('aria-selected')) return 'Grid item'
+  if (role === 'option') return 'Option'
   return ''
 }
 
@@ -166,9 +168,14 @@ function projectedControl(el, id, x, v, budget) {
     }
     return { id, x, v, name, options }
   }
-  if (!name) name = controlKind(el, host)
+  let unnamed = false
+  if (!name) {
+    name = controlKind(el, host)
+    unnamed = el.matches('[role="gridcell"][aria-selected],[role="option"]')
+  }
   if (!name) return null
   const item = { id, x, v, name, link, field }
+  if (unnamed) item.unnamed = true
   if (host) item.rich = true
   if (el.getAttribute('aria-selected') === 'true') item.selected = true
   return item

@@ -137,7 +137,7 @@ class Page:
             tab.rev = state["rev"]
         info = {
             k: state[k]
-            for k in ("rev", "url", "title", "height", "y", "loading", "controls", "text")
+            for k in ("rev", "url", "title", "height", "y", "loading", "controls", "text", "clickModifiers")
         }
         if not snapshot:
             return info, b""

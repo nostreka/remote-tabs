@@ -41,6 +41,19 @@ class Site(BaseHTTPRequestHandler):
         elif self.path == "/empty":
             self.send_response(204)
             return self.end_headers()
+        elif self.path.startswith("/gallery-zip?ids="):
+            ids = [int(x) for x in self.path.split("ids=", 1)[1].split(",") if x.isdigit()]
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as z:
+                for i in sorted(set(ids)):
+                    z.writestr(f"photo-{i:02d}.jpg", f"original-{i:02d}".encode())
+            data = buf.getvalue()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Disposition", 'attachment; filename="originals.zip"')
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            return self.wfile.write(data)
         elif self.path == "/photo.php":
             # Every request gets another picture, and nobody may keep one.
             self.photos.append(self.path)
@@ -115,6 +128,70 @@ class Site(BaseHTTPRequestHandler):
                 });
                 const w = new Worker("/locale-worker.js");
                 w.onmessage = e => { res.worker = e.data; finish(); };
+            </script>""")
+        if self.path == "/gallery":
+            return self.wfile.write(b"""<!doctype html><style>
+              body{margin:0;font:14px sans-serif;user-select:none}
+              #bar{height:40px;display:flex;align-items:center;gap:8px;padding:0 8px;background:#eee}
+              #menu{position:fixed;top:40px;left:8px;background:#fff;border:1px solid #999;padding:4px;z-index:5}
+              #scroller{height:280px;overflow:auto;position:relative}
+              #spacer{height:1350px;position:relative}
+              .tile{position:absolute;width:100px;height:80px;background:#cde;border:2px solid transparent;box-sizing:border-box}
+              .tile[aria-selected="true"]{border-color:#06f;background:#9cf}
+            </style>
+            <div id="bar"><button id="more">More download options</button></div>
+            <div id="menu" hidden><button id="orig">Unmodified originals</button></div>
+            <div id="scroller"><div id="spacer"></div></div>
+            <script>
+              const TOTAL = 60, COLS = 4, ROW = 90, COL = 110
+              const selected = new Set()
+              let anchor = null
+              const scroller = document.getElementById('scroller')
+              const spacer = document.getElementById('spacer')
+              const render = () => {
+                const top = scroller.scrollTop
+                const firstRow = Math.max(0, Math.floor(top / ROW) - 1)
+                const lastRow = Math.min(Math.ceil(TOTAL / COLS) - 1, Math.ceil((top + scroller.clientHeight) / ROW))
+                spacer.replaceChildren()
+                for (let r = firstRow; r <= lastRow; r++) {
+                  for (let c = 0; c < COLS; c++) {
+                    const i = r * COLS + c + 1
+                    if (i > TOTAL) break
+                    const el = document.createElement('div')
+                    el.className = 'tile'
+                    el.setAttribute('role', 'gridcell')
+                    el.setAttribute('aria-selected', selected.has(i) ? 'true' : 'false')
+                    el.style.left = (10 + c * COL) + 'px'
+                    el.style.top = (10 + r * ROW) + 'px'
+                    el.onclick = e => {
+                      if (!e.isTrusted) return
+                      if (e.shiftKey && anchor !== null) {
+                        const [lo, hi] = anchor < i ? [anchor, i] : [i, anchor]
+                        for (let k = lo; k <= hi; k++) selected.add(k)
+                      } else if (e.ctrlKey || e.metaKey) {
+                        if (selected.has(i)) selected.delete(i)
+                        else selected.add(i)
+                        anchor = i
+                      } else {
+                        selected.clear()
+                        selected.add(i)
+                        anchor = i
+                      }
+                      render()
+                    }
+                    spacer.append(el)
+                  }
+                }
+              }
+              scroller.addEventListener('scroll', render)
+              document.getElementById('more').onclick = () => { document.getElementById('menu').hidden = false }
+              document.getElementById('orig').onclick = () => {
+                const a = document.createElement('a')
+                a.href = '/gallery-zip?ids=' + [...selected].sort((a, b) => a - b).join(',')
+                a.download = 'originals.zip'
+                a.click()
+              }
+              render()
             </script>""")
         if self.path == "/frame":
             return self.wfile.write(b"""<!doctype html>
@@ -1486,6 +1563,102 @@ class HomeTest(unittest.TestCase):
             while command(who, tab, op="inspect")["title"] != "note.txt:hello upload" and time.monotonic() < deadline:
                 time.sleep(0.02)
             self.assertEqual(command(who, tab, op="inspect")["title"], "note.txt:hello upload")
+
+    def test_gallery_select_and_download(self):
+        """An agent must select unnamed photos across a virtual cross-origin grid with click modifiers and download the ZIP."""
+        other = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Site))
+        threading.Thread(target=other.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(other.shutdown)
+        cross = f"http://127.0.0.1:{other.server_port}/gallery"
+        with (
+            patch.object(gecko, "address", lambda url: url if url == cross else self.only_fixture(url)),
+            self.broker() as (home, call, agent, command),
+        ):
+            who = agent("host", "gallery")
+            tab = call("open", url=self.url, **{"as": who})["tab"]
+            home.browser.content("""
+                const [src, done] = arguments
+                document.body.replaceChildren()
+                const f = document.createElement('iframe')
+                f.style.cssText = 'position:absolute;left:40px;top:30px;width:500px;height:360px;border:0'
+                f.onload = () => done(true)
+                f.src = src
+                document.body.append(f)
+            """, cross, async_=True)
+
+            def inspect(**extra):
+                return command(who, tab, 1, op="inspect", **extra)
+
+            def click(scene, target, **mods):
+                reply = command(
+                    who, tab, 1, op="point", rev=scene["rev"], y=scene["y"], frame=0,
+                    metadataOnly=True, id=target["id"], x=target["x"], v=target["v"], **mods,
+                )
+                self.assertNotIn("refused", reply)
+                return reply
+
+            scene = inspect()
+            self.assertTrue(scene["clickModifiers"])
+            tiles = [c for c in scene["controls"] if c["name"].startswith("Grid item (")]
+            self.assertGreaterEqual(len(tiles), 8)
+            # Coordinates in the unnamed grid item label must match the top-level viewport.
+            self.assertEqual(tiles[0]["name"], f'Grid item ({tiles[0]["x"]}, {tiles[0]["v"]})')
+            self.assertGreater(tiles[0]["x"], 40)
+            self.assertGreater(tiles[0]["v"], 70)
+
+            # Select 5 photos: plain click #1, Shift-click #4 (1..4), Ctrl-click #6.
+            click(scene, tiles[0])
+            scene = inspect()
+            tiles = [c for c in scene["controls"] if c["name"].startswith("Grid item (")]
+            click(scene, tiles[3], shift=True)
+            scene = inspect()
+            tiles = [c for c in scene["controls"] if c["name"].startswith("Grid item (")]
+            click(scene, tiles[5], ctrl=True)
+            scene = inspect()
+            tiles = [c for c in scene["controls"] if c["name"].startswith("Grid item (")]
+            self.assertEqual([i for i, t in enumerate(tiles) if t.get("selected")], [0, 1, 2, 3, 5])
+
+            # Scroll the virtual grid down by 450px (5 rows = 20 photos) and add 2 more with Ctrl-click.
+            self.assertGreater(
+                command(
+                    who, tab, 1, op="wheel", rev=scene["rev"], y=scene["y"], frame=0,
+                    metadataOnly=True, id=tiles[0]["id"], x=tiles[0]["x"], v=tiles[0]["v"], deltaY=450,
+                )["inner"],
+                0,
+            )
+            scene = inspect()
+            scrolled = [c for c in scene["controls"] if c["name"].startswith("Grid item (")]
+            self.assertFalse(any(t.get("selected") for t in scrolled))
+            click(scene, scrolled[0], ctrl=True)
+            scene = inspect()
+            scrolled = [c for c in scene["controls"] if c["name"].startswith("Grid item (")]
+            click(scene, scrolled[3], ctrl=True)
+            scene = inspect()
+            scrolled = [c for c in scene["controls"] if c["name"].startswith("Grid item (")]
+            self.assertEqual([i for i, t in enumerate(scrolled) if t.get("selected")], [0, 3])
+
+            # Open "More download options" menu and click "Unmodified originals".
+            more = next(c for c in scene["controls"] if c["name"] == "More download options")
+            click(scene, more)
+            scene = inspect()
+            orig = next(c for c in scene["controls"] if c["name"] == "Unmodified originals")
+            click(scene, orig)
+
+            deadline = time.monotonic() + 5
+            while not (downloads := inspect(includeDownloads=True)["downloads"]):
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.02)
+            item, = downloads
+            self.assertEqual(item["fileName"], "originals.zip")
+            self.assertNotIn("refused", command(who, tab, 1, op="download", download=item["id"], offset=0))
+            with zipfile.ZipFile(io.BytesIO(self.data)) as z:
+                names = z.namelist()
+                self.assertEqual(len(names), 7)
+                self.assertEqual(names[:5], ["photo-01.jpg", "photo-02.jpg", "photo-03.jpg", "photo-04.jpg", "photo-06.jpg"])
+                self.assertEqual(names[5:], ["photo-21.jpg", "photo-24.jpg"])
+                for name in names:
+                    num = int(name.split("-")[1].split(".")[0])
+                    self.assertEqual(z.read(name), f"original-{num:02d}".encode())
 
     def test_slow_page(self):
         """A site that does not answer must not hold other tabs or its own takeover, and a response without a page must keep the current one."""
