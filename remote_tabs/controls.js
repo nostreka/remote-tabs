@@ -39,7 +39,11 @@ if (!this.state || this.state.doc !== document) {
     ids: new WeakMap(),
     strips: new Map(),
     loads: 0,
+    photos: 0,
+    fresh: new WeakMap(),
+    trees: new WeakSet([document]),
   }
+  document.addEventListener('load', loadedPhoto, true)
 }
 const store = this.state
 // Fields somebody changed since this document loaded. Firefox reports typing,
@@ -186,6 +190,7 @@ function status() {
     locked: !!locked,
     paint: utils.paintCount,
     loads: store.loads,
+    photos: store.photos,
     loading: document.readyState !== 'complete',
     rich: richState(),
   }

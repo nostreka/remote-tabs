@@ -85,6 +85,7 @@ function movedTargets() {
 // or a layout change. Keep no image bytes or URLs in the interaction map.
 function loadedPhoto(event) {
   if (!event.isTrusted || event.target.localName !== 'img') return
+  store.fresh.set(event.target, ++store.photos)
   for (const strip of store.strips.values()) {
     if (!strip.loaded && strip.images.has(event.target)) {
       strip.loaded = true
@@ -137,6 +138,7 @@ function map(q) {
     seen = new Set()
   const anchors = new Map()
   const images = new WeakSet()
+  let late = false
   const emitted = new Set(),
     through = new Set(),
     clips = new Map()
@@ -331,9 +333,16 @@ function map(q) {
       const r = el.getBoundingClientRect()
       if (el.localName === 'img' && r.width >= 30 && r.height >= 12) {
         images.add(el)
-        // Load does not cross a shadow boundary. The same listener on
-        // the same root is registered only once by the browser.
-        el.getRootNode().addEventListener('load', loadedPhoto, true)
+        // Load does not cross a shadow boundary.
+        const tree = el.getRootNode()
+        const known = store.trees.has(tree)
+        if (!known) {
+          store.trees.add(tree)
+          tree.addEventListener('load', loadedPhoto, true)
+        }
+        // The capture may have started before this photo arrived.
+        if (q.since != null)
+          late ||= known ? store.fresh.get(el) > q.since : el.complete && !!el.currentSrc
       }
       const band = Math.floor((r.top - delta) / 120)
       if (
@@ -414,7 +423,8 @@ function map(q) {
   }
   if (!screen || state.y === 0) {
     store.strips.delete(origin)
-    store.strips.set(origin, { records: Array.from(anchors.values()), images, loaded: false })
+    store.strips.set(origin, { records: Array.from(anchors.values()), images, loaded: late })
+    if (late) store.loads++
     if (store.strips.size > 20) store.strips.delete(store.strips.keys().next().value)
   }
   if (origin === 0 && (!screen || q.previous !== state.rev || state.stale.includes(0))) {

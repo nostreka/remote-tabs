@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 // Executed in the parent process, never in the inspected page.
-const [revision, path, width, height, top, scale, viewport, capacity, room, done] = arguments
+const [revision, path, width, height, top, scale, viewport, capacity, room] = arguments
 const browser = tab
 const global = browser.browsingContext.currentWindowGlobal
+const session = this
+// A newer capture replaces one that nobody collected. The old one must not
+// write into the shared pixels when its page answers at last.
+const turn = (this.turn = (this.turn ?? 0) + 1)
 
 // Python maps the same file. Copying into it takes a few milliseconds. A
 // stream would push every frame through the kernel in small pieces.
@@ -31,7 +35,6 @@ const capture = async () => {
   // options object but treats every non-null rect as document coordinates.
   // A null rect always captures the visible view. Use it until Gecko
   // actually reads drawView, then request narrow bands directly.
-  const session = this
   const wholeView = viewport && !session.viewRects
   const rect = wholeView ? null : new w.DOMRect(0, top, width, height)
   const snapshot = await global.drawSnapshot(rect, scale, 'white', {
@@ -43,6 +46,7 @@ const capture = async () => {
   })
   let frame
   try {
+    if (session.turn !== turn) return 'capture'
     frame = new w.VideoFrame(snapshot, { timestamp: 0 })
     const region = wholeView
       ? { rect: { x: 0, y: top * scale, width: width * scale, height: height * scale } }
@@ -53,6 +57,7 @@ const capture = async () => {
     const data = this.bytes.subarray(0, size)
     const [plane] = await frame.copyTo(data, region)
     if (plane.offset !== 0 || plane.stride !== width * scale * 4) return 'format'
+    if (session.turn !== turn) return 'capture'
     share.call(session, data)
     // Only the first capture can be taller than a viewport.
     if (size > capacity) this.bytes = new w.Uint8Array(data.buffer.transfer(capacity))
@@ -62,4 +67,5 @@ const capture = async () => {
     snapshot.close()
   }
 }
-capture().then(done, () => done('capture'))
+this.capturing = capture().catch(() => 'capture')
+return true
