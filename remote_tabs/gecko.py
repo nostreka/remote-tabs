@@ -95,6 +95,7 @@ class Gecko:
             }
             self.routes = {}
             self.remaining = 12
+            self.wanted = params.get("wanted")
             self.project(state, params.get("privateInput", False))
             # Key and edit commands carry no coordinates. Keep a visible
             # point for rechecking the embedding at each level.
@@ -181,6 +182,7 @@ class Gecko:
                             "clip": frame["clip"],
                             "pointer": frame.get("pointer"),
                             "options": options,
+                            "wanted": self.wanted,
                             "context": frame["id"],
                             "rev": rev,
                         }
@@ -196,6 +198,8 @@ class Gecko:
             geometry(state, child, frame)
             if controls is None:
                 continue
+            if child.get("found"):
+                state["found"] = True
             items = child["controls"] + child["text"]
             points = [
                 [round(frame["x"] + c["x"] * frame["sx"]), round(frame["v"] + c["v"] * frame["sy"])]

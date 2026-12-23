@@ -114,7 +114,7 @@ function projectedControl(el, id, x, v, budget) {
   const host = editingHost(el)
   // The page's own controls inside an editor stay part of that editor.
   if (host ? host !== el : el.closest('[contenteditable]')) return null
-  const field = editable(el)
+  const field = editable(el) || numeric(el)
   const link = el.matches('a[href],[role=link]')
   const label = el.labels?.[0]
   // A label or clickable container may wrap other form controls. Read only
@@ -153,7 +153,7 @@ function projectedControl(el, id, x, v, budget) {
     browserInputLabel(el) ||
     ''
   ).trim().replace(/\s+/g, ' ').slice(0, 160).toWellFormed()
-  if (el instanceof window.HTMLSelectElement && !el.multiple) {
+  if (el instanceof window.HTMLSelectElement) {
     if (el.matches(':disabled')) return null
     const options = []
     for (const option of el.options) {
@@ -162,11 +162,11 @@ function projectedControl(el, id, x, v, budget) {
       // Never truncate an identifier or present an incomplete list as complete.
       const cost = label.length + value.length + 64
       if (cost > budget.remaining || !label.isWellFormed() || !value.isWellFormed())
-        return { id, x, v, name, options, truncated: true }
+        return { id, x, v, name, options, truncated: true, ...(el.multiple && { multiple: true }) }
       budget.remaining -= cost
       options.push({ id: identity(option), label, value, selected, disabled: option.matches(':disabled') })
     }
-    return { id, x, v, name, options }
+    return { id, x, v, name, options, ...(el.multiple && { multiple: true }) }
   }
   let unnamed = false
   if (!name) {
@@ -179,6 +179,30 @@ function projectedControl(el, id, x, v, budget) {
   if (host) item.rich = true
   if (el.getAttribute('aria-selected') === 'true') item.selected = true
   return item
+}
+
+// Whether a text is on the page, in view or not. It answers only for text that a
+// snapshot shows after scrolling, never for what somebody typed.
+function pageHas(text) {
+  let found = ''
+  const collect = (tree, depth) => {
+    const walker = document.createTreeWalker(tree, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, node => {
+      if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT
+      const shown = node.getClientRects().length ? exposed(node) : getComputedStyle(node).display === 'contents'
+      return node.matches('input,textarea,select,[contenteditable],script,style,noscript,template') || !shown
+        ? NodeFilter.FILTER_REJECT
+        : NodeFilter.FILTER_ACCEPT
+    })
+    for (let n; (n = walker.nextNode());) {
+      if (n.nodeType === Node.TEXT_NODE) {
+        if (n.parentElement?.getClientRects().length || n.parentNode === tree) found += n.data
+      } else if (depth < 16 && shadowRoot(n)) collect(shadowRoot(n), depth + 1)
+    }
+  }
+  collect(document.body || root, 0)
+  // Line breaks between elements depend on their layout, so compare without spaces.
+  const plain = value => value.replace(/\s+/g, '')
+  return plain(maskCardNumbers(found)).includes(plain(text))
 }
 
 function viewportText(nodes, clip) {

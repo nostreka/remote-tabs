@@ -482,6 +482,10 @@ class Tab:
             if q["frame"] != self.frame or self.partial:
                 return {"refused": "changed"}, b""
             q = dict(q, paint=self.state["paint"])
+        if op == "scheme":
+            self.acted = True
+            self.b.chrome("tab.browsingContext.prefersColorSchemeOverride = arguments[0]", q["scheme"])
+            return self.viewport(q)
         if op == "login":
             self.acted = True
             result = self.gecko.login(q)

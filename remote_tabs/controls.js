@@ -76,6 +76,12 @@ let privateInput = false
 let cardFields = null
 // Whether somebody can answer a file picker here.
 let uploads = false
+// A tab on a person's own desktop. It is often hidden, and the keyboard focus
+// stays where that person works. Nothing may open on their screen.
+let desktop = false
+// An agent asks. A person's viewer has no editor for a number yet.
+let agent = false
+const focused = () => desktop || document.hasFocus()
 const loginFields = new WeakMap()
 function identity(el) {
   if (!el) return 0
@@ -136,6 +142,9 @@ function editable(el) {
   if (el.localName !== 'input') return false
   if (['search', 'text', 'url', 'tel', 'email'].includes(el.type)) return true
   return privateInput && (el.type === 'password' || (el.type === 'number' && !!(loginKind(el) || cardField(el))))
+}
+function numeric(el) {
+  return el?.matches('input[type=number]:enabled:read-write') && !protectedField(el)
 }
 function multiline(el) {
   // A single-row search widget can use a textarea for autosizing. Its
@@ -219,7 +228,7 @@ function editingHost(el) {
 // gets the caret, and the selected text for a local copy.
 function richEditor() {
   const el = activeElement()
-  return el?.isContentEditable && document.hasFocus() && !protectedField(el) ? el : null
+  return el?.isContentEditable && focused() && !protectedField(el) ? el : null
 }
 function richState() {
   const el = richEditor()
@@ -281,7 +290,7 @@ function selectRange(el, start, end) {
 
 function field(bind) {
   const el = activeElement()
-  if (!editable(el) || el.value.length > 16000) return null
+  if (!(editable(el) || (agent && numeric(el))) || el.value.length > 16000) return null
   const login = loginKind(el)
   const previous = store.editing
   // A search form may replace its focused input when autocomplete loads.
@@ -505,7 +514,7 @@ async function key(q) {
   // Autocomplete widgets often update their input in a microtask. A rich text
   // editor reads a new caret or selection only after Firefox reports it.
   if (q.key === 'ArrowDown' || q.key === 'ArrowUp' || richEditor()) await settled()
-  if (tab && !document.hasFocus()) {
+  if (tab && !focused()) {
     // When the viewer toolbar takes over, start the next forward traversal
     // at the document boundary. Otherwise a caret can skip the first field.
     window.getSelection()?.collapse(document.body || root, 0)
@@ -561,7 +570,10 @@ function hit(x, v) {
   }
 }
 
-const settled = () => new Promise(resolve => window.requestAnimationFrame(() => resolve()))
+// A hidden document gets no animation frames.
+const settled = () => desktop && document.hidden
+  ? nextTask()
+  : new Promise(resolve => window.requestAnimationFrame(() => resolve()))
 
 function hiddenOption(option) {
   const group = option.closest('optgroup')
@@ -577,7 +589,11 @@ function hiddenOption(option) {
 // page that cancels the click or draws its own menu keeps working.
 function opened(q, input) {
   let el = null
-  const show = event => (el = event.composedTarget)
+  const show = event => {
+    el = event.composedTarget
+    // On a desktop the list would open in front of the person.
+    if (desktop) event.stopImmediatePropagation()
+  }
   const chrome = window.docShell.chromeEventHandler
   chrome.addEventListener('mozshowdropdown', show, true)
   try {
@@ -618,24 +634,28 @@ function opened(q, input) {
 function selectOption(q) {
   const node = at(q.x, q.v)
   const el = action(node)
-  if (!(el instanceof window.HTMLSelectElement) || el.multiple || identity(el) !== q.id)
+  if (!(el instanceof window.HTMLSelectElement) || el.multiple !== !!q.options || identity(el) !== q.id)
     return { refused: 'moved' }
   if (!privateInput && cardField(el)) return { refused: 'privateCard' }
   const visible = exposed(el) || el === store.opened
   if (!visible || protectedField(node) || protectedField(el) || el.matches(':disabled'))
     return { refused: 'protected' }
-  let index = -1
-  if (q.option !== null) {
-    const option = Array.prototype.find.call(el.options, o => store.ids.get(o)?.id === q.option)
-    if (!option || identity(option) !== q.option || hiddenOption(option) || option.matches(':disabled'))
+  const chosen = new Set()
+  for (const id of q.options ?? (q.option === null ? [] : [q.option])) {
+    const option = Array.prototype.find.call(el.options, o => store.ids.get(o)?.id === id)
+    if (!option || identity(option) !== id || hiddenOption(option) || option.matches(':disabled'))
       return { refused: 'option' }
-    index = option.index
+    chosen.add(option)
   }
-  if (el.selectedIndex !== index) {
-    el.selectedIndex = index
+  const options = Array.from(el.options)
+  if (options.some(o => o.selected !== chosen.has(o))) {
+    if (el.multiple) for (const option of options) option.selected = chosen.has(option)
+    // Deselecting the last option directly would select the first one again.
+    else el.selectedIndex = options.findIndex(o => chosen.has(o))
     el.dispatchEvent(new window.Event('input', { bubbles: true, composed: true }))
     el.dispatchEvent(new window.Event('change', { bubbles: true }))
   }
+  if (el.multiple) return el.isConnected ? { selected: Array.from(el.selectedOptions, o => o.value) } : {}
   // A change listener may replace the list or restore its previous selection.
   // Do not acknowledge another value or replay the events.
   const selected = el.options[el.selectedIndex]
@@ -701,6 +721,8 @@ const interrupted = refused => ({ refused, outcome: 'unknown' })
 
 // A hidden frame stops getting animation frames even while the button is down.
 function dragFrame() {
+  // A desktop tab in the background gets none at all and still takes the gesture.
+  if (desktop && document.hidden) return nextTask().then(() => true)
   return new Promise(resolve => {
     const frame = window.requestAnimationFrame(() => {
       window.clearTimeout(timer)
@@ -769,7 +791,7 @@ async function mouseDrag(q) {
 
 async function interact(q) {
   if (q.rev !== revision()) return { refused: 'changed' }
-  if (q.embedded && ['edit', 'paste', 'insert', 'key'].includes(q.op) && !document.hasFocus())
+  if (q.embedded && ['edit', 'paste', 'insert', 'key'].includes(q.op) && !focused())
     return { refused: 'focus' }
   if (q.op === 'find') return find(q.text)
   if (q.op === 'drop') return drop(q)
@@ -869,6 +891,8 @@ function run(q) {
   if (q.clip && (q.rev !== revision() || q.context !== window.browsingContext.id)) return null
   privateInput = q.privateInput === true
   uploads = q.uploads === true
+  desktop = q.desktop === true
+  agent = desktop || q.metadataOnly === true
   cardFields = null
   // A new document can be observed before its parser creates the root.
   root = document.scrollingElement || document.documentElement
