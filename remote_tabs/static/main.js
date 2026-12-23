@@ -444,9 +444,10 @@ function ask(question) {
 // The application opens the sign-in page. This view only passes on what the
 // remote page shows and asks for. It never sees the values or the answer.
 const wanted = { login: null, passkey: null }
-let told = JSON.stringify(wanted)
+let told = null
 function tellSignIn(r) {
   if (r.boxes) wanted.login = r.login ? { rev: r.rev, ...r.login } : null
+  else if (!told) return // Nothing is known before the first full view.
   wanted.passkey = r.passkey ?? null
   const text = JSON.stringify(wanted)
   if (text === told) return

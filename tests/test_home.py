@@ -992,15 +992,19 @@ class HomeTest(unittest.TestCase):
             login, rev = scene["login"], scene["rev"]
             self.assertTrue(login["sure"])
             self.assertEqual(login["url"], self.url)
-            self.assertEqual([f["kind"] for f in login["fields"]], ["username", "password", "otp"])
+            self.assertEqual([f["kind"] for f in login["fields"]], ["username", "password"])
             self.assertEqual((login["fields"][0]["name"], login["fields"][0]["label"]), ("login", "Work email"))
             self.assertNotIn("old", json.dumps(login))
-            name, password, code = (f["id"] for f in login["fields"])
+            name, password = (f["id"] for f in login["fields"])
             values = [dict(id=name, text="ala@example.com"), dict(id=password, text="zażółć 🔑")]
             sent = act(op="login", rev=rev, values=values, submit=True)
             self.assertTrue(sent["filled"])
             self.assertNotIn("zażółć", json.dumps(sent))
-            act(op="login", rev=rev, values=[dict(id=code, text="378")])
+            with home.lock:
+                home.browser.content("document.forms[0].style.display = 'none'")
+            (code,) = act(op="attach")["login"]["fields"]
+            self.assertEqual(code["kind"], "otp")
+            act(op="login", rev=rev, values=[dict(id=code["id"], text="378")])
             with home.lock:
                 log = home.browser.content("return window.wrappedJSObject.eval('JSON.stringify(log)')")
                 boxes = home.browser.content("return Array.from(document.forms[1].elements, i => i.value).join('')")
@@ -1054,6 +1058,7 @@ class HomeTest(unittest.TestCase):
             self.assertEqual(seen, dict(type="get", url=self.url))
             call("control", tab=tab, controller="owner", **{"as": owner})
             asked = command(owner, tab, op="attach")["passkey"]
+            self.assertFalse(asked["clicked"])
             self.assertEqual(asked["options"]["challenge"], "AQL_")
             self.assertEqual(asked["options"]["allowCredentials"], [dict(type="public-key", id="Bwg")])
             response = dict(clientDataJSON="e30", authenticatorData="AAE", signature="CQ")
@@ -1074,6 +1079,15 @@ class HomeTest(unittest.TestCase):
             page("stop.abort(); 0")
             self.assertNotIn("passkey", command(owner, tab, op="attach"))
             self.assertEqual(page("got"), "AbortError")
+            page("""const b = document.createElement('button'); b.textContent = 'Use key'; document.body.prepend(b)
+                b.onclick = () => navigator.credentials.get({ publicKey: { challenge: new Uint8Array(4) } }).catch(() => {}); 0""")
+            scene = command(owner, tab, op="inspect")
+            target = next(x for x in scene["controls"] if x["name"] == "Use key")
+            place = {k: target[k] for k in ("x", "v", "id")}
+            command(owner, tab, 2, op="point", rev=scene["rev"], y=scene["y"], frame=0, metadataOnly=True, **place)
+            asked = command(owner, tab, op="attach")["passkey"]
+            self.assertTrue(asked["clicked"])
+            command(owner, tab, 2, op="passkey", id=asked["id"], error="NotAllowedError")
             # A request ends with its document.
             page(ask)
             old = command(owner, tab, op="attach")["passkey"]

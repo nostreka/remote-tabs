@@ -6,9 +6,12 @@ const accountName = /user|login|e-?mail|phone|account|identifier/i
 const hint = el => (el.getAttribute('autocomplete') || '').toLowerCase()
 
 function signInFields(inputs) {
-  const usable = inputs
+  const all = inputs
     .filter(el => editable(el) && !cardField(el) && el.type !== 'search' && exposed(el))
     .sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1))
+  // Two forms are two ways to sign in. Offer one, first of all a password.
+  const main = all.find(el => loginKind(el) === 'password') ?? all.find(loginKind)
+  const usable = main ? all.filter(el => el.form === main.form) : all
   const secret = usable.filter(loginKind)
   const texts = usable.filter(el => !loginKind(el) && ['text', 'email', 'tel'].includes(el.type))
   const named = el => /\b(username|webauthn)\b/.test(hint(el))
@@ -16,7 +19,7 @@ function signInFields(inputs) {
   if (!account && secret.length) {
     // The name stands right before the first password, usually in its form.
     const before = texts.filter(
-      el => el.form === secret[0].form && el.compareDocumentPosition(secret[0]) & Node.DOCUMENT_POSITION_FOLLOWING
+      el => el.compareDocumentPosition(secret[0]) & Node.DOCUMENT_POSITION_FOLLOWING
     )
     account = loginKind(secret[0]) === 'password' ? before.at(-1) : null
   } else if (!account && texts.length < 3) {

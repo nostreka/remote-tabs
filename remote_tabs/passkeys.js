@@ -96,6 +96,7 @@ function hook() {
       context: win.browsingContext.id,
       inner: win.windowGlobalChild.innerWindowId,
       conditional: options.mediation === 'conditional',
+      clicked: win.navigator.userActivation.isActive,
       options: options.text,
     })
   }
@@ -167,6 +168,7 @@ function live({ context, inner }) {
 function settle(id, answer) {
   const request = waiting.get(id)
   waiting.delete(id)
+  w.clearTimeout(request?.timer)
   if (!waiting.size && marker.exists()) marker.remove(false)
   if (!request || !live(request)) return false
   w.remoteTabChanged(owner(request.context))
@@ -175,26 +177,34 @@ function settle(id, answer) {
 }
 
 Services.ppmm.addMessageListener('RemoteTabs:Passkey', ({ data, target }) => {
-  const { id, type, inner, conditional, options } = data
+  const { id, type, inner, conditional, clicked } = data
   const context = BrowsingContext.get(data.context)
   const global = context?.currentWindowGlobal
   // A page process speaks only for its own documents.
   if (global?.innerWindowId !== inner || global.osPid !== target.osPid || !owner(context)) return
   const answer = error => target.sendAsyncMessage('RemoteTabs:PasskeyAnswer', { id, error })
-  if (options.length > 64 * 1024) return answer('NotAllowedError')
+  if (data.options.length > 64 * 1024) return answer('NotAllowedError')
+  const options = JSON.parse(data.options)
   // Like Firefox, let a new request replace the previous one of the tab.
   for (const [other, request] of waiting)
     if (owner(request.context) === owner(context) && (!conditional || request.conditional))
       settle(other, { error: 'NotAllowedError' })
   const url = global.documentURI
-  waiting.set(++serial, {
+  const own = ++serial
+  // Nobody may ever answer, for example an older application. Like Firefox,
+  // give up in the end. A conditional request only waits in the background.
+  const limit = Math.min(Math.max(Number(options.timeout) || 300000, 60000), 600000)
+  const timer = conditional ? 0 : w.setTimeout(() => settle(own, { error: 'NotAllowedError' }), limit)
+  waiting.set(own, {
     id,
     type,
     inner,
     conditional,
+    clicked,
+    timer,
     context,
     process: target,
-    options: JSON.parse(options),
+    options,
     url: url.prePath + url.filePath,
   })
   if (!marker.exists()) marker.create(Ci.nsIFile.NORMAL_FILE_TYPE, 0o600)
@@ -213,8 +223,8 @@ function current(browser) {
       found = { ...request, id }
   }
   if (!found) return null
-  const { id, type, conditional, url, options } = found
-  return { id, type, conditional, url, options }
+  const { id, type, conditional, clicked, url, options } = found
+  return { id, type, conditional, clicked, url, options }
 }
 w.remoteTabPasskeys = {
   current,
