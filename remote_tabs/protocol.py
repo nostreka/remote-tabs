@@ -14,7 +14,8 @@ MAX_PIXELS = 1920 * 1080 * 2**2
 NAVIGATION = ("go", "sample", "back", "forward", "reload")
 # Input the page cannot take while it waits for an answer to its question.
 INPUT = (
-    "hover", "leave", "point", "select", "drag", "wheel", "escape", "key", "edit", "paste", "insert"
+    "hover", "leave", "point", "select", "drag", "wheel", "escape", "key", "edit", "paste", "insert",
+    "menu",
 )
 KEYS = (
     "Enter", "Tab", "Escape", " ", "Backspace", "Delete", "Home", "End", "PageUp", "PageDown",
@@ -133,6 +134,8 @@ def command(d, size=(WIDTH, HEIGHT)):
         "wheel",
         "dialog",
         "login",
+        "menu",
+        "image",
     ):
         raise ValueError()
     q = dict(op=op, rev=number("rev", positive=True))
@@ -157,7 +160,7 @@ def command(d, size=(WIDTH, HEIGHT)):
         if not isinstance(text, str) or not text or len(text.encode("utf-16-le")) > 512:
             raise ValueError()
         return dict(q, text=text)
-    if op in ("point", "select", "drag", "range", "wheel", "hover", "sync", "strip"):
+    if op in ("point", "select", "drag", "range", "wheel", "hover", "menu", "image", "sync", "strip"):
         q.update(y=number("y", 34_000_000, fraction=op != "strip"))
     if op == "strip":
         if size and q["y"] % height:
@@ -172,12 +175,14 @@ def command(d, size=(WIDTH, HEIGHT)):
                 frame=number("frame", positive=True),
             )
         return q
-    if op in ("point", "select", "drag", "range", "wheel", "hover"):
+    if op in ("point", "select", "drag", "range", "wheel", "hover", "menu", "image"):
         q.update(x=number("x", width - 1), v=number("v", height - 1))
     if op in ("point", "select", "wheel", "edit", "paste", "insert", "dialog") or (
         op == "hover" and "id" in d
     ):
         q.update(id=number("id", positive=True))
+    if op == "image":
+        q["image"] = number("image", positive=True)
     if op == "point" and d.get("button") == "middle":
         q["button"] = "middle"
     if op == "select":

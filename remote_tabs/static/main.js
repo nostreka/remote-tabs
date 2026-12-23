@@ -7,7 +7,7 @@ import { Finder, PageSelection, paintSelection, previewSelection } from './text.
 import { showBlocked, showQuestion } from './question.js'
 import { pageKey } from './rich.js'
 import { acceptFiles, pageChanged, showPicker } from './uploads.js'
-import { embedded, exchange, fastLink, interactive, signIn, simulatedRTT, updates } from './transport.js'
+import { embedded, exchange, fastLink, handOver, interactive, signIn, simulatedRTT, updates } from './transport.js'
 
 const sites = {
   wiki: 'https://pl.wikipedia.org/wiki/Beskid_%C5%9Al%C4%85ski',
@@ -77,6 +77,7 @@ let lastWheel = null,
 // A host that reports changes itself needs no polling.
 let push = false,
   windows = false,
+  menus = false,
   listening = 0,
   hovered = null
 
@@ -536,6 +537,7 @@ async function perform(q, foreground, draft) {
       loading = scrolling = false
       push = r.push === true
       windows = r.windows === true
+      menus = r.menus === true
       needFrame = 0
       idle = 0
       editor.close()
@@ -936,6 +938,74 @@ view.addEventListener('click', e => {
   const target = aim()
   if (target) activate({ ...pointer, target, id: target.id, y: surface.y }, pointer)
 })
+// Ask Firefox what is under the pointer. A page with a menu of its own shows
+// that one. The menu here belongs to this screen, and so does its clipboard.
+view.addEventListener('contextmenu', async e => {
+  if (e.target === editor.el) return // A local field keeps the menu of this browser.
+  e.preventDefault()
+  if (!menus || !canPoint() || e.pointerType === 'touch') return
+  activity()
+  track(e)
+  down = null
+  const spot = { x: pointer.x, v: pointer.v, y: surface.y }
+  const gen = epoch,
+    tick = ++move
+  const current = () => gen === epoch && tick === move && valid()
+  try {
+    const reply = await exchange({ op: 'menu', rev: surface.rev, ...spot }, $('delay').checked, current)
+    if (!reply) return
+    follow(60)
+    if (reply.r.menu) openMenu(reply.r.menu, spot)
+  } catch (error) {
+    // The host between this screen and the worker can be older than both.
+    if (error.message === 'request') menus = false
+    else if (current()) report(errors[error.message] || errors.moved, true)
+  }
+})
+function openMenu({ id, link, image }, spot) {
+  const text = selection.current?.text
+  const copy = (value, done) => async () => {
+    try {
+      await navigator.clipboard.writeText(value)
+      report(done)
+    } catch {
+      report('Nie udało się skopiować. Spróbuj ponownie.', true)
+    }
+  }
+  const save = async () => {
+    try {
+      const reply = await exchange({ op: 'image', rev: surface.rev, ...spot, image: image.id }, $('delay').checked, valid)
+      if (reply) handOver({ type: 'save', name: reply.r.image.name, kind: reply.r.image.type }, reply.file)
+    } catch {
+      report('Nie udało się zapisać obrazu.', true)
+    }
+  }
+  const runs = []
+  const item = (label, run, disabled = false) => ({ id: runs.push(run) - 1, label, disabled })
+  const groups = [
+    link && [
+      embedded && item('Otwórz w nowej karcie', () => enqueue({ op: 'point', button: 'middle', ...spot, id })),
+      handOver && item('Otwórz na tym komputerze', () => handOver({ type: 'openLink', url: link })),
+      item('Kopiuj adres linku', copy(link, 'Skopiowano adres linku')),
+    ],
+    image && [
+      handOver && item('Zapisz obraz', save),
+      image.url && item('Kopiuj adres obrazu', copy(image.url, 'Skopiowano adres obrazu')),
+    ],
+    text && [item('Kopiuj zaznaczenie', copy(text, 'Skopiowano zaznaczenie'))],
+    [
+      item('Wstecz', () => navigate({ op: 'back' }), $('back').disabled),
+      item('Dalej', () => navigate({ op: 'forward' }), $('forward').disabled),
+      item('Odśwież', () => navigate({ op: 'reload' }), $('reload').disabled),
+    ],
+  ]
+  choices.open({
+    name: 'Menu strony',
+    box: [spot.x, spot.v, 0, 0],
+    groups: groups.map(options => ({ label: null, options: (options || []).filter(Boolean) })).filter(g => g.options.length),
+    run: index => runs[index](),
+  })
+}
 view.addEventListener('dblclick', e => {
   if (!canPoint() || e.button !== 0 || e.target === editor.el || e.pointerType === 'touch') return
   const { x, v } = surface.location(e)
