@@ -307,7 +307,11 @@ class HomeTest(unittest.TestCase):
             stack.callback(reader.join, 5)
             stack.callback(sock.shutdown, socket.SHUT_RDWR)
 
-            self.assertEqual(call("hello", protocol=1, role="broker")["lastId"], 0)
+            hello = call("hello", protocol=1, role="broker")
+            self.assertEqual(hello["lastId"], 0)
+            # The broker in nostreka/nostreka offers kept sign-ins only under
+            # this name. A different one would switch them off without an error.
+            self.assertIs(hello.get("keptSignIns"), True)
 
             def agent(host, thread):
                 run = call("run", peer=host, environment="env", thread=thread, run="r")
