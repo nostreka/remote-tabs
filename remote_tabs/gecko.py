@@ -168,10 +168,11 @@ class Gecko:
                     if not document:
                         continue  # The frame is still loading. Its paint brings it back.
                     url, rev = document
-                    try:
-                        address(url)
-                    except ValueError:
-                        continue
+                    if url not in ("about:blank", "about:srcdoc"):
+                        try:
+                            address(url)
+                        except ValueError:
+                            continue
                     child = self.content(
                         {
                             "op": "map",
@@ -269,7 +270,13 @@ class Gecko:
                         child.update(paint=self.previous_paints.get(rev), clip=frame["clip"], context=frame["id"])
                     if len(local) == 2:
                         child["endX"], child["endY"] = local[1]
-                    result = dispatch(child, depth + 1)
+                    try:
+                        result = dispatch(child, depth + 1)
+                    except BrowserError as exc:
+                        # A click or key in a dialog frame can remove that frame at once.
+                        if exc.args[0] != "changed" or q["op"] not in ("point", "key"):
+                            raise
+                        result = {}
                 # An untouched frame says nothing about the page around it.
                 if result.pop("draft", None):
                     result["draft"] = "frame"

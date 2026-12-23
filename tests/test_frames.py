@@ -173,3 +173,60 @@ class Frames(unittest.TestCase):
             self.assertIn("refused", self.act("point", **point))
             self.scene = self.page.inspect(False)[0]
             self.assertNotEqual(point["id"], self.point("Open")["id"])
+
+    def test_blank_and_srcdoc_frames(self):
+        """Script-filled about:blank (including late-filled and unclosed) and srcdoc frames must work for agents and people."""
+        self.browser.content("""
+            window.scrollTo(0, 0)
+            document.body.innerHTML = '<p>Behind</p>' +
+              '<iframe id="dom" style="position:fixed;left:0;top:0;width:300px;height:140px;border:0"></iframe>' +
+              '<iframe id="wr" style="position:fixed;left:320px;top:0;width:300px;height:140px;border:0"></iframe>' +
+              '<iframe id="open" style="position:fixed;left:0;top:160px;width:300px;height:140px;border:0"></iframe>' +
+              '<iframe id="sd" srcdoc="<p>Srcdoc note</p><button>Srcdoc ok</button>" style="position:fixed;left:320px;top:160px;width:300px;height:140px;border:0"></iframe>'
+            const wr = document.getElementById('wr').contentDocument.wrappedJSObject
+            wr.open(); wr.write('<p>Written</p><button>Accept</button>'); wr.close()
+            const unclosed = document.getElementById('open').contentDocument.wrappedJSObject
+            unclosed.open(); unclosed.write('<p>Still open</p><button>Keep</button>')
+        """)
+        # Inspect before the DOM-filled about:blank frame has content (late-fill case).
+        early = self.page.inspect(False)[0]
+        self.assertIn("Written", early["text"])
+        self.assertIn("Still open", early["text"])
+        self.assertIn("Srcdoc note", early["text"])
+        self.assertIn("Srcdoc ok", [c["name"] for c in early["controls"]])
+
+        self.browser.content("""
+            const d = document.getElementById('dom').contentDocument
+            d.body.innerHTML = '<p>Consent banner</p><button>Decline</button><input aria-label="Note">'
+            d.querySelector('button').onclick = e => {
+              if (e.isTrusted) {
+                d.querySelector('p').textContent = 'Declined'
+                window.top.document.getElementById('dom').remove()
+              }
+            }
+        """)
+        self.scene = self.page.inspect(False)[0]
+        self.assertIn("Consent banner", self.scene["text"])
+        names = [c["name"] for c in self.scene["controls"]]
+        for expected in ("Decline", "Note", "Accept", "Keep", "Srcdoc ok"):
+            self.assertIn(expected, names)
+
+        # Typing into a field inside an about:blank frame works.
+        note = self.point("Note")
+        focus = self.act("point", **note)["focus"]
+        self.assertTrue(self.act("edit", id=focus["id"], value="ok", start=2, end=2)["edited"])
+        self.assertEqual(
+            self.browser.content("return document.getElementById('dom').contentDocument.querySelector('input').value"),
+            "ok",
+        )
+
+        # Person's view (thread=False) also gets hit boxes inside the about:blank frame.
+        person_map = self.page.tab.inspect("map")
+        decline = self.point("Decline")
+        self.assertTrue(any(b[0] == decline["id"] for b in person_map["boxes"]))
+
+        # Clicking Decline inside the about:blank frame dismisses it and reveals underlying page text.
+        self.assertNotIn("refused", self.act("point", **decline))
+        after = self.page.inspect(False)[0]
+        self.assertIn("Behind", after["text"])
+        self.assertNotIn("Consent banner", after["text"])
