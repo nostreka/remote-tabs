@@ -240,7 +240,6 @@ class Tab:
                 privateInput=q.get("privateInput", False),
             )
             rev, y = meta["rev"], meta["y"]
-            painted = early and meta["paint"] != before["paint"]
             if early:
                 # The picture is as old as this state. A target that moved since
                 # causes a paint, and the next look brings both together again.
@@ -270,7 +269,7 @@ class Tab:
                 self.clear()
             base, source = self.reference(q, y)
             shift = 0
-            self.partial = bool(band) or moved or painted
+            self.partial = bool(band) or moved
             if band:
                 a = top * DPR * ROW
                 b = a + len(raw)
