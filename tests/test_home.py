@@ -25,20 +25,72 @@ from remote_tabs.viewer import LocalServer
 
 class Site(BaseHTTPRequestHandler):
     asked, answer = threading.Event(), threading.Event()
+    accept_languages = {}
 
     def log_message(self, *_):
         pass
 
     def do_GET(self):
+        self.accept_languages[self.path] = self.headers.get("Accept-Language")
         if self.path == "/slow":
             self.asked.set()
             self.answer.wait(15)
         elif self.path == "/empty":
             self.send_response(204)
             return self.end_headers()
+        elif self.path == "/locale-worker.js":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript")
+            self.end_headers()
+            return self.wfile.write(b"""
+                const opts = Intl.DateTimeFormat().resolvedOptions();
+                postMessage({
+                    langs: [...navigator.languages],
+                    locale: opts.locale,
+                    tz: opts.timeZone,
+                    winter: new Date("2026-01-15T12:00:00Z").getTimezoneOffset(),
+                    summer: new Date("2026-07-15T12:00:00Z").getTimezoneOffset(),
+                });
+            """)
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         self.end_headers()
+        if self.path == "/locale-frame":
+            return self.wfile.write(b"""<!doctype html><script>
+                const opts = Intl.DateTimeFormat().resolvedOptions();
+                parent.postMessage({
+                    kind: "locale",
+                    langs: [...navigator.languages],
+                    locale: opts.locale,
+                    tz: opts.timeZone,
+                    winter: new Date("2026-01-15T12:00:00Z").getTimezoneOffset(),
+                    summer: new Date("2026-07-15T12:00:00Z").getTimezoneOffset(),
+                }, "*");
+            </script>""")
+        if self.path in ("/locale", "/locale-next"):
+            return self.wfile.write(b"""<!doctype html><title>pending</title>
+                <iframe src="/locale-frame"></iframe><script>
+                const opts = Intl.DateTimeFormat().resolvedOptions();
+                const res = {
+                    page: {
+                        langs: [...navigator.languages],
+                        locale: opts.locale,
+                        tz: opts.timeZone,
+                        winter: new Date("2026-01-15T12:00:00Z").getTimezoneOffset(),
+                        summer: new Date("2026-07-15T12:00:00Z").getTimezoneOffset(),
+                    },
+                    frame: null,
+                    worker: null,
+                };
+                const finish = () => {
+                    if (res.frame && res.worker) document.title = JSON.stringify(res);
+                };
+                window.addEventListener("message", e => {
+                    if (e.data && e.data.kind === "locale") { res.frame = e.data; finish(); }
+                });
+                const w = new Worker("/locale-worker.js");
+                w.onmessage = e => { res.worker = e.data; finish(); };
+            </script>""")
         if self.path == "/frame":
             return self.wfile.write(b"""<!doctype html>
               <style>body{margin:0} input,button{display:block;width:160px;height:30px;
@@ -816,3 +868,41 @@ class HomeTest(unittest.TestCase):
             self.assertTrue(call("close", tab=tab, generation=2, **{"as": owner})["closed"])
             self.assertEqual(command(owner, tab, op="inspect")["refused"], "expired")
             self.assertEqual(len(call("catalog")["catalog"]["tabs"]), 2)
+
+    def test_locale_and_time_zone(self):
+        """Pages must see the owner's whole language list and time zone in requests, frames and workers, also after a worker restart, while open tabs keep their time zone."""
+
+        def report(command, who, tab):
+            for _ in range(100):
+                title = command(who, tab, op="inspect")["title"]
+                if title.startswith("{"):
+                    return json.loads(title)
+                time.sleep(0.05)
+            self.fail("The page did not report its locale")
+
+        def check(call, command, who, languages, header):
+            Site.accept_languages.clear()
+            tab = call("open", url=self.url + "locale", **{"as": who})["tab"]
+            result = report(command, who, tab)
+            for path, part in (("", "page"), ("-frame", "frame"), ("-worker.js", "worker")):
+                self.assertEqual(Site.accept_languages["/locale" + path], header)
+                got = {k: result[part][k] for k in ("langs", "tz", "winter", "summer")}
+                want = dict(langs=languages, tz="Europe/Warsaw", winter=-60, summer=-120)
+                self.assertEqual(got, want)
+
+        english = (["en-US", "en", "pl"], "en-US,en;q=0.9,pl;q=0.8")
+        owner = {"as": {"role": "owner", "peer": "desktop"}}
+        with self.broker() as (_, call, agent, command):
+            who = agent("host", "a")
+            early = call("open", url=self.url + "locale", **{"as": who})["tab"]
+            polish = dict(languages=["pl", "en-US", "en"], timeZone="Europe/Warsaw")
+            for caller, change in (({"as": who}, polish), (owner, {"languages": ["a, b"]})):
+                self.assertEqual(call("settings", revision=0, **change, **caller)["refused"], "request")
+            self.assertEqual(call("settings", revision=0, **polish, **owner)["outcome"], "done")
+            check(call, command, who, polish["languages"], "pl,en-US;q=0.9,en;q=0.8")
+            command(who, early, 1, op="go", url=self.url + "locale-next", metadataOnly=True)
+            self.assertEqual(report(command, who, early)["page"]["tz"], "UTC")
+            changed = call("settings", revision=1, languages=english[0], **owner)
+            self.assertEqual(changed["settings"]["timeZone"], "Europe/Warsaw")
+        with self.broker() as (_, call, agent, command):
+            check(call, command, agent("host", "a"), *english)

@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 
 from .browser import LOAD_POLL, BrowserError
 from .gecko import Gecko
-from .home import IDLE_SECONDS, SCOPES, Client, Home, Page, open_tab
+from .home import IDLE_SECONDS, SCOPES, Client, Home, Page, locale, open_tab
 from .protocol import address, command, packet
 from .tab import Tab
 
@@ -200,7 +200,7 @@ class Service(Home):
 
     def create(self, page, key):
         # Containers are keyed by the verified host, environment and thread.
-        page.handle = open_tab(self.browser, list(key), page.scope)
+        page.handle = open_tab(self.browser, list(key), page.scope, *self.locale.values())
         page.tab = Tab(self.browser, self.encoder)
 
     def terminate(self):
@@ -592,8 +592,11 @@ class Service(Home):
         return None, job
 
     def op_settings(self, conn, rid, q):
-        if caller(q)["role"] != "owner" or q["scope"] not in SCOPES:
+        changes = {k: q[k] for k in ("scope", "languages", "timeZone") if k in q}
+        value = self.settings() | changes
+        if caller(q)["role"] != "owner" or value["scope"] not in SCOPES or not changes:
             raise ValueError()
+        place = locale(value)
         revision = q["revision"]
         if type(revision) is not int:
             raise ValueError()
@@ -604,7 +607,7 @@ class Service(Home):
         if revision != self.scope_revision:
             self.settle(entry, "refused", "stale")
             return {"refused": "stale", "outcome": "refused", "settings": self.settings()}, None
-        self.store_scope(q["scope"])
+        self.store_settings(value["scope"], place)
         self.settle(entry, "done")
         return {"outcome": "done", "settings": self.settings()}, None
 

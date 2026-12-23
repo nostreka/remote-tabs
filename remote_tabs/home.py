@@ -7,6 +7,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import signal
 import socketserver
 import sys
@@ -24,23 +25,39 @@ SCOPES = ("thread", "shared")
 IDLE_SECONDS = 8
 
 
+def locale(value):
+    # Bounded values from the owner's own browser. Firefox ignores an unknown one.
+    languages, zone = value.get("languages", []), value.get("timeZone")
+    if (
+        type(languages) is not list
+        or len(languages) > 16
+        or not all(type(x) is str and re.fullmatch(r"[A-Za-z0-9-]{1,35}", x) for x in languages)
+        or not (zone is None or type(zone) is str and re.fullmatch(r"[A-Za-z0-9_+/-]{1,64}", zone))
+    ):
+        raise ValueError()
+    return {"languages": languages, "timeZone": zone}
+
+
 def load_settings(path):
-    # The default storage scope for new tabs and its revision, stored together.
-    # Earlier builds wrote only the scope as plain text.
+    # The default storage scope for new tabs, its revision and the owner's
+    # locale, stored together. Earlier builds wrote only the scope as plain text.
+    unset = locale({})
     try:
         text = path.read_text()
     except FileNotFoundError:
-        return "thread", 0
+        return "thread", 0, unset
     if text in SCOPES:
-        return text, 0
+        return text, 0, unset
     try:
         value = json.loads(text)
         scope, revision = value["scope"], value["revision"]
     except (ValueError, TypeError, KeyError):
-        return "thread", 0
+        return "thread", 0, unset
     if scope not in SCOPES or type(revision) is not int or revision < 0:
-        return "thread", 0
-    return scope, revision
+        return "thread", 0, unset
+    with contextlib.suppress(ValueError):
+        return scope, revision, locale(value)
+    return scope, revision, unset
 
 
 def select(browser, handle):
@@ -48,24 +65,30 @@ def select(browser, handle):
     browser.driver("WebDriver:SwitchToWindow", handle=handle, focus=True)
 
 
-def open_tab(browser, owner, scope):
+def open_tab(browser, owner, scope, languages, zone):
     # The reserved initial window keeps Firefox alive after the last close.
     browser.switch("content")
     before = browser.driver("WebDriver:GetWindowHandles")
     name = "remote-tabs-" + hashlib.sha256(json_bytes(owner)).hexdigest()
     context = browser.chrome(
         """
-        const [name, shared] = arguments
+        const [name, shared, languages, zone] = arguments
+        // One Firefox serves one owner, so the language list can be global. The
+        // time zone belongs to the tab: travelling must not change open pages.
+        if (languages) Services.prefs.setStringPref("intl.accept_languages", languages)
         const ids = w.ContextualIdentityService
         const id = shared ? 0 : (ids.getPublicIdentities().find(x => x.name === name)
           || ids.create(name, "fingerprint", "blue")).userContextId
-        w.gBrowser.addTab("about:blank", {
+        const tab = w.gBrowser.addTab("about:blank", {
           userContextId: id, triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal()
         })
+        try { if (zone) tab.linkedBrowser.browsingContext.timezoneOverride = zone } catch {}
         return id
     """,
         name,
         scope == "shared",
+        ", ".join(languages),
+        zone,
     )
     browser.switch("content")
     after = browser.driver("WebDriver:GetWindowHandles")
@@ -128,7 +151,7 @@ class Home(socketserver.ThreadingUnixStreamServer):
         self.lock = threading.Lock()
         self.encoder = Encoder(WIDTH * DPR, HEIGHT * DPR)
         self.preference = state / "new-tabs"
-        self.scope, self.scope_revision = load_settings(self.preference)
+        self.scope, self.scope_revision, self.locale = load_settings(self.preference)
         self.scratch_at = None
         path = state / "gecko.sock"
         if path.is_socket():
@@ -137,14 +160,14 @@ class Home(socketserver.ThreadingUnixStreamServer):
         path.chmod(0o600)
 
     def settings(self):
-        return {"scope": self.scope, "revision": self.scope_revision}
+        return {"scope": self.scope, "revision": self.scope_revision, **self.locale}
 
-    def store_scope(self, scope):
+    def store_settings(self, scope, locale):
         revision = self.scope_revision + 1
         tmp = self.preference.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"scope": scope, "revision": revision}))
+        tmp.write_text(json.dumps({"scope": scope, "revision": revision, **locale}))
         tmp.replace(self.preference)
-        self.scope, self.scope_revision = scope, revision
+        self.scope, self.scope_revision, self.locale = scope, revision, locale
 
     def stop(self):
         # Called with the browser lock held, so no Gecko operation is running.
@@ -152,7 +175,7 @@ class Home(socketserver.ThreadingUnixStreamServer):
         Path(self.server_address).unlink(missing_ok=True)
 
     def create(self, page, key):
-        page.handle = open_tab(self.browser, key[:2], page.scope)
+        page.handle = open_tab(self.browser, key[:2], page.scope, *self.locale.values())
         page.tab = Tab(self.browser, self.encoder)
 
     def destroy(self, page):
@@ -233,7 +256,7 @@ class Home(socketserver.ThreadingUnixStreamServer):
         if op == "profile":
             if q["scope"] not in SCOPES:
                 raise ValueError()
-            self.store_scope(q["scope"])
+            self.store_settings(q["scope"], self.locale)
             return {}, b""
         if op == "close":
             self.destroy(page)
