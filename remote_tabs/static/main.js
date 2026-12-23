@@ -997,6 +997,10 @@ function openMenu({ id, link, image }, spot) {
       item('Wstecz', () => navigate({ op: 'back' }), $('back').disabled),
       item('Dalej', () => navigate({ op: 'forward' }), $('forward').disabled),
       item('Odśwież', () => navigate({ op: 'reload' }), $('reload').disabled),
+      // Video and sound only play on the person's own computer.
+      handOver &&
+        sceneURL?.startsWith('https://') &&
+        item('Otwórz tę stronę na tym komputerze', () => handOver({ type: 'openLink', url: sceneURL })),
     ],
   ]
   choices.open({
