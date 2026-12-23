@@ -514,7 +514,7 @@ async function key(q) {
   return { focus: field(true), tabstop: tabstop(), rich: richState() }
 }
 
-function mouse(type, x, y, buttons = 0, count = 1, button = 0) {
+function mouse(type, x, y, buttons = 0, count = 1, button = 0, modifiers = 0) {
   window.synthesizeMouseEvent(
     type,
     x,
@@ -524,6 +524,7 @@ function mouse(type, x, y, buttons = 0, count = 1, button = 0) {
       button,
       buttons,
       clickCount: count,
+      modifiers,
       inputSource: window.MouseEvent.MOZ_SOURCE_MOUSE,
     },
     { toWindow: true }
@@ -746,6 +747,7 @@ async function interact(q) {
     if (!node && (relative || q.embedded) && !status().locked) node = root
     if (!node || (!relative && identity(node) !== q.id)) return { refused: 'moved' }
     node.scrollTo({ top: relative ? node.scrollTop + q.deltaY : q.top, behavior: 'instant' })
+    if (relative) await settled()
     return { inner: node.scrollTop }
   }
   // Hover can open a menu over the original button. A stationary click
@@ -775,9 +777,10 @@ async function interact(q) {
     mouse('mouseup', x, v, 0, 1, 1)
     return {}
   }
+  const modifiers = (q.ctrl ? utils.MODIFIER_CONTROL : 0) | (q.shift ? utils.MODIFIER_SHIFT : 0)
   const list = opened(q, () => {
-    mouse('mousedown', x, v, 1)
-    mouse('mouseup', x, v)
+    mouse('mousedown', x, v, 1, 1, 0, modifiers)
+    mouse('mouseup', x, v, 0, 1, 0, modifiers)
   })
   if (list) return { choices: list }
   return { focus: field(true), tabstop: tabstop(), rich: richState() }

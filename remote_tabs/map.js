@@ -153,6 +153,7 @@ function map(q) {
     through = new Set(),
     clips = new Map()
   const controls = screen && q.thread ? new Map() : null
+  const tiles = controls ? new Map() : null
   const editors = new Set()
   const inputs = new Set()
   const optionBudget = { remaining: q.options ?? 64000 }
@@ -302,12 +303,18 @@ function map(q) {
       }
       entries.push([id, l, t - delta, right - l, bottom - t, kind, panel])
       if (target.isContentEditable) editors.add(id)
-      if (controls && !controls.has(id) && controls.size < 130) {
+      if (controls && !controls.has(id) && !tiles.has(id) && (controls.size < 130 || tiles.size < 500)) {
         const x = Math.floor((l + right) / 2),
           v = Math.floor((t + bottom) / 2)
         if (match(x, v)) {
           const item = projectedControl(target, id, x, v, optionBudget)
-          if (item) controls.set(id, item)
+          if (item) {
+            if (item.unnamed) {
+              if (tiles.size < 500) tiles.set(id, item)
+            } else if (controls.size < 130) {
+              controls.set(id, item)
+            }
+          }
         }
       }
     }
@@ -392,9 +399,15 @@ function map(q) {
   state.editors = [...editors]
   if (inputs.size) state.login = signInFields([...inputs])
   if (controls) {
-    state.controls = Array.from(controls.values()).sort((a, b) => a.v - b.v || a.x - b.x)
+    const primary = Array.from(controls.values())
+    const room = Math.max(0, 130 - primary.length)
+    const extra = room
+      ? Array.from(tiles.values()).sort((a, b) => a.v - b.v || a.x - b.x).slice(0, room)
+      : []
+    state.controls = [...primary, ...extra].sort((a, b) => a.v - b.v || a.x - b.x)
     state.text = viewportText(nodes, q.clip)
     state.optionsLeft = optionBudget.remaining
+    state.clickModifiers = true
   }
   // Only the frame currently under the pointer contributes a fresh hit.
   if (screen && q.pointer && (q.clip || q.pointer.rev === state.rev)) {

@@ -183,8 +183,14 @@ def command(d, size=(WIDTH, HEIGHT)):
         q.update(id=number("id", positive=True))
     if op == "image":
         q["image"] = number("image", positive=True)
-    if op == "point" and d.get("button") == "middle":
-        q["button"] = "middle"
+    if op == "point":
+        if d.get("button") == "middle":
+            q["button"] = "middle"
+        else:
+            if d.get("ctrl") is True:
+                q["ctrl"] = True
+            if d.get("shift") is True:
+                q["shift"] = True
     if op == "select":
         q["option"] = None if d["option"] is None else number("option", positive=True)
     if op == "drag" and d.get("word") is True:

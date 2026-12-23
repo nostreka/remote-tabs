@@ -148,6 +148,50 @@ class Interaction(unittest.TestCase):
         self.assertNotIn("refused", self.send("point", x=box["x"], v=box["v"], id=box["id"]))
         self.assertTrue(self.browser.content("return document.querySelector('[type=checkbox]').checked"))
 
+    def test_click_modifiers_and_unnamed_grid_items(self):
+        """Modified clicks must deliver trusted flags, and unnamed grid items must not crowd out buttons."""
+        self.browser.content("""
+            document.body.innerHTML = '<div role="option" aria-selected="true" style="width:40px;height:20px"></div>' +
+              '<div id="grid" style="display:grid;grid-template-columns:repeat(15,40px);gap:4px"></div>' +
+              '<button id="dl">Download</button><input aria-label="Search">'
+            const grid = document.getElementById('grid')
+            this.events = []
+            for (let i = 0; i < 150; i++) {
+              const cell = document.createElement('div')
+              cell.setAttribute('role', 'gridcell')
+              cell.setAttribute('aria-selected', i === 1 ? 'true' : 'false')
+              cell.style.cssText = 'width:40px;height:24px;background:#ccc'
+              cell.onclick = e => this.events.push([i, e.isTrusted, e.ctrlKey, e.shiftKey])
+              grid.append(cell)
+            }
+        """)
+        self.tab.thread = True
+        scene = self.tab.inspect("map", thread=True)
+        self.assertTrue(scene["clickModifiers"])
+        self.assertLessEqual(len(scene["controls"]), 130)
+        names = [c["name"] for c in scene["controls"]]
+        self.assertIn("Download", names)
+        self.assertIn("Search", names)
+        self.assertTrue(any(c["name"].startswith("Option (") and c.get("selected") for c in scene["controls"]))
+        items = [c for c in scene["controls"] if c["name"].startswith("Grid item (")]
+        self.assertGreater(len(items), 100)
+        self.assertEqual(items, sorted(items, key=lambda c: (c["v"], c["x"])))
+        self.assertTrue(items[1].get("selected"))
+        self.assertFalse(items[0].get("selected"))
+        self.assertEqual(items[0]["name"], f'Grid item ({items[0]["x"]}, {items[0]["v"]})')
+        for idx, mods in ((0, {}), (2, {"ctrl": True}), (3, {"shift": True}), (4, {"ctrl": True, "shift": True})):
+            t = items[idx]
+            self.assertNotIn("refused", self.send("point", x=t["x"], v=t["v"], id=t["id"], **mods))
+        self.assertEqual(
+            self.browser.content("return this.events"),
+            [
+                [0, True, False, False],
+                [2, True, True, False],
+                [3, True, False, True],
+                [4, True, True, True],
+            ],
+        )
+
     def test_edits(self):
         """An unsaved field, choice or rich text must be reported until the page sends it, or an idle page would close over a draft."""
         self.browser.content("""

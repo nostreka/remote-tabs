@@ -668,6 +668,7 @@ class Service(Home):
             worker=self.worker,
             lastId=self.last_id,
             uploads=True,
+            clickModifiers=True,
             signIn=True,
             views=True,
             browser={"version": self.browser.version, "platform": self.browser.platform},
