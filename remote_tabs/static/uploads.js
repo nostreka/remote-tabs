@@ -2,21 +2,22 @@
 // Files the person gives to the page: an answer to its file picker, or a drop.
 // The page gets them only once every byte has reached Firefox. The page stays
 // usable meanwhile, so the card never covers or blocks the whole view.
+import { t } from './lang.js'
 import { $ } from './surface.js'
 import { interactive, receives, upload } from './transport.js'
 
 const CHUNK = 64 * 1024,
   WINDOW = 4
-const again = 'Strona już nie czeka na pliki.'
+const again = t('This page is no longer waiting for files.', 'Strona już nie czeka na pliki.')
 const reasons = {
-  files: 'Naraz można wysłać najwyżej 500 plików.',
-  size: 'Razem pliki mogą mieć najwyżej 2 GB.',
-  space: 'Na komputerze z tą przeglądarką brakuje miejsca.',
-  multiple: 'Strona przyjmuje tu tylko jeden plik.',
-  drop: 'Strona nie przyjmuje tu plików.',
-  moved: 'Strona się przesunęła. Upuść pliki jeszcze raz.',
-  dialog: 'Najpierw odpowiedz na pytanie strony.',
-  unreadable: 'Nie udało się odczytać pliku.',
+  files: t('You can send up to 500 files at once.', 'Naraz można wysłać najwyżej 500 plików.'),
+  size: t('Files can total at most 2 GB.', 'Razem pliki mogą mieć najwyżej 2 GB.'),
+  space: t('The computer running this browser is out of space.', 'Na komputerze z tą przeglądarką brakuje miejsca.'),
+  multiple: t('This page only accepts one file here.', 'Strona przyjmuje tu tylko jeden plik.'),
+  drop: t('This page doesn’t accept files here.', 'Strona nie przyjmuje tu plików.'),
+  moved: t('The page moved. Drop the files again.', 'Strona się przesunęła. Upuść pliki jeszcze raz.'),
+  dialog: t('Answer the page’s question first.', 'Najpierw odpowiedz na pytanie strony.'),
+  unreadable: t('Couldn’t read the file.', 'Nie udało się odczytać pliku.'),
   picker: again,
   changed: again,
   stale: again,
@@ -29,7 +30,8 @@ let picker = null,
   job = null,
   refresh
 
-const amount = n => (n < 1e6 ? Math.ceil(n / 1000) + ' kB' : (n / 1e6).toFixed(n < 1e8 ? 1 : 0).replace('.', ',') + ' MB')
+const amount = n =>
+  n < 1e6 ? Math.ceil(n / 1000) + ' kB' : (n / 1e6).toFixed(n < 1e8 ? 1 : 0).replace('.', t('.', ',')) + ' MB'
 
 function render() {
   const failed = job?.failed
@@ -37,14 +39,14 @@ function render() {
   if (card.hidden) return
   const waiting = !job
   $('uploading').textContent = failed
-    ? reasons[failed] || 'Przesyłanie przerwane. Strona nic nie dostała.'
+    ? reasons[failed] || t('Upload interrupted. The page received nothing.', 'Przesyłanie przerwane. Strona nic nie dostała.')
     : !waiting
-      ? 'Przesyłam pliki do strony'
+      ? t('Sending files to the page', 'Przesyłam pliki do strony')
       : !receives
-        ? 'Strona prosi o plik, ale ta przeglądarka zdalna wymaga aktualizacji, żeby go przyjąć.'
+        ? t('This page asks for a file, but this remote browser needs an update to accept it.', 'Strona prosi o plik, ale ta przeglądarka zdalna wymaga aktualizacji, żeby go przyjąć.')
         : picker.multiple
-          ? 'Strona prosi o pliki.'
-          : 'Strona prosi o plik.'
+          ? t('This page asks for files.', 'Strona prosi o pliki.')
+          : t('This page asks for a file.', 'Strona prosi o plik.')
   const running = !!job && !failed
   $('sent').hidden = $('amount').hidden = !running
   if (running) {
@@ -55,11 +57,11 @@ function render() {
     $('sent').max = total || 1
     $('sent').value = total ? sent : 1
     $('amount').textContent =
-      (files.length > 1 ? done + ' z ' + files.length + ' · ' : '') + amount(sent) + ' z ' + amount(total)
+      (files.length > 1 ? done + t(' of ', ' z ') + files.length + ' · ' : '') + amount(sent) + t(' of ', ' z ') + amount(total)
   }
   $('choose').hidden = !receives || running || (failed && final.includes(failed) && !picker)
-  $('choose').textContent = failed && !final.includes(failed) ? 'Spróbuj ponownie' : 'Wybierz pliki'
-  $('forget').textContent = failed && !picker ? 'Zamknij' : 'Anuluj'
+  $('choose').textContent = failed && !final.includes(failed) ? t('Try again', 'Spróbuj ponownie') : t('Choose files', 'Wybierz pliki')
+  $('forget').textContent = failed && !picker ? t('Close', 'Zamknij') : t('Cancel', 'Anuluj')
 }
 
 async function run(current) {
@@ -179,9 +181,9 @@ export function acceptFiles(locate, report, after) {
   $('stage').addEventListener('drop', e => {
     if (!interactive || !receives || !e.dataTransfer?.types.includes('Files')) return
     e.preventDefault()
-    if (job && !job.failed) return report('Poczekaj, aż poprzednie pliki dotrą.', true)
+    if (job && !job.failed) return report(t('Wait for the previous files to finish.', 'Poczekaj, aż poprzednie pliki dotrą.'), true)
     const folder = [...e.dataTransfer.items].some(item => item.webkitGetAsEntry?.()?.isDirectory)
-    if (folder) return report('Folderu nie można wysłać. Wybierz pliki.', true)
+    if (folder) return report(t('Folders can’t be sent. Choose files instead.', 'Folderu nie można wysłać. Wybierz pliki.'), true)
     const files = [...e.dataTransfer.files]
     const spot = picker ? null : locate(e)
     if (files.length && (picker || spot)) start(files, picker ? { picker: picker.id } : { drop: spot })

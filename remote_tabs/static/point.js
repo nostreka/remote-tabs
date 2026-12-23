@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+import { t } from './lang.js'
 import { $, D, W, H } from './surface.js'
 import { exchange, picked, updates } from './transport.js'
 
@@ -119,7 +120,7 @@ export function picker(surface, report, prepare) {
           }
           if (error.message === 'protected') return cancel()
           prepare()
-          report('Widok się zmienił. Wskaż ponownie.', true)
+          report(t('The view changed. Point again.', 'Widok się zmienił. Wskaż ponownie.'), true)
         }
       }
       busy = false

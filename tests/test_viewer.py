@@ -133,7 +133,7 @@ class Viewer(unittest.TestCase):
             this.mouse('mousemove',r.right,y,1)
             this.mouse('mouseup',r.right,y,0)
         """)
-        self.wait("this.el('status').textContent.includes('Zaznaczono')")
+        self.wait("this.el('status').textContent.includes('Text selected')")
         self.shortcut("c")
         viewer.content("this.clickAt(.21)")
         self.shortcut("v")
@@ -245,7 +245,7 @@ class Viewer(unittest.TestCase):
             self.viewer.content("this.clickAt(.15, .15)")
             self.wait(options + ".length === 3")
             self.viewer.content(options + "[0].click()")
-            self.wait("this.el('status').textContent.includes('Lista się zmieniła')")
+            self.wait("this.el('status').textContent.includes('The list changed')")
         self.assertEqual(selects[0]["selected"], ["Three"])
         self.assertEqual(selects[0]["title"], "Chose Three")
         self.assertEqual(selects[1]["refused"], "option")
@@ -318,14 +318,14 @@ class Viewer(unittest.TestCase):
                 this.click = name => document.querySelector('#projection [aria-label="'+name+'"]').click()
                 this.click('Przycisk A')
             """)
-            self.wait("document.querySelector('#status').textContent.includes('Cel się zmienił')")
+            self.wait("document.querySelector('#status').textContent.includes('The target changed')")
             self.wait("document.querySelector('#projection [aria-label=\"Przycisk B\"]')")
             self.viewer.content("this.click('Skrzyczne · 1')")
             self.wait(
                 "document.querySelector('#projection p')?.textContent.includes('Skrzyczne') && "
                 "!document.querySelector('#projection p').textContent.includes('Gotowe')"
             )
-            self.viewer.content("this.click('Edytuj: Szukaj w przewodniku')")
+            self.viewer.content("this.click('Edit: Szukaj w przewodniku')")
             self.wait("document.querySelector('#edit.confirmed')")
             self.viewer.content("document.execCommand('insertText', false, 'Zażółć')")
             self.wait("document.querySelector('#projection p').textContent.includes('Zażółć')")
@@ -337,3 +337,23 @@ class Viewer(unittest.TestCase):
             self.assertNotEqual(owner, self.bridge.owner)
             self.bridge.release(owner)
             self.assertIsNotNone(self.bridge.owner)
+
+    def test_language(self):
+        """The viewer follows #lang=en / #lang=pl and defaults to English on a non-Polish browser."""
+        base = f"http://127.0.0.1:{self.server.server_port}/"
+        for suffix, lang, placeholder, sample in (
+            ("#sample", "en", "Test page", "Sample"),
+            ("#sample&lang=pl", "pl", "Strona testowa", "Próba"),
+            ("#sample&lang=en", "en", "Test page", "Sample"),
+        ):
+            self.viewer.navigate("go", "about:blank")
+            self.viewer.navigate("go", base + suffix)
+            self.wait("document.body.dataset.ready")
+            got = self.viewer.content("""
+                return [
+                    document.documentElement.lang,
+                    document.getElementById('url').placeholder,
+                    document.getElementById('sample').textContent,
+                ]
+            """)
+            self.assertEqual(got, [lang, placeholder, sample], suffix)

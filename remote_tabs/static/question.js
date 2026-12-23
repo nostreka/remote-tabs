@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // The page stands still until somebody answers its alert, confirm, prompt or
 // leave question. Watchers see the same card without the buttons.
+import { t } from './lang.js'
 import { $, view } from './surface.js'
 import { interactive } from './transport.js'
 
@@ -21,15 +22,16 @@ export function showQuestion(question, reply) {
   }
   const { type, origin, message, value } = question
   const leaving = type === 'beforeunload'
-  const kind = type === 'alert' ? 'Wiadomość' : 'Pytanie'
-  const from = origin ? ' z ' + new URL(origin).host : ' ze strony'
-  $('asker').textContent = leaving ? 'Opuścić tę stronę?' : kind + from
-  $('asked').textContent = leaving ? 'Niezapisane zmiany mogą zniknąć.' : message
+  const host = origin && new URL(origin).host
+  const kind = type === 'alert' ? t('Message', 'Wiadomość') : t('Question', 'Pytanie')
+  const from = host ? t(' from ', ' z ') + host : t(' from this page', ' ze strony')
+  $('asker').textContent = leaving ? t('Leave this page?', 'Opuścić tę stronę?') : kind + from
+  $('asked').textContent = leaving ? t('Unsaved changes may be lost.', 'Niezapisane zmiany mogą zniknąć.') : message
   text.hidden = type !== 'prompt' || !interactive
   text.value = value || ''
-  $('decline').textContent = leaving ? 'Zostań' : 'Anuluj'
+  $('decline').textContent = leaving ? t('Stay', 'Zostań') : t('Cancel', 'Anuluj')
   $('decline').hidden = type === 'alert'
-  $('accept').textContent = leaving ? 'Opuść stronę' : 'OK'
+  $('accept').textContent = leaving ? t('Leave page', 'Opuść stronę') : 'OK'
   $('replies').hidden = !interactive
   $('waits').hidden = interactive
   if (interactive && document.hasFocus()) {

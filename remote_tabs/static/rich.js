@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+import { t } from './lang.js'
 import { $, view } from './surface.js'
 
 const mac = /Mac|iP(hone|ad)/.test(navigator.platform)
@@ -45,7 +46,7 @@ export class RichEditor {
     const el = (this.el = document.createElement('textarea'))
     Object.assign(el, { id: 'edit', className: 'rich', rich: this, remoteId: id, confirmed: false })
     el.field = { id }
-    el.setAttribute('aria-label', 'Tekst w zdalnym edytorze')
+    el.setAttribute('aria-label', t('Remote text editor', 'Tekst w zdalnym edytorze'))
     this.preview = document.createElement('span')
     this.preview.id = 'composing'
     this.reseed()
@@ -120,14 +121,14 @@ export class RichEditor {
   paste(text) {
     text = text.replace(/\r\n?/g, '\n')
     if (!text) return
-    if (text.length > 16000) return this.report('Wklej naraz najwyżej 16 000 znaków.', true)
+    if (text.length > 16000) return this.report(t('Paste at most 16,000 characters at once.', 'Wklej naraz najwyżej 16 000 znaków.'), true)
     this.put({ op: 'insert', text, paste: true })
     this.reseed()
   }
   copy(e) {
     e.preventDefault()
     if (this.selection) e.clipboardData.setData('text/plain', this.selection)
-    else this.report('Skopiuj ponownie po zaznaczeniu tekstu.', true)
+    else this.report(t('Copy again after the text is selected.', 'Skopiuj ponownie po zaznaczeniu tekstu.'), true)
     return !!this.selection
   }
   // Input can start before Firefox confirms the click.

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
+import { t } from './lang.js'
 import { RichEditor } from './rich.js'
 import { $, place, view } from './surface.js'
+
+const tooLong = t('That text is too long for this field.', 'Wpisany tekst przekracza limit pola.')
 
 // One bullet per code point. A Backspace in the masked field must never
 // leave half a surrogate pair in Firefox, even after reconnecting.
@@ -44,10 +47,10 @@ export class Editor {
     }
     const el = document.createElement(f.multi ? 'textarea' : 'input')
     el.id = 'edit'
-    el.setAttribute('aria-label', 'Tekst w zdalnym polu')
+    el.setAttribute('aria-label', t('Remote text field', 'Tekst w zdalnym polu'))
     if (f.login) {
       el.type = 'password'
-      el.setAttribute('aria-label', f.login === 'otp' ? 'Kod jednorazowy' : 'Hasło')
+      el.setAttribute('aria-label', f.login === 'otp' ? t('One-time code', 'Kod jednorazowy') : t('Password', 'Hasło'))
       if (f.login === 'otp') el.inputMode = 'numeric'
       el.masked = 0
       el.changes = []
@@ -136,7 +139,7 @@ export class Editor {
     if (!insert) return
     const available = el.maxLength - el.value.length + el.selectionEnd - el.selectionStart
     if (insert.length > available && el.field.login !== 'otp') {
-      this.report('W tym polu zmieści się jeszcze ' + available + ' znaków.', true)
+      this.report(t('Characters left in this field: ', 'Pozostałe znaki w tym polu: ') + available, true)
       return
     }
     if (el.field.login) return this.login(el, insert, el.selectionStart, el.selectionEnd, true)
@@ -153,7 +156,7 @@ export class Editor {
     const action = loginEdit(el, text, start, end, paste)
     if (!action) {
       mask(el, el.masked, start, end)
-      this.report('Wpisany tekst przekracza limit pola.', true)
+      this.report(tooLong, true)
     } else if (el.confirmed) this.send(action)
     else el.changes.push(action)
   }
@@ -211,7 +214,7 @@ export class Editor {
         const to = commands.length ? start + change.end : end
         const action = loginEdit(el, change.text, start + change.start, to, change.paste)
         if (!action) {
-          this.report('Wpisany tekst przekracza limit pola.', true)
+          this.report(tooLong, true)
           break
         }
         commands.push(action)
@@ -226,7 +229,7 @@ export class Editor {
     el.setSelectionRange(start, end)
     if (el.dirty) {
       if (f.value.length - (end - start) + typed.length > el.maxLength) {
-        this.report('Wpisany tekst przekracza limit pola.', true)
+        this.report(tooLong, true)
       } else {
         el.setRangeText(typed, start, end, 'end')
         el.setSelectionRange(start + anchor, start + caret)
@@ -286,7 +289,7 @@ export class Editor {
       } else queue.shift()
     }
     this.update(q.id, result)
-    this.report('Strona zmieniła wklejony tekst.')
+    this.report(t('The page changed the pasted text.', 'Strona zmieniła wklejony tekst.'))
   }
   position() {
     if (!this.el) return
