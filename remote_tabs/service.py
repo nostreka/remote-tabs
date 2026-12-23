@@ -39,6 +39,8 @@ UNUSED_SECONDS = 4 * 60 * 60
 # The owner can open the address of a lost page again for this long.
 LOST_SECONDS = 30 * 24 * 60 * 60
 LOST_TABS = 100
+# Shorter than the driver connection, the broker and its clients wait.
+CLEAR_SECONDS = 20
 # Control replies never wait for pixels. Large frames wait while this many
 # bytes are still on their way to the broker.
 SMALL = 64 * 1024
@@ -164,6 +166,8 @@ class SharedPage(Page):
         self.draft = None
         # At the limit Firefox gets one question about edits: None, "asked", "answered".
         self.recheck = None
+        # The size to keep while the page has no Firefox tab.
+        self.layout = None
         # The lost tab whose address this one opened again.
         self.replaces = None
 
@@ -214,12 +218,15 @@ class SharedPage(Page):
     def viewer(self, peer, browser, encoder):
         if peer not in self.viewers:
             view = View(self.scope)
-            view.handle, view.id, view.key = self.handle, self.id, self.key
+            view.key = self.key
             view.tab = Tab(browser, encoder)
             view.tab.thread = True
             view.tab.rev = self.tab.rev
             self.viewers[peer] = view
-        return self.viewers[peer]
+        view = self.viewers[peer]
+        # A page that opened again has another Firefox tab.
+        view.handle, view.id, view.scope = self.handle, self.id, self.scope
+        return view
 
     def trim(self, now):
         super().trim(now)
@@ -308,6 +315,11 @@ class Service(Home):
         )
         self.shown(page)
         page.tab = Tab(self.browser, self.encoder)
+        if page.layout:
+            # The page opens again in a new Firefox tab, as big as before.
+            self.browser.layouts[page.id] = page.layout
+            self.browser.lay_out(*page.layout.size)
+            page.layout = None
 
     def terminate(self):
         os.kill(os.getpid(), signal.SIGTERM)
@@ -414,10 +426,14 @@ class Service(Home):
         # Rechecked when the authority changes and again just before dispatch.
         if self.failed:
             return "expired"
+        if job.kind == "renew":
+            return None if job.tab in self.records else "expired"
         if job.conn is not self.broker:
             return "revoked"
         if job.cancelled:
             return job.cancelled
+        if job.kind == "signins":
+            return None
         if job.kind == "open":
             bound = job.who["role"] == "executor" and self.runs.get(binding(job.who))
             if job.tab not in self.records:
@@ -517,6 +533,7 @@ class Service(Home):
             signIn=True,
             browser={"version": self.browser.version, "platform": self.browser.platform},
             settings=self.settings(),
+            keptSignIns=True,
             admission="held" if self.draining else "open",
             catalog=self.catalog(),
         )
@@ -861,6 +878,54 @@ class Service(Home):
         self.settle(entry, "done")
         return {"outcome": "done", "settings": self.settings()}, None
 
+    def op_stay(self, conn, rid, q):
+        # The person is about to sign in, and a page keeps its container. Open
+        # it again in the shared session, still in their hands and as private.
+        who = caller(q)
+        if who["role"] != "owner":
+            raise ValueError()
+        tab = name(q["tab"], 64)
+        entry, duplicate = self.enter(rid, q, "stay", tab)
+        if duplicate:
+            return duplicate, None
+        job = Job(conn, rid, "reply", tab, who=who, entry=entry)
+        if reason := self.deny(who, tab, True, q.get("generation")):
+            self.settle(entry, "refused", reason)
+            return self.finish(job, {"refused": reason}), None
+        if self.scope != "shared":
+            self.store_settings("shared", self.locale)
+        record = self.records[tab]
+        if record["partition"] != "shared":
+            self.pages[tab].scope = "shared"
+            record.update(partition="shared", generation=record["generation"] + 1)
+            self.touch(record)
+            self.remember(tab)
+            self.jobs.appendleft(self.renewal(tab))
+        self.settle(entry, "done")
+        job.reply = {"settings": self.settings()}
+        return None, job
+
+    def op_signins(self, conn, rid, q):
+        # List the kept sites, sign out of one, or clear them all.
+        op = q["op"]
+        if caller(q)["role"] != "owner":
+            raise ValueError()
+        site = name(q["site"], 253) if op == "signout" else None
+        entry = None
+        if op != "signins":
+            entry, duplicate = self.enter(rid, q, op)
+            if duplicate:
+                return duplicate, None
+        self.jobs.append(
+            Job(conn, rid, "signins", who=caller(q), q={"op": op, "site": site}, entry=entry)
+        )
+        return None, None
+
+    @staticmethod
+    def renewal(tab, q=None):
+        # No device waits for this. The person's own page must not wait for others.
+        return Job(Nobody, None, "renew", tab, who=dict(role="owner", peer=None), q=q)
+
     def op_catalog(self, conn, rid, q):
         return {"catalog": self.catalog()}, None
 
@@ -890,6 +955,10 @@ class Service(Home):
         "control": op_control,
         "close": op_close,
         "settings": op_settings,
+        "stay": op_stay,
+        "signins": op_signins,
+        "signout": op_signins,
+        "signoutall": op_signins,
         "catalog": op_catalog,
         "outcome": op_outcome,
     }
@@ -1105,6 +1174,8 @@ class Service(Home):
     def dispatch(self, job):
         # Under the guard, right after check(). A waiting view comes here again
         # before every look, because control can have changed meanwhile.
+        if job.kind == "signins":
+            return
         job.page = job.page or self.pages[job.tab]
         if job.kind == "command":
             # check() verified the holder under this lock. Also require a
@@ -1272,8 +1343,120 @@ class Service(Home):
             return result
         return {"attached": len(paths)}
 
+    def places(self):
+        """The address and site of every open Firefox tab."""
+        return self.browser.window("return w.remoteTabSignIns.pages()")
+
+    def vacate(self, tab, page):
+        """Close a page's Firefox tab and return the command that loads the same address again.
+
+        Its viewers keep what they have seen, so they get the new document like
+        after any navigation.
+        """
+        q = {"op": "inspect"}  # A blank tab stays blank.
+        if page.handle:
+            url, _ = self.places().get(str(page.id), (None, None))
+            with contextlib.suppress(ValueError):
+                q = dict(op="go", url=address(url), metadataOnly=True)
+            page.layout = self.browser.layouts.get(page.id)
+            self.destroy(page)
+            self.shown(None)
+            with self.guard:
+                self.uploads.forget(tab)
+        page.handle = page.tab = None
+        page.id = 0
+        page.awake = False
+        page.downloads = {}
+        return q
+
+    def sign_ins(self, job):
+        """List the sites the shared session keeps, after signing out if asked."""
+        op, site = job.q["op"], job.q["site"]
+        outcome = "done"
+        closed = []
+        with self.lock:
+            try:
+                if self.stopping or self.failed:
+                    raise BrowserError("stopping")
+                if op != "signins" and not self.sign_out(site, closed):
+                    raise BrowserError("signout")
+                sites = self.browser.window("w.remoteTabSignIns.list(arguments[0])", async_=True)
+                if sites is None:
+                    raise BrowserError("signins")
+                meta = {"sites": sites}
+            except BrowserError:
+                meta, outcome = {"refused": "render"}, "unknown"
+            except (ConnectionError, TimeoutError):
+                meta, outcome = {"refused": "expired"}, "unknown"
+                self.firefox_stopped()
+        with self.guard:
+            self.settle(job.entry, outcome)
+            reply = self.finish(job, meta)
+            if self.failed:
+                self.purge()
+        job.conn.send(reply)
+        # Open the pages again before anything else can find them closed.
+        for opening in closed:
+            with self.guard:
+                if opening.tab not in self.records:
+                    self.refuse(opening, "expired")
+                    continue
+                self.dispatch(opening)
+            if reply := self.execute(opening):
+                opening.conn.send(*reply)
+
+    def sign_out(self, site, closed):
+        # Close the pages first. An open one could store its session again on
+        # the way out, or come back signed in from the history.
+        places = self.places()
+        with self.guard:
+            pages = [(t, p) for t, p in self.pages.items() if p.scope == "shared" and p.handle]
+        for tab, page in pages:
+            loading = self.loading.get(tab)
+            target = loading.q.get("url") if loading else None
+            found = {places.get(str(page.id), (None, None))[1]}
+            if target:
+                found.add(self.browser.window("return w.remoteTabSignIns.site(arguments[0])", target))
+            # Nobody knows yet where a step through the history leads.
+            unknown = loading and not target and loading.q["op"] != "reload"
+            if site is not None and site not in found and not unknown:
+                continue
+            with contextlib.suppress(BrowserError):  # The window may have closed.
+                q = self.vacate(tab, page)
+                if target:
+                    q = dict(op="go", url=target, metadataOnly=True)
+                if loading:
+                    closed.append(self.interrupted(loading, q))
+                else:
+                    closed.append(self.renewal(tab, q))
+        # A full profile on a busy host can take longer than other scripts may.
+        self.browser.patience(CLEAR_SECONDS)
+        try:
+            return self.browser.window("w.remoteTabSignIns.clear(...arguments)", site, async_=True)
+        finally:
+            self.browser.patience()
+
+    def interrupted(self, job, q):
+        """Start a navigation over whose tab was closed. Its caller still gets one reply."""
+        with self.guard:
+            del self.loading[job.tab]
+            view, job.view = job.view, None
+            if job.kind != "command":
+                return job  # An open, which creates its tab anyway.
+            # The page opens again whoever controls it by then. The caller
+            # reads it afterwards like any other viewer or agent.
+            if job.who["role"] == "owner":
+                editor = job.q.get("loginEditor")
+                job.q = dict(op="sync", rev=max(view.tab.rev, 1), y=0, frame=0, loginEditor=editor)
+            else:
+                job.q = {"op": "inspect"}
+            self.jobs.appendleft(job)
+        return self.renewal(job.tab, q)
+
     def execute(self, job):
         """Run one job, or end a navigation whose page arrived. None means its page is loading."""
+        if job.kind == "signins":
+            return self.sign_ins(job)
         job.started = job.started or time.monotonic()
         page = job.view or job.page
         outcome = "done"
@@ -1284,6 +1467,8 @@ class Service(Home):
             try:
                 if self.stopping or self.failed or job.view and job.tab not in self.records:
                     raise BrowserError("stopping")
+                if job.kind == "renew" and not job.q:
+                    job.q = self.vacate(job.tab, page)
                 if job.view:
                     self.shown(job.page)
                     meta, data = self.arrive(page)

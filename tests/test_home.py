@@ -53,9 +53,22 @@ class Site(BaseHTTPRequestHandler):
                     summer: new Date("2026-07-15T12:00:00Z").getTimezoneOffset(),
                 });
             """)
+        signed_in = "sid=" in (self.headers.get("Cookie") or "")
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
+        if self.path in ("/sign-in", "/tracker"):
+            self.send_header("Set-Cookie", "sid=secret; Max-Age=86400; Path=/; HttpOnly")
+        elif self.path == "/account" and signed_in:
+            self.send_header("Cache-Control", "private, max-age=3600")
         self.end_headers()
+        if self.path in ("/sign-in", "/account", "/tracker"):
+            # Real apps store their session again while the page goes away.
+            port = self.server.server_port
+            frame = "" if self.path == "/tracker" else f"http://ads.tracker.test:{port}/tracker"
+            title = "Signed in" if signed_in or self.path == "/sign-in" else "Signed out"
+            return self.wfile.write(f"""<!doctype html><title>{title}</title><iframe src="{frame}"></iframe>
+                <script>addEventListener("pagehide", () => {{ localStorage.session = 1 }})
+                if (document.title === "Signed in") localStorage.session = 1</script>""".encode())
         if self.path == "/locale-frame":
             return self.wfile.write(b"""<!doctype html><script>
                 const opts = Intl.DateTimeFormat().resolvedOptions();
@@ -113,6 +126,10 @@ class Site(BaseHTTPRequestHandler):
           </script>""")
 
 
+# What a viewer that can draw any size says about its own.
+ROOM = dict(width=900, height=700, density=2)
+
+
 class HomeTest(unittest.TestCase):
     def setUp(self):
         self.state = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -125,16 +142,24 @@ class HomeTest(unittest.TestCase):
             patch.object(
                 browser,
                 "preferences",
-                lambda base, port: prefs(base, port) | {"network.proxy.no_proxies_on": "127.0.0.1"},
+                lambda base, port: prefs(base, port)
+                | {
+                    "network.proxy.no_proxies_on": "127.0.0.1, .test, .github.io, github.io",
+                    "network.dns.localDomains": "app.one.test, www.two.test, ads.tracker.test, github.io, bob.github.io",
+                },
             )
         )
         for module in (protocol, tab, service):
             self.enterContext(patch.object(module, "address", self.only_fixture))
 
     def only_fixture(self, url):
-        if not url.startswith(self.url):
+        hosts = ("app.one.test", "www.two.test", "github.io", "bob.github.io")
+        if not url.startswith((self.url, *map(self.site, hosts))):
             raise ValueError()
         return url
+
+    def site(self, host):
+        return self.url.replace("127.0.0.1", host)
 
     @contextmanager
     def session(self):
@@ -1365,6 +1390,119 @@ class HomeTest(unittest.TestCase):
             self.assertTrue(call("close", tab=tab, generation=2, **{"as": owner})["closed"])
             self.assertEqual(command(owner, tab, op="inspect")["refused"], "expired")
             self.assertEqual(len(call("catalog")["catalog"]["tabs"]), 2)
+
+    def test_kept_sign_ins(self):
+        """A sign-in must reach every thread only after the person chose to keep it, survive a restart, and end for one site or all without touching a thread's own logins."""
+        one, two = self.site("app.one.test"), self.site("www.two.test")
+        owner = dict(role="owner", peer="desktop")
+        kept = lambda call: call("signins", **{"as": owner})["sites"]
+
+        def title(command, who, tab, expected):
+            for _ in range(100):
+                scene = command(who, tab, op="inspect")
+                if scene.get("title") == expected:
+                    return scene
+                time.sleep(0.05)
+            self.fail(f"Expected {expected}, got {scene}")
+
+        with self.broker() as (_, call, agent, command):
+            first, second = agent("host", "a"), agent("host", "b")
+            for op in ("signins", "signout", "signoutall"):
+                self.assertEqual(call(op, site="one.test", **{"as": first})["refused"], "request")
+            # A thread's own login stays there and is not listed.
+            own = call("open", url=two + "sign-in", **{"as": first})["tab"]
+            self.assertEqual(kept(call), [])
+
+            # The page was open before the choice. It moves without leaving the person's private control.
+            tab = call("open", url=one + "account", **{"as": first})["tab"]
+            self.assertEqual(call("stay", tab=tab, generation=1, **{"as": owner})["refused"], "controller")
+            self.assertEqual(call("stay", tab=tab, generation=1, **{"as": first})["refused"], "request")
+            sized = command(first, tab, 1, op="resize", width=700, height=500)
+            self.assertEqual(sized["size"][:2], [700, 500])
+            call("control", tab=tab, controller="owner", private=True, generation=1, **{"as": owner})
+            reply = call("stay", tab=tab, generation=2, **{"as": owner})
+            record = reply["record"]
+            self.assertEqual(
+                [record[k] for k in ("partition", "controller", "owner", "private", "generation")],
+                ["shared", "owner", "desktop", True, 3],
+            )
+            self.assertEqual(reply["settings"]["scope"], "shared")
+            self.assertEqual(command(first, tab, op="inspect")["refused"], "private")
+            self.assertEqual(command(owner, tab, op="attach", room=ROOM)["size"], sized["size"])
+            title(command, owner, tab, "Signed out")
+            command(owner, tab, 3, op="go", url=one + "sign-in")
+            self.assertEqual(kept(call), ["one.test"])
+            other = call("open", url=one + "account", **{"as": second})
+            self.assertEqual(other["title"], "Signed in")
+
+        with self.broker() as (_, call, agent, command):
+            first, second = agent("host", "a"), agent("host", "b")
+            here = call("open", url=one + "account", **{"as": second})
+            self.assertEqual(here["title"], "Signed in")
+            there = call("open", url=two + "sign-in", **{"as": first})["tab"]
+            self.assertEqual(kept(call), ["one.test", "two.test"])
+            # Somebody watching must not be left with the signed-in picture.
+            sized = command(second, here["tab"], 1, op="resize", width=700, height=500)
+            view = command(owner, here["tab"], op="attach", room=ROOM)
+            seen = {k: view[k] for k in ("rev", "y", "frame")}
+            sync = dict(op="sync", wait=8000, **seen)
+            watching = self.send("command", tab=here["tab"], command=sync, **{"as": owner})
+            self.assertEqual(call("signout", site="one.test", **{"as": owner})["sites"], ["two.test"])
+            shown = self.receive(watching)
+            self.assertEqual((shown.get("reset"), shown.get("title")), (True, "Signed out"))
+            self.assertEqual(shown["size"], sized["size"])
+            self.assertEqual(command(first, there, op="inspect")["title"], "Signed in")
+            command(first, there, 1, op="go", url=two + "account", metadataOnly=True)
+            self.assertEqual(call("signoutall", **{"as": owner})["sites"], [])
+            title(command, first, there, "Signed out")
+            call("settings", scope="thread", revision=1, **{"as": owner})
+            back = call("open", url=two + "account", **{"as": first})
+            self.assertEqual((back["title"], back["record"]["partition"]), ("Signed in", "thread"))
+
+    def test_sign_out_edges(self):
+        """Signing out of a shared hosting domain must spare the sites under it, and a page that was loading must open again and answer whoever loaded it."""
+        owner = {"as": dict(role="owner", peer="desktop")}
+        with self.broker() as (_, call, agent, command):
+            who = agent("host", "a")
+            call("settings", scope="shared", revision=0, **owner)
+            for host in ("github.io", "bob.github.io"):
+                tab = call("open", url=self.site(host) + "sign-in", **{"as": who})["tab"]
+                call("close", tab=tab, generation=1, **owner)
+            self.assertEqual(call("signins", **owner)["sites"], ["bob.github.io", "github.io"])
+            self.assertEqual(call("signout", site="github.io", **owner)["sites"], ["bob.github.io"])
+            for host, title in (("github.io", "Signed out"), ("bob.github.io", "Signed in")):
+                page = call("open", url=self.site(host) + "account", **{"as": who})
+                self.assertEqual((host, page["title"]), (host, title))
+
+            slow = self.site("app.one.test") + "slow"
+            tab = call("open", url=self.site("app.one.test") + "sign-in", **{"as": who})["tab"]
+
+            def interrupt(start, meanwhile=lambda: None):
+                Site.asked.clear()
+                Site.answer.clear()
+                loading = start()
+                self.assertTrue(Site.asked.wait(10))
+                out = self.send("signout", site="one.test", **owner)
+                meanwhile()
+                self.receive(out)
+                Site.answer.set()
+                return self.receive(loading)
+
+            def load(caller, generation, **q):
+                return lambda: self.send("command", tab=tab, generation=generation, command=q, **caller)
+
+            # The person takes over while the agent's page loads. The agent
+            # gets a refusal, the person gets the page.
+            take = dict(tab=tab, controller="owner", private=True)
+            agent_go = load({"as": who}, 1, op="go", url=slow, metadataOnly=True)
+            reply = interrupt(agent_go, lambda: call("control", **take, **owner))
+            self.assertIn(reply["refused"], ("private", "controller"))
+            view = command(owner["as"], tab, op="attach")
+            self.assertEqual((view.get("url"), view["loginScope"]), (slow, "shared"))
+
+            reply = interrupt(load(owner, 2, op="reload", rev=view["rev"]))
+            self.assertEqual((reply.get("url"), reply.get("reset")), (slow, True))
+            self.assertTrue(reply["frame"] and self.data)
 
     def test_locale_and_time_zone(self):
         """Pages must see the owner's whole language list and time zone in requests, frames and workers, also after a worker restart, while open tabs keep their time zone."""
