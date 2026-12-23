@@ -253,7 +253,7 @@ class Tab:
             if early:
                 # The picture is as old as this state. A target that moved since
                 # causes a paint, and the next look brings both together again.
-                meta.update({k: before[k] for k in ("paint", "loads")})
+                meta.update({k: before[k] for k in ("paint", "loads", "drawn")})
             reset = reset or rev != self.rev
             refresh_top = not y and (reset or refresh_top or 0 in meta["stale"])
             band = self.animation_band(q, meta) if not (attempt or reset) else None
@@ -304,7 +304,7 @@ class Tab:
                         self.band = (first, end - first)
             if "wait" in q and source == "frame" and not (patches or shift or meta["stale"]):
                 # Firefox painted the same picture again. Keep waiting.
-                quiet = ("paint", "loads", "photos")
+                quiet = ("paint", "loads", "photos", "drawn")
                 if all(self.state.get(k) == v for k, v in meta.items() if k not in quiet):
                     self.state = meta
                     return dict(unchanged=True, rev=rev), b""
@@ -472,7 +472,7 @@ class Tab:
                 and self.current(q)
                 and all(
                     self.state[k] == s[k]
-                    for k in ("paint", "loads", "height", "locked", "y", "url", "title", "loading")
+                    for k in ("paint", "loads", "drawn", "height", "locked", "y", "url", "title", "loading")
                 )
             ):
                 return dict(unchanged=True, rev=self.rev), b""
