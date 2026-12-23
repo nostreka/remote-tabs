@@ -21,13 +21,14 @@ import time
 import uuid
 from dataclasses import replace
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 from .browser import LOAD_POLL, BrowserError, Layout
 from .gecko import Gecko
 from .home import IDLE_SECONDS, SCOPES, Client, Home, Page, locale, open_tab
 from .home import select as select_tab
-from .protocol import address, command, packet
+from .protocol import MAX_TRAIL, address, command, packet
 from .tab import Tab
 from .uploads import Uploads
 
@@ -51,12 +52,15 @@ SMALL = 64 * 1024
 # Look at a watched page this often even if Firefox reports no paint. A title
 # or a photo outside the screen can change without one.
 LOOK_SECONDS = 1
+# After a move of a drag look at the page after about one frame.
+SOON = 0.016
 # Image strips prepared ahead of a scroll give way to input for this long.
 PATIENCE = 0.25
 # Firefox can take a moment to open the link of a middle click.
 BEHIND_SECONDS = 5
-# One request shows the next change, another the one after it.
-VIEW_REQUESTS = 2
+# One request shows the next change, another the one after it. A viewer keeps
+# four during a drag, because two pictures per round trip are not smooth.
+VIEW_REQUESTS = 4
 # An endless animation may use two thirds of a core and this many bytes per
 # second after a short burst. Input lifts both limits.
 STREAM_BYTES = 4_000_000
@@ -197,6 +201,15 @@ class View(Page):
         self.misses = min(self.misses + 1, 10)
 
 
+class Held(NamedTuple):
+    """A person's drag, from the moment its press goes to Firefox until the button is up."""
+
+    view: tuple
+    who: dict
+    generation: int
+    hold: int
+
+
 class SharedPage(Page):
     """One Firefox window, with independent frame acknowledgements per viewer."""
 
@@ -221,6 +234,7 @@ class SharedPage(Page):
         self.news = False
         # A tab that opens before this moment came from a middle click.
         self.behind = 0
+        self.held = None
         # Who held the page before, and until when in milliseconds.
         self.holders = collections.deque(maxlen=16)
 
@@ -602,11 +616,22 @@ class Service(Home):
             if reason := self.check(job):
                 self.waiting.remove(job)
                 self.refuse(job, reason)
+        self.let_go(lambda tab, held: self.deny(held.who, tab, True, held.generation))
         # A takeover, a finished run or a lost peer also ends its transfer.
         for tab, transfer in list(self.uploads.open.items()):
             if self.deny(transfer.who, tab, True, transfer.generation):
                 self.uploads.drop(tab)
         self.guard.notify_all()
+
+    def let_go(self, lost):
+        """End every drag that is lost(tab, held). It happens before the next command of any tab."""
+        ended = False
+        for tab, page in self.pages.items():
+            if page.held and lost(tab, page.held):
+                self.urgent.append(Job(Nobody, None, "let go", tab, page=page, q=page.held))
+                page.held, ended = None, True
+                self.guard.notify_all()
+        return ended
 
     def release(self, tab, who):
         # The next reply to this view brings its own frame.
@@ -655,6 +680,7 @@ class Service(Home):
             previous, self.broker = self.broker, conn
             self.runs.clear()
             self.uploads.clear()
+            self.let_go(lambda *_: True)
             self.purge()
             self.urgent.append(Job(conn, rid, "reply", reply=self.hello))
             self.bring_back()
@@ -685,6 +711,7 @@ class Service(Home):
                 self.broker = None
                 self.runs.clear()
                 self.uploads.clear()
+                self.let_go(lambda *_: True)
                 self.purge()
         conn.close()
 
@@ -799,6 +826,7 @@ class Service(Home):
             if job.who and gone(job.who):
                 job.cancelled = "revoked"
         self.uploads.clear(gone)
+        self.let_go(lambda _, held: gone(held.who))
         self.settle(entry, "done")
         return None, Job(conn, rid, "reply", entry=entry, reply=forget if view else {})
 
@@ -921,7 +949,9 @@ class Service(Home):
         control = files or not reads(inner)
         generation = q.get("generation")
         entry = None
-        if control and not files and not content:
+        # A move leaves nothing that anyone could ask about later.
+        moving = op == "grab" and inner["step"] == "move"
+        if control and not (files or content or moving):
             entry, duplicate = self.enter(rid, q, op, tab)
             if duplicate:
                 return duplicate, None
@@ -941,7 +971,7 @@ class Service(Home):
         if not reason and op == "range" and inner.get("describe") is True:
             if who["role"] != "owner" or self.records[tab]["private"]:
                 reason = "protected"
-        if not reason and op in ("login", "passkey", "menu", "image") and who["role"] != "owner":
+        if not reason and op in ("login", "passkey", "menu", "image", "grab") and who["role"] != "owner":
             reason = "protected"
         if not reason and op == "login" and not self.records[tab]["private"]:
             reason = "protected"
@@ -951,6 +981,8 @@ class Service(Home):
             self.settle(entry, "refused", reason)
             job = Job(conn, rid, "reply", tab, who=who, entry=entry)
             return self.finish(job, {"refused": reason}), None
+        if moving and self.merge(conn, rid, who, tab, inner):
+            return None, None
         if who["role"] == "owner" and wait is None and (op in FRAMES or op == "sync"):
             self.release(tab, who)
         job = Job(conn, rid, "command", tab, who=who, q=inner, entry=entry, control=control, wait=wait)
@@ -968,6 +1000,18 @@ class Service(Home):
         self.waiting.append(job)
         self.guard.notify_all()
         return None, None
+
+    def merge(self, conn, rid, who, tab, move):
+        """Put a move in the place of one that still waits, so that they never queue up."""
+        last = next((job for job in reversed(self.jobs) if job.tab == tab), None)
+        if not last or last.kind != "command" or viewing(last.who) != viewing(who):
+            return False
+        if any(last.q.get(k) != move[k] for k in ("op", "step", "hold", "rev")):
+            return False
+        path = [*last.q.get("path", []), [last.q["x"], last.q["v"]], *move.get("path", [])]
+        conn.send(self.finish(last, {"merged": True}))
+        last.rid, last.q = rid, dict(move, path=path[-MAX_TRAIL:])
+        return True
 
     def op_control(self, conn, rid, q):
         # Take over, hand back or go private. Any owner device may take over
@@ -1227,6 +1271,40 @@ class Service(Home):
                 if record["edited"] != bool(page.draft):
                     self.touch(record)["edited"] = bool(page.draft)
 
+    @staticmethod
+    def moving(job):
+        """The drag that this job moves on."""
+        if job.kind == "command" and job.q["op"] == "grab" and job.q["step"] == "move":
+            return job.tab, viewing(job.who), job.q["hold"]
+        return None
+
+    def takes_pointer(self, job):
+        """End a drag first if this input comes from another window, or starts the next drag."""
+        if job.kind != "command" or not job.control:
+            return False
+        return self.let_go(lambda tab, held: tab == job.tab and (
+            held.view != viewing(job.who) or job.q["op"] == "grab" and job.q["step"] == "start"
+        ))
+
+    def cancel(self, job):
+        """Let the button go for a view that cannot do it any more."""
+        page, held = job.page, job.q
+        with self.lock:
+            if not (self.stopping or self.failed) and page.handle:
+                try:
+                    select_tab(self.browser, page.handle, page.id, focus=False)
+                    view = page.viewers.get(held.view)
+                    if view:
+                        view.tab.gecko.run("grab", step="cancel", hold=held.hold, rev=view.tab.rev)
+                except BrowserError:
+                    # The page lets go by itself after an answer to its question, or a
+                    # few seconds after the last move.
+                    pass
+                except (ConnectionError, TimeoutError):
+                    self.firefox_stopped()
+        with self.guard:
+            self.active = None
+
     def edits(self, page):
         select_tab(self.browser, page.handle, page.id, focus=False)
         if self.browser.dialog():
@@ -1400,6 +1478,8 @@ class Service(Home):
             job.dispatched_generation = record["generation"]
             # Only whoever controls the tab decides its size. Watching never does.
             job.resizes = job.control or job.who["role"] == "owner" and self.holds(job.who, record)
+            if job.q["op"] == "grab" and job.q["step"] == "start":
+                job.page.held = Held(viewing(job.who), job.who, record["generation"], job.q["hold"])
         self.settle(job.entry, "dispatched")
         self.active = job.tab
 
@@ -1522,6 +1602,8 @@ class Service(Home):
         look_at = 0
         rest_at = 0
         sleeping = False
+        # The drag whose move ran last.
+        moved = None
         while True:
             if self.loading and time.monotonic() >= look_at:
                 if job := self.arrived():
@@ -1539,7 +1621,12 @@ class Service(Home):
                 self.rest()
                 rest_at = time.monotonic() + LOOK_SECONDS
             with self.guard:
-                look = self.waiting and (not self.upcoming() or self.due(PATIENCE))
+                # During a drag, moves and pictures take turns. A page that is slow to
+                # follow would otherwise get one move after another and show none.
+                job = self.upcoming()
+                turn = not job or moved and moved == self.moving(job)
+                look = self.waiting and (turn or self.due(PATIENCE))
+                moved = None
             if look and sleeping:
                 sleeping = False
                 self.set_active(True)
@@ -1579,7 +1666,9 @@ class Service(Home):
                     # the queue so a takeover during wake-up still fences it.
                     job = None
                 else:
-                    ours = job.kind in ("close", "recheck")
+                    ours = job.kind in ("close", "recheck", "let go")
+                    if not ours and self.takes_pointer(job):
+                        continue
                     (self.urgent if ours else self.jobs).remove(job)
                     if not ours and (reason := self.check(job)):
                         self.refuse(job, reason)
@@ -1595,10 +1684,11 @@ class Service(Home):
                 job.conn.send(meta)
                 del job, meta
                 continue
-            if job.kind == "recheck":
-                self.recheck(job)
+            if job.kind in ("recheck", "let go"):
+                (self.recheck if job.kind == "recheck" else self.cancel)(job)
                 idle_at = time.monotonic() + IDLE_SECONDS
                 continue
+            moved = self.moving(job)
             reply = self.execute(job)
             idle_at = time.monotonic() + IDLE_SECONDS
             if reply:
@@ -1687,7 +1777,7 @@ class Service(Home):
             self.shown(None)
             with self.guard:
                 self.uploads.forget(tab)
-        page.handle = page.tab = None
+        page.handle = page.tab = page.held = None
         page.id = 0
         page.awake = False
         page.downloads = {}
@@ -1921,6 +2011,18 @@ class Service(Home):
             if job.kind != "close":
                 job.page.note_edits(meta)
             record = self.records.get(job.tab)
+            if job.kind == "command" and job.q["op"] == "grab":
+                # A page that only draws on a canvas is noticed late otherwise.
+                for waiting in self.waiting:
+                    if waiting.tab == job.tab:
+                        waiting.look_at = min(waiting.look_at, time.monotonic() + SOON)
+                held = job.page.held
+                if held and (held.view, held.hold) == (viewing(job.who), job.q["hold"]):
+                    if "refused" in meta:
+                        # Nobody can tell from here whether the button is still down.
+                        self.let_go(lambda tab, _: tab == job.tab)
+                    elif job.q["step"] in ("end", "cancel"):
+                        job.page.held = None
             if record and (gone or job.kind == "open" and not page.handle):
                 self.forget(job.tab)
             elif record:
@@ -1962,6 +2064,8 @@ class Service(Home):
                 # An older worker would take a middle click for a plain one.
                 meta["windows"] = True
                 meta["menus"] = True
+                # A drag can press the button in the page and move it live.
+                meta["grabs"] = True
             meta["ms"] = round((time.monotonic() - job.started) * 1000, 1)
             meta = self.finish(job, meta)
             if self.failed:

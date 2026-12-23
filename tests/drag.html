@@ -1,0 +1,68 @@
+<!doctype html>
+<meta charset="utf-8" />
+<style>
+  body { margin: 0; font: 16px/24px sans-serif; height: 780px; overflow: hidden; }
+  body > * { position: absolute; margin: 0; }
+  #map { left: 20px; top: 20px; width: 300px; height: 200px; overflow: hidden; touch-action: none; background: #dde; }
+  #map canvas { position: absolute; }
+  #popup { position: absolute; left: 20px; top: 10px; background: #fff; }
+  #range { left: 340px; top: 20px; width: 200px; }
+  #knob { left: 340px; top: 80px; width: 30px; height: 30px; background: #06c; }
+  #draw { left: 560px; top: 20px; background: #eee; }
+  #slides { left: 560px; top: 240px; width: 200px; height: 60px; background: #efe; touch-action: pan-y; }
+  #text { left: 20px; top: 260px; width: 500px; }
+  #link { left: 20px; top: 340px; }
+  #rich { left: 20px; top: 380px; width: 400px; }
+</style>
+<div id="map"><canvas width="700" height="600"></canvas><div id="popup">Text in a popup</div></div>
+<input id="range" type="range" max="200" value="50" />
+<div id="knob"></div>
+<canvas id="draw" width="200" height="200"></canvas>
+<div id="slides">Text on a slide</div>
+<p id="text">An ordinary paragraph with enough words to select some of them.</p>
+<a id="link" href="#gone">A link with some words</a>
+<div id="rich" contenteditable>An editor with some words</div>
+<script>
+  const at = id => document.getElementById(id)
+  const tiles = document.querySelector('#map canvas')
+  const paint = tiles.getContext('2d')
+  for (let i = 0; i < 9000; i++) {
+    paint.fillStyle = `hsl(${(i * 47) % 360} 60% 60%)`
+    paint.fillRect((i * 137) % 700, (i * 89) % 600, 14, 9)
+  }
+  const state = { map: [0, 0], knob: 0, slides: 0, line: [], log: '', trusted: true }
+  // Like a map library: nothing on the element says that it can be dragged.
+  at('map').onmousedown = down => {
+    const [x, y] = state.map
+    const move = e => {
+      state.map = [x + e.clientX - down.clientX, y + e.clientY - down.clientY]
+      tiles.style.transform = `translate(${state.map.join('px,')}px)`
+    }
+    addEventListener('mousemove', move)
+    addEventListener('mouseup', () => removeEventListener('mousemove', move), { once: true })
+  }
+  at('popup').onmousedown = e => e.stopPropagation()
+  at('knob').onmousedown = down => {
+    document.onmousemove = e => (at('knob').style.left = 340 + (state.knob = e.clientX - down.clientX) + 'px')
+    document.onmouseup = () => (document.onmousemove = null)
+  }
+  const line = at('draw').getContext('2d')
+  at('draw').onmousemove = e => {
+    if (!e.buttons) return
+    state.line.push([e.offsetX, e.offsetY])
+    line.fillRect(e.offsetX, e.offsetY, 3, 3)
+  }
+  let from
+  at('slides').onpointerdown = e => {
+    e.preventDefault()
+    from = e.clientX
+  }
+  addEventListener('pointermove', e => from && (state.slides = e.clientX - from))
+  addEventListener('pointerup', () => (from = 0))
+  for (const [type, letter] of Object.entries({ mousedown: 'D', mouseup: 'U', click: 'C' }))
+    addEventListener(type, e => {
+      state.log += letter
+      state.trusted &&= e.isTrusted
+      if (letter === 'D' && window.ask) window.ask()
+    }, true)
+</script>

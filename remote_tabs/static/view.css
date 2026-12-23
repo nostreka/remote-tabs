@@ -264,6 +264,9 @@ svg {
   position: sticky;
   display: block;
 }
+#fingers i {
+  position: absolute;
+}
 #hint {
   z-index: 6;
   outline: 1.5px solid #197c688c;

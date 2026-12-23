@@ -160,11 +160,13 @@ export class Surface {
     const shown = clamp(y, nearest[0], nearest[1] - H)
     live.style.clipPath = Math.abs(shown - this.scene.y) > 0.5 ? this.movingClip : 'none'
   }
-  location(e) {
+  // A held button follows the pointer past the edge of the page.
+  location(e, held = false) {
     const r = view.getBoundingClientRect()
+    const [w, h] = held ? [W, H] : [0, 0]
     return {
-      x: clamp(Math.floor((e.clientX - r.left) / this.scale), 0, W - 1),
-      v: clamp(Math.floor((e.clientY - r.top) / this.scale), 0, H - 1),
+      x: clamp(Math.floor((e.clientX - r.left) / this.scale), -w, W - 1 + w),
+      v: clamp(Math.floor((e.clientY - r.top) / this.scale), -h, H - 1 + h),
     }
   }
   moved() {

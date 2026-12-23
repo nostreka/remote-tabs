@@ -67,10 +67,11 @@ export class PageSelection {
     this.current = {}
     return this.current
   }
-  finish(gesture, result, origin) {
+  // Firefox itself paints what a page selects during its own drag.
+  finish(gesture, result, origin, painted = false) {
     gesture.text = result?.selection || ''
     if (this.pending?.source === gesture) this.pending.resolve(gesture.text)
-    if (gesture !== this.current || !result) return
+    if (gesture !== this.current || !result || painted) return
     paintSelection(result.rects, origin)
     this.report(gesture.text ? t('Text selected · ⌘C or Ctrl+C', 'Zaznaczono tekst · ⌘C lub Ctrl+C') : '')
   }

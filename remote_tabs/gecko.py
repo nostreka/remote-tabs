@@ -10,7 +10,7 @@ from .browser import BrowserError
 from .protocol import address
 
 HERE = Path(__file__).parent
-CONTROLS = "\n".join((HERE / f).read_text() for f in ("map.js", "text.js", "login.js", "menu.js", "controls.js"))
+CONTROLS = "\n".join((HERE / f).read_text() for f in ("map.js", "text.js", "login.js", "menu.js", "grab.js", "controls.js"))
 # Only an explicit cache miss can install the script and run the operation.
 # An interrupted navigation can yield null after dispatching a click.
 CALL = """if (!this.remoteTabs || this.state?.doc !== document) return false;
@@ -34,8 +34,18 @@ def translate(frame, box):
     ]
 
 
+def outward(frame, result):
+    """Give an answer from inside a frame the coordinates around it."""
+    for key in ("focus", "hit", "rich"):
+        if (item := result.get(key)) and item.get("box"):
+            item["box"] = translate(frame, item["box"])
+    if "rects" in result:
+        result["rects"] = [translate(frame, box) for box in result["rects"]]
+
+
 def geometry(state, child, frame):
     left, top, right, bottom = frame["clip"]
+    state["drags"].extend([*translate(frame, box), area] for *box, area in child["drags"])
     for key, limit in (("boxes", 1500), ("scrolls", 24)):
         for target, x, v, w, h, *flags in child[key]:
             if len(state[key]) >= limit:
@@ -69,6 +79,8 @@ class Gecko:
         # What frames from other sites had painted before the last capture,
         # which can also be a strip or fail.
         self.framed = 0
+        # The frames around the document that got the press, from the outside in.
+        self.grabbed = ()
 
     def run(self, op, **params):
         args = dict(op=op, **params)
@@ -76,6 +88,11 @@ class Gecko:
             self.pointer = {k: params[k] for k in ("rev", "x", "v")}
         elif op == "mouseDrag":
             self.pointer = None
+        elif op == "grab":
+            self.pointer = None
+            if params["step"] != "start":
+                return self.follow(args)
+            self.grabbed = ()
         elif op == "leave":
             if self.pointer and self.pointer["rev"] == params["rev"] and self.routes:
                 args.update(self.pointer)
@@ -85,7 +102,7 @@ class Gecko:
         elif op == "map" and self.pointer and "top" not in params:
             args["pointer"] = self.pointer
         if params.get("id", 0) >= FRAME_BASE or (
-            self.routes and op in ("hover", "drag", "range", "drop", "menu", "image") and "id" not in params
+            self.routes and op in ("hover", "drag", "range", "grab", "drop", "menu", "image") and "id" not in params
         ):
             return self.frame_action(args)
         state = self.content(args)
@@ -144,8 +161,8 @@ class Gecko:
             return self.content(q)
 
     @contextmanager
-    def inside(self, frame, points=None):
-        element = self.b.content(FRAME, frame, points, True)
+    def inside(self, frame, points=None, *, held=False):
+        element = self.b.content(FRAME, frame, points, "held" if held else True)
         if not element:
             yield False
             return
@@ -266,9 +283,11 @@ class Gecko:
                     for x, v in points
                 ]
                 l, t, right, bottom = frame["clip"]
-                if not all(l <= x < right and t <= v < bottom for x, v in local):
+                # A drag can leave the frame in which it began.
+                ends = 1 if q["op"] == "grab" else 2
+                if not all(l <= x < right and t <= v < bottom for x, v in local[:ends]):
                     continue
-                with self.inside(frame, points) as entered:
+                with self.inside(frame, points[:ends]) as entered:
                     if not entered:
                         continue
                     x, v = local[0]
@@ -294,17 +313,15 @@ class Gecko:
                         return {"refused": parent["refused"] if parent else "moved"}
                     item["frames"].insert(0, parent["selector"])
                     item["redacted"] |= parent["redacted"]
-                for key in ("focus", "hit", "rich"):
-                    if (item := result.get(key)) and item.get("box"):
-                        item["box"] = translate(frame, item["box"])
+                outward(frame, result)
+                if q["op"] == "grab":
+                    self.grabbed = (frame, rev, y), *self.grabbed
                 if choices := result.get("choices"):
                     # select comes back with the coordinates of the whole tab.
                     choices["box"] = translate(frame, choices["box"])
                     choices["x"] = round(frame["x"] + choices["x"] * frame["sx"])
                     choices["v"] = round(frame["v"] + choices["v"] * frame["sy"])
                     choices["y"] = frame["y"]
-                if "rects" in result:
-                    result["rects"] = [translate(frame, box) for box in result["rects"]]
                 return result
             return {"refused": "moved"} if target else self.content(q)
 
@@ -320,6 +337,33 @@ class Gecko:
         if (focus := result.get("focus")) and focus["id"] != target:
             if not (q["op"] == "insert" or q.get("key") == "Tab") or focus["id"] not in self.points:
                 result["focus"] = None
+        return result
+
+    def follow(self, q):
+        """Move or release the pointer in the document that got the press, wherever its frame is now."""
+        ids = [frame["id"] for frame, *_ in self.grabbed]
+        route = next((r for r in self.routes.values() if [f["id"] for f, *_ in r] == ids), self.grabbed)
+        child = q
+        with ExitStack() as stack:
+            for frame, rev, _ in route:
+                if not stack.enter_context(self.inside(frame, held=True)):
+                    return {"refused": "hold"}
+                child = dict(child, rev=rev, embedded=True)
+                if "x" in q:
+                    *child["path"], (child["x"], child["v"]) = [
+                        [(x - frame["x"]) / frame["sx"], (v - frame["v"]) / frame["sy"]]
+                        for x, v in (*child["path"], (child["x"], child["v"]))
+                    ]
+            result = self.content(child)
+        if q["step"] != "move" and result.get("refused") != "hold":  # That belongs to another drag.
+            self.grabbed = ()
+        if route:
+            for frame, *_ in reversed(route):
+                outward(frame, result)
+            if result.pop("draft", None):
+                result["draft"] = "frame"
+            # An editor there first needs its point from the next map.
+            result["focus"] = None
         return result
 
     def active(self, visible):

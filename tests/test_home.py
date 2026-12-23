@@ -3,6 +3,7 @@
 
 import base64
 import io
+import itertools
 import json
 import os
 import secrets
@@ -17,11 +18,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 from remote_tabs import browser, gecko, protocol, service, tab
 from remote_tabs.home import select, serve
-from remote_tabs.viewer import LocalServer
+from remote_tabs.viewer import STATIC, TYPES, LocalServer
 
 
 class Site(BaseHTTPRequestHandler):
@@ -131,6 +132,8 @@ class Site(BaseHTTPRequestHandler):
                   })
                 }
                 </script>""")
+        if self.path == "/drag":
+            return self.wfile.write((Path(__file__).parent / "drag.html").read_bytes())
         if self.path == "/locale-frame":
             return self.wfile.write(b"""<!doctype html><script>
                 const opts = Intl.DateTimeFormat().resolvedOptions();
@@ -443,7 +446,7 @@ class HomeTest(unittest.TestCase):
             sock = stack.enter_context(socket.socket(socket.AF_UNIX))
             sock.connect(home.server_address)
             source = stack.enter_context(sock.makefile("rb"))
-            ids = iter(range(1000))
+            ids = itertools.count()
 
             replies = {}
             writing, arrived = threading.Lock(), threading.Condition()
@@ -1830,6 +1833,543 @@ class HomeTest(unittest.TestCase):
             self.assertIn("refused", act(222, 90, endX=350, endY=140))
             self.assertNotIn("refused", act(40, 40))
             self.assertEqual(inspect()["title"], "Clicked 0")
+
+    @contextmanager
+    def drags(self, *, private=False):
+        """A page that takes some drags, held by a person. Yields its state and a way to send one drag."""
+        with patch.object(gecko, "address", self.only_fixture), self.broker() as (home, call, agent, command):
+            tab = call("open", url=self.url + "drag", **{"as": agent("host", "drag")})["tab"]
+            owner = dict(role="owner", peer="desktop", view="one")
+            held = call("control", tab=tab, controller="owner", private=private, **{"as": owner})
+            generation = held["record"]["generation"]
+            view = command(owner, tab, op="attach", room=dict(width=1280, height=800, density=2))
+            self.assertTrue(view["grabs"])
+            holds = itertools.count(1)
+
+            def content(script, *args, frame=False):
+                with home.lock:
+                    firefox = home.browser
+                    select(firefox, home.pages[tab].handle, home.pages[tab].id)
+                    if not frame:
+                        return firefox.content(script, *args)
+                    element = firefox.content("return document.querySelector('iframe')")
+                    firefox.driver("WebDriver:SwitchToFrame", element=next(iter(element.values())))
+                    try:
+                        return firefox.content(script, *args)
+                    finally:
+                        firefox.driver("WebDriver:SwitchToParentFrame")
+
+            def state(frame=False):
+                script = """return JSON.parse(window.eval('JSON.stringify({ ...state, range: +at("range").value })'))"""
+                return content(script, frame=frame)
+
+            def grab(step, hold, who=owner, generation=generation, **q):
+                return command(who, tab, generation, op="grab", step=step, hold=hold, rev=view["rev"], **q)
+
+            def drag(x, v, dx, dv, left=0, top=0):
+                hold, x, v = next(holds), left + x, top + v
+                start = grab("start", hold, y=0, x=x, v=v, endX=x + (6 if dx > 0 else -6), endY=v)
+                self.assertIn("taken", start, start)
+                grab("move", hold, x=x + dx // 2, v=v + dv // 2)
+                return start, grab("end", hold, x=x + dx, v=v + dv)
+
+            def released(seconds=1.0, frame=False):
+                late = time.monotonic() + seconds
+                while (log := state(frame)["log"]) != "DU" and time.monotonic() < late:
+                    time.sleep(0.02)
+                self.assertEqual(log, "DU")
+
+            yield dict(
+                home=home, call=call, command=command, agent=agent, released=released, tab=tab, owner=owner, generation=generation, view=view,
+                content=content, state=state, grab=grab, drag=drag, holds=holds,
+            )
+
+    def test_drag(self):
+        """The page gets a drag that it handles, with trusted input and no click. Any other drag selects text."""
+        cross = self.site("www.two.test") + "drag"
+        with self.drags() as d:
+            def check(left, top):
+                frame = bool(left)
+                for name, x, v, dx, dv in [
+                    ("map", 200, 150, 60, 30), ("range", 395, 30, 80, 0),
+                    ("knob", 350, 90, 70, 5), ("line", 580, 50, 40, 40),
+                    ("slides", 580, 250, 50, 0),
+                ]:
+                    with self.subTest(name, frame=frame):
+                        before = d["state"](frame)[name]
+                        start, end = d["drag"](x, v, dx, dv, left, top)
+                        self.assertTrue(start["taken"])
+                        self.assertNotIn("refused", end)
+                        self.assertNotEqual(d["state"](frame)[name], before)
+                for name, x, v, text in [
+                    ("popup", 41, 40, "Text"), ("text", 21, 272, "An ordinary"),
+                    ("link", 21, 352, "A link with"), ("rich", 21, 392, "An editor with"),
+                ]:
+                    with self.subTest(name, frame=frame):
+                        start, end = d["drag"](x, v, 40 if name == "popup" else 90, 0, left, top)
+                        self.assertFalse(start["taken"])
+                        self.assertTrue(end["selection"].startswith(text[:4]), end)
+                        if name != "rich":
+                            self.assertAlmostEqual(end["rects"][0][0], left + x, delta=6)
+                state = d["state"](frame)
+                self.assertEqual(state["map"], [60, 30])
+                self.assertEqual(state["line"][-1], [60, 70])
+                self.assertTrue(state["trusted"])
+                self.assertNotIn("C", state["log"])
+                self.assertEqual(state["log"].count("D"), state["log"].count("U"))
+
+            check(0, 0)
+            # The areas that a finger drags, each with its directions.
+            areas = [[20, 20, 300, 200, 3], [340, 20, 200, 20, 1], [560, 240, 200, 60, 1]]
+            self.assertCountEqual(d["view"]["drags"], areas)
+            # A frame from another site, and one without an address of its own.
+            page = (Path(__file__).parent / "drag.html").read_text()
+            for left, source, value in [(40, "src", cross), (60, "srcdoc", page)]:
+                d["content"]("""document.body.innerHTML = '<iframe style="top:10px;border:0;width:1000px;height:600px"></iframe>'
+                    const frame = document.querySelector('iframe')
+                    frame.style.left = arguments[0] + 'px'
+                    frame[arguments[1]] = arguments[2]""", left, source, value)
+                for _ in range(100):
+                    view = d["command"](d["owner"], d["tab"], op="sync", rev=d["view"]["rev"], y=0, frame=0)
+                    if [left + 20, 30, 300, 200, 3] in view.get("drags", []):
+                        break
+                    time.sleep(0.05)
+                self.assertCountEqual(view["drags"], [[x + left, v + 10, *rest] for x, v, *rest in areas])
+                check(left, 10)
+                # The pointer can leave the frame and the view with the button down.
+                hold = next(d["holds"])
+                d["grab"]("start", hold, y=0, x=240, v=160, endX=248, endY=160)
+                d["grab"]("end", hold, x=1500, v=-90, path=[[300, 100], [1100, 50]])
+                self.assertEqual(d["state"](True)["map"], [60 + 1500 - 240, 30 - 90 - 160])
+                # It can even leave with its first move.
+                d["content"]("document.querySelector('iframe').style.width = '200px'")
+                view = d["command"](d["owner"], d["tab"], op="sync", rev=d["view"]["rev"], y=0, frame=0)
+                # A finger next to the frame scrolls.
+                self.assertEqual(view["drags"], [[left + 20, 30, 180, 200, 3]])
+                hold = next(d["holds"])
+                self.assertTrue(d["grab"]("start", hold, y=0, x=left + 195, v=160, endX=left + 215, endY=160)["taken"])
+                d["grab"]("end", hold, x=left + 230, v=160)
+                self.assertEqual(d["state"](True)["map"][0], 60 + 1500 - 240 + 35)
+
+    def test_drag_ends(self):
+        """The button goes up however a drag ends, and only once."""
+        with self.drags() as d:
+            call, tab, owner = d["call"], d["tab"], d["owner"]
+            other = dict(owner, view="two")
+
+            def press(**who):
+                hold = next(d["holds"])
+                d["content"]("window.eval('state').log = ''; document.getElementById('knob').style.left = ''")
+                self.assertTrue(d["grab"]("start", hold, y=0, x=350, v=90, endX=360, endY=90, **who)["taken"])
+                self.assertEqual(d["state"]()["log"], "D")
+                return hold
+
+            released = d["released"]
+
+            hold = press()
+            self.assertEqual(d["grab"]("cancel", hold)["outcome"], "done")
+            released()
+            self.assertEqual(d["grab"]("move", hold, x=400, v=90)["refused"], "hold")
+
+            # A viewer that still reports holds on. Silence ends the drag.
+            hold = press()
+            for _ in range(4):
+                time.sleep(1)
+                self.assertNotIn("refused", d["grab"]("move", hold, x=370, v=90))
+            self.assertEqual(d["state"]()["log"], "D")
+            released(4)
+
+            press()
+            d["command"](other, tab, d["generation"], op="hover", rev=d["view"]["rev"], x=5, v=5, y=0)
+            released()
+
+            press()
+            call("disconnect", peer="desktop", view="one")
+            released()
+
+            # The page's question takes the input until somebody answers it.
+            for when in ("setTimeout(() => alert('?'), 50)", "alert('?')"):
+                d["content"]("window.eval(`window.ask = () => { window.ask = null; ${arguments[0]} }`)", when)
+                d["content"]("window.eval('state').log = ''; document.getElementById('knob').style.left = ''")
+                hold = next(d["holds"])
+                d["grab"]("start", hold, y=0, x=350, v=90, endX=360, endY=90)
+                time.sleep(0.3)
+                asked = d["grab"]("move", hold, x=380, v=90)
+                self.assertEqual(asked["refused"], "dialog")
+                answer = dict(op="dialog", rev=d["view"]["rev"], id=asked["dialog"]["id"], accept=True, frame=0)
+                self.assertNotIn("refused", d["command"](owner, tab, d["generation"], **answer))
+                released()
+
+            # Another device takes over, then gives the page back to the agent.
+            phone = dict(role="owner", peer="phone")
+            press()
+            generation = call("control", tab=tab, controller="owner", **{"as": phone})["record"]["generation"]
+            released()
+            d["command"](phone, tab, op="attach", room=dict(width=1280, height=800, density=2))
+            press(who=phone, generation=generation)
+            call("control", tab=tab, controller="executor", **{"as": phone})
+            released()
+
+    @contextmanager
+    def shown(self, d, strip=(), refuse=()):
+        """The embedded viewer in a second Firefox, on a line that can forget features or refuse commands."""
+        sent, waiting = [], {}
+        test = self
+
+        class Line(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def reply(self, body, kind="text/html"):
+                self.send_response(200)
+                self.send_header("Content-Type", kind)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path == "/":
+                    return self.reply(b"""<!doctype html><style>body{margin:0}iframe{border:0;width:1280px;height:840px}</style>
+                        <iframe src="/embedded.html"></iframe><script>
+                        // Commands leave in order. Replies come whenever they are ready.
+                        let n = 0, line = Promise.resolve()
+                        const frame = document.querySelector('iframe')
+                        frame.onload = () => {
+                          const { port1, port2 } = new MessageChannel()
+                          port1.onmessage = async ({ data: { id, command } }) => {
+                            const key = ++n
+                            await (line = line.then(() => fetch('/' + key, { method: 'POST', body: JSON.stringify(command) })))
+                            const raw = await (await fetch('/' + key)).arrayBuffer()
+                            port1.postMessage({ id, raw }, [raw])
+                          }
+                          frame.contentWindow.postMessage({ type: 'remote-tabs', interactive: true }, '*', [port2])
+                        }
+                        </script>""")
+                if file := next((f for f in STATIC.iterdir() if "/" + f.name == self.path), None):
+                    return self.reply(file.read_bytes(), TYPES[file.suffix])
+                if self.path not in waiting:
+                    return self.send_error(404)
+                command, rid = waiting.pop(self.path)
+                meta, data = test.fetch(rid) if rid is not None else ({"refused": "request"}, b"")
+                for key in strip:
+                    meta.pop(key, None)
+                sent.append((command, meta))
+                self.reply(protocol.packet(meta, data)[4:], "application/octet-stream")
+
+            def do_POST(self):
+                command = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                rid = None
+                if command["op"] not in refuse and command.get("step") not in refuse:
+                    rid = test.send("command", tab=d["tab"], generation=d["generation"], command=command,
+                                    **{"as": d["owner"]})
+                waiting[self.path] = command, rid
+                self.reply(b"")
+
+        line = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Line))
+        line.daemon_threads = True
+        threading.Thread(target=line.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(line.shutdown)
+        prefs = browser.preferences
+        more = {"network.http.max-persistent-connections-per-server": 40}
+        with patch.object(browser, "preferences", lambda *args: prefs(*args) | more):
+            stack = browser.firefox(os.getenv("FIREFOX", "firefox"))
+            with stack as viewer:
+                viewer.navigate("go", f"http://127.0.0.1:{line.server_port}/")
+
+                def look(script, *args):
+                    return viewer.content("const page = document.querySelector('iframe').contentDocument\n" + script, *args)
+
+                def until(script):
+                    late = time.monotonic() + 15
+                    while not (value := look("return " + script)):
+                        self.assertLess(time.monotonic(), late, script)
+                        time.sleep(0.03)
+                    return value
+
+                until("page.body?.dataset.ready")
+                time.sleep(0.5)
+
+                def drag(*points, kind="mouse", ms=200, lift=True, beside=()):
+                    corner = look("const r = page.getElementById('stage').getBoundingClientRect(); return [r.x, r.y]")
+                    first, *rest = [
+                        dict(type="pointerMove", x=round(corner[0] + x), y=round(corner[1] + v), duration=ms)
+                        for x, v in points
+                    ]
+                    actions = [first, dict(type="pointerDown", button=0), *rest, *([dict(type="pointerUp", button=0)] if lift else [])]
+                    del sent[:]
+                    viewer.switch("content")
+                    pointer = dict(type="pointer", id=kind, parameters=dict(pointerType=kind), actions=actions)
+                    # What a second finger does at the same time, step by step. None waits.
+                    steps = [
+                        dict(type="pause") if step is None
+                        else dict(type=step, button=0) if isinstance(step, str)
+                        else dict(type="pointerMove", x=round(corner[0] + step[0]), y=round(corner[1] + step[1]))
+                        for step in beside
+                    ]
+                    second = [dict(pointer, id="second", actions=steps)] if steps else []
+                    viewer.driver("WebDriver:PerformActions", actions=[pointer, *second])
+                    time.sleep(0.5)
+                    return [(command["op"], command.get("step"), reply) for command, reply in sent]
+
+                yield look, drag
+
+    def assert_exact(self, d, look):
+        """The viewer's canvas holds the very pixels of a fresh picture."""
+        room = dict(width=1280, height=look("return page.getElementById('live').height / 2"), density=2)
+        fresh = d["command"](dict(d["owner"], view="fresh"), d["tab"], op="attach", room=room)
+        size = [n * 2 for n in fresh["size"][:2]]
+        image, data = Image.new("RGB", size), self.data
+        for x, y, n, _, _ in fresh["patches"]:
+            image.paste(Image.open(io.BytesIO(data[:n])), (x, y))
+            data = data[n:]
+        shown = look("return page.getElementById('live').toDataURL('image/png').split(',')[1]")
+        shown = Image.open(io.BytesIO(base64.b64decode(shown))).convert("RGB")
+        self.assertEqual(shown.size, image.size)
+        self.assertIsNone(ImageChops.difference(shown, image).getbbox())
+
+    def test_drag_in_viewer(self):
+        """In the real viewer a map follows without losing a pixel, a stroke keeps its points and text is selected."""
+        with self.drags() as d, self.shown(d) as (look, drag):
+            log = drag((200, 150), (120, 100), (260, 170), ms=900)
+            self.assertEqual(d["state"]()["map"], [60, 20])
+            self.assert_exact(d, look)
+            self.assertNotIn("drag", {op for op, _, _ in log})
+
+            drag((580, 50), (740, 50), (740, 200), (580, 200), ms=250)
+            line = d["state"]()["line"]
+            gaps = [max(abs(a - c), abs(b - e)) for (a, b), (c, e) in zip(line, line[1:])]
+            self.assertLess(max(gaps), 40, line)
+            self.assertEqual(line[-1], [20, 180])
+            self.assert_exact(d, look)
+
+            for ms in (200, 0):
+                log = drag((21, 272), (111, 272), ms=ms)
+                self.assertTrue(next(reply for _, step, reply in log if step == "start")["rects"])
+                end = next(reply for _, step, reply in log if step == "end")
+                self.assertIn("An ordinary", end["selection"])
+            # A click stays a click.
+            drag((40, 352))
+            self.assertTrue(d["state"]()["log"].endswith("DUC"))
+            # A finger drags only what the page takes. Elsewhere it scrolls.
+            ways = look("return [...page.querySelectorAll('#fingers i')].map(i => i.style.touchAction).sort().join()")
+            self.assertEqual(ways, "none,pan-y,pan-y")
+            drag((200, 150), (180, 140), kind="touch")
+            self.assertEqual(d["state"]()["map"], [40, 10])
+            before = d["state"]()["range"]
+            for away in [((30, 300), (200, 300)), ((395, 30), (400, 200))]:
+                self.assertNotIn("grab", {op for op, _, _ in drag(*away, kind="touch")})
+            self.assertEqual(d["state"]()["range"], before)
+            # Also from the very middle, where a small button for assistive tools lies.
+            drag((440, 30), (490, 34), kind="touch")
+            self.assertGreater(d["state"]()["range"], before + 30)
+
+    def test_viewer_lets_go(self):
+        """The button goes up when the window loses the pointer in any way, and a failed picture spoils no later one."""
+        with self.drags() as d, self.shown(d) as (look, drag):
+            def interrupt(event):
+                d["content"]("window.eval('state').log = ''")
+                drag((200, 150), (180, 150), (170, 150), lift=False)
+                self.assertEqual(d["state"]()["log"], "D")
+                look(event)
+
+            for event in (
+                "page.defaultView.dispatchEvent(new page.defaultView.Event('blur'))",
+                "page.getElementById('view').dispatchEvent(new page.defaultView.PointerEvent('lostpointercapture', { pointerId: 0 }))",
+            ):
+                with self.subTest(event):
+                    interrupt(event)
+                    d["released"](0.6)
+                    drag((700, 500))
+            patches, failed = d["home"].encoder.patches, []
+
+            def fail(raw, base=None, **more):
+                if base is not None and len(failed) < 2 and d["home"].pages[d["tab"]].held:
+                    failed.append(1)
+                    raise browser.BrowserError("capture")
+                return patches(raw, base, **more)
+
+            with patch.object(d["home"].encoder, "patches", fail):
+                drag((200, 150), (120, 100), (260, 170), ms=500)
+            self.assertEqual(len(failed), 2)
+            self.assert_exact(d, look)
+            # The page gets the press of the other button only after this one is up.
+            interrupt("""page.getElementById('view').dispatchEvent(
+                new page.defaultView.MouseEvent('contextmenu', { bubbles: true, clientX: 300, clientY: 300 }))""")
+            time.sleep(0.6)
+            self.assertEqual(d["state"]()["log"], "DUDU")
+
+    def test_second_finger(self):
+        """A second finger neither moves, ends nor orphans the drag of the first, and presses nothing itself."""
+        down, up = "pointerDown", "pointerUp"
+        with self.drags() as d, self.shown(d) as (look, drag):
+            path = [(200, 150), (180, 140), (170, 130), (160, 120), (150, 110), (140, 100)]
+            for name, beside in [
+                ("taps the map", [None, None, None, (80, 60), down, up]),
+                ("taps a link", [None, None, None, (40, 352), down, up]),
+                ("moves and lifts first", [None, None, (80, 60), down, (120, 90), up]),
+                ("moves and lifts last", [None, None, (80, 60), down, (120, 90), None, None, (150, 60), (90, 200), up]),
+                ("presses before the first moves", [(80, 60), None, down, (100, 80), (60, 40), None, None, up]),
+            ]:
+                with self.subTest(name):
+                    d["content"]("window.eval(`state.log = ''; state.map = [0, 0]`)")
+                    log = drag(*path, kind="touch", ms=120, beside=beside)
+                    time.sleep(1.5)
+                    self.assertEqual(d["state"]()["map"], [-60, -50])
+                    self.assertEqual(d["state"]()["log"], "DU")
+                    self.assertEqual([step for _, step, _ in log if step and step != "move"], ["start", "end"])
+                    # Nothing goes on reporting a button that is up.
+                    self.assertFalse([1 for op, _, _ in drag((700, 500)) if op == "grab"])
+
+    def test_refused_heartbeat(self):
+        """A viewer whose reports are refused ends its drag and falls silent."""
+        refuse = set()
+        with self.drags() as d, self.shown(d, refuse=refuse) as (look, drag):
+            drag((200, 150), (180, 150), (170, 150), lift=False)
+            self.assertEqual(d["state"]()["log"], "D")
+            refuse.add("move")
+            d["released"](2)
+            time.sleep(0.5)
+            self.assertFalse([1 for op, _, _ in drag((170, 150)) if op == "grab"])
+            time.sleep(1.5)
+            refuse.clear()
+            before = d["state"]()["map"][0]
+            drag((200, 150), (180, 150), (160, 150))
+            self.assertEqual(d["state"]()["map"][0], before - 40)
+
+    def test_frame_goes_away(self):
+        """A frame that the page removes during a drag gets at most one release, and nothing goes on for it."""
+        page = (Path(__file__).parent / "drag.html").read_text()
+        with self.drags() as d:
+            def press():
+                d["content"]("""document.body.innerHTML = '<iframe style="border:0;width:900px;height:600px"></iframe>'
+                    document.querySelector('iframe').srcdoc = arguments[0]""", page)
+                for _ in range(100):
+                    if d["command"](d["owner"], d["tab"], op="sync", rev=d["view"]["rev"], y=0, frame=0)["drags"]:
+                        break
+                    time.sleep(0.05)
+                hold = next(d["holds"])
+                self.assertTrue(d["grab"]("start", hold, y=0, x=350, v=90, endX=360, endY=90)["taken"])
+                return hold
+
+            with self.subTest("hidden, then removed"):
+                # Hidden first, so that Firefox takes no input for it any more.
+                hold = press()
+                d["content"]("""const { held } = this.state, { release } = held
+                    const tries = (window.parent.tries = [])
+                    held.release = () => (tries.push(1), release())""", frame=True)
+                d["grab"]("move", hold, x=370, v=90)
+                d["content"]("const frame = document.querySelector('iframe'); frame.hidden = true; frame.offsetTop; frame.remove()")
+                time.sleep(0.3)
+                before = d["content"]("return window.tries.length")
+                time.sleep(4)
+                self.assertEqual(d["content"]("return window.tries.length"), before)
+
+            with self.subTest("removed by its own mouseup"):
+                hold = press()
+                d["content"]("window.eval('window.ups = 0')")
+                d["content"]("window.eval(`const page = parent; addEventListener('mouseup', () => { page.ups++; frameElement?.remove() }, true)`)", frame=True)
+                d["grab"]("end", hold, x=370, v=90)
+                time.sleep(0.3)
+                self.assertEqual(d["content"]("return window.eval('ups')"), 1)
+                self.assertTrue(d["content"]("return !document.querySelector('iframe')"))
+                press()
+
+    def test_drag_with_older_parts(self):
+        """With an older worker or an older broker a drag selects text as before."""
+        for older in (dict(strip=("grabs",)), dict(refuse=("grab",))):
+            with self.subTest(**older), self.drags() as d, self.shown(d, **older) as (look, drag):
+                for ms in (600, 0):
+                    log = drag((21, 272), (60, 272), (111, 272), ms=ms)
+                    selected = [reply for op, _, reply in log if op == "drag"]
+                    self.assertEqual(len(selected), 1)
+                    self.assertIn("An ordinary", selected[0]["selection"])
+                    if ms:
+                        self.assertIn("range", {op for op, _, _ in log})
+                        self.assertLess(sum(op == "grab" for op, _, _ in log), 8)
+                self.assertFalse([1 for op, _, _ in log if op == "grab"])
+                # Nothing keeps a finger from scrolling.
+                self.assertEqual(look("return page.querySelectorAll('#fingers i').length"), 0)
+                drag((200, 150), (260, 170))
+                self.assertEqual(d["state"]()["map"], [0, 0])
+
+    def test_drag_ends_beside_a_question(self):
+        """A takeover while the page waits for an answer must neither block Firefox nor leave the button down."""
+        with self.drags() as d:
+            d["content"]("window.eval(`window.ask = () => { window.ask = null; setTimeout(() => alert('?'), 50) }`)")
+            other = d["call"]("open", url=self.url, **{"as": d["agent"]("host", "other")})["tab"]
+            d["grab"]("start", next(d["holds"]), y=0, x=350, v=90, endX=360, endY=90)
+            time.sleep(0.3)
+            phone = dict(role="owner", peer="phone")
+            began = time.monotonic()
+            held = d["call"]("control", tab=d["tab"], controller="owner", **{"as": phone})
+            self.assertNotIn("refused", d["command"](d["owner"], other, op="attach"))
+            self.assertLess(time.monotonic() - began, 3)
+            asked = d["command"](phone, d["tab"], op="attach", room=dict(width=1280, height=800, density=2))
+            answer = dict(op="dialog", rev=d["view"]["rev"], id=asked["dialog"]["id"], accept=True, frame=0)
+            d["command"](phone, d["tab"], held["record"]["generation"], **answer)
+            d["released"]()
+
+    def test_drag_survives_other_commands(self):
+        """Neither a stray command, nor another size, nor a hidden frame may leave the button down."""
+        with self.drags() as d:
+            press = dict(y=0, x=350, v=90, endX=360, endY=90)
+            # The refusal belongs to another drag. This one still ends with a takeover.
+            self.assertTrue(d["grab"]("start", next(d["holds"]), **press)["taken"])
+            self.assertEqual(d["grab"]("move", 999, x=5, v=5)["refused"], "hold")
+            self.assertEqual(d["state"]()["log"], "D")
+            again = d["call"]("control", tab=d["tab"], controller="owner", **{"as": d["owner"]})
+            d["released"]()
+            now = dict(generation=again["record"]["generation"])
+
+            d["content"]("window.eval('state').log = ''; document.getElementById('knob').style.left = ''")
+            hold, other = next(d["holds"]), dict(d["owner"], view="two")
+            shape = d["view"]["shape"]
+            self.assertTrue(d["grab"]("start", hold, shape=shape, **press, **now)["taken"])
+            size = d["command"](other, d["tab"], op="attach", room=dict(width=1000, height=700, density=2))
+            self.assertNotEqual(size["shape"], shape)
+            self.assertNotIn("refused", d["grab"]("end", hold, shape=shape, x=380, v=90, **now))
+            d["released"]()
+
+            page = (Path(__file__).parent / "drag.html").read_text()
+            for source, value in [("src", self.site("www.two.test") + "drag"), ("srcdoc", page)]:
+                with self.subTest(source):
+                    d["content"]("""document.body.innerHTML = '<iframe style="border:0;width:900px;height:600px"></iframe>'
+                        document.querySelector('iframe')[arguments[0]] = arguments[1]""", source, value)
+                    for _ in range(100):
+                        if d["command"](d["owner"], d["tab"], op="sync", rev=d["view"]["rev"], y=0, frame=0)["drags"]:
+                            break
+                        time.sleep(0.05)
+                    hold = next(d["holds"])
+                    self.assertTrue(d["grab"]("start", hold, **press, **now)["taken"])
+                    self.assertEqual(d["grab"]("cancel", 999, **now)["refused"], "hold")
+                    self.assertEqual(d["state"](True)["log"], "D")
+                    d["content"]("document.querySelector('iframe').hidden = true")
+                    d["command"](d["owner"], d["tab"], op="sync", rev=d["view"]["rev"], y=0, frame=0)
+                    d["grab"]("end", hold, x=380, v=90, **now)
+                    # Firefox gives a hidden frame of the same site no input at all.
+                    d["content"]("document.querySelector('iframe').hidden = false")
+                    d["released"](4, frame=True)
+                    self.assertFalse(d["home"].pages[d["tab"]].viewers["desktop", "one"].tab.gecko.grabbed)
+
+    def test_private_drag(self):
+        """Private control drags as well, turning it on ends a drag, and a page that goes away lets go."""
+        with self.drags(private=True) as d:
+            start, end = d["drag"](200, 150, 60, 30)
+            self.assertTrue(start["taken"])
+            self.assertEqual((d["state"]()["map"], end["outcome"]), ([60, 30], "done"))
+            hold = next(d["holds"])
+            press = dict(y=0, x=350, v=90, endX=360, endY=90)
+            self.assertTrue(d["grab"]("start", hold, **press)["taken"])
+            again = d["call"]("control", tab=d["tab"], controller="owner", private=True, **{"as": d["owner"]})
+            self.assertTrue(d["state"]()["log"].endswith("DU"))
+            generation = again["record"]["generation"]
+            start = dict(op="grab", step="start", hold=hold + 1, rev=d["view"]["rev"], **press)
+            self.assertTrue(d["command"](d["owner"], d["tab"], generation, **start)["taken"])
+            d["content"]("addEventListener('mouseup', () => sessionStorage.up = 1, true); location.reload()")
+            late = time.monotonic() + 3
+            while not d["content"]("return sessionStorage.up") and time.monotonic() < late:
+                time.sleep(0.05)
+            self.assertEqual(d["content"]("return sessionStorage.up"), "1")
 
     def test_gallery_select_and_download(self):
         """An agent must select unnamed photos across a virtual cross-origin grid with click modifiers and download the ZIP."""

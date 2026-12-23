@@ -115,11 +115,21 @@ function frameView(el) {
 // Only this sandbox knows the embedding element. Recheck it and the
 // ancestor's hit test both after reading the child and before dispatch.
 function remoteFrame(frame, points, enter, crop, paint) {
+  // A held button also has to go up in a frame that the page moved or hid.
+  if (enter === 'held') {
+    const el = store.entered?.get(frame.id)?.deref()
+    return el?.isConnected ? el : null
+  }
   const el = store.frames?.get(frame.id)
   const live = el && frameView(el)
   if (!live || !Object.keys(live).every(k => live[k] === frame[k])) return null
   const visible = ([x, v]) => at(x, v) === el
-  if (enter) return !points || points.every(visible) ? el : null
+  if (enter) {
+    if (points && !points.every(visible)) return null
+    store.entered ??= new Map()
+    store.entered.set(frame.id, new WeakRef(el))
+    return el
+  }
   if (crop) {
     const selector = pathTo(el)
     if (!selector || !points.every(visible)) return null
@@ -131,6 +141,32 @@ function remoteFrame(frame, points, enter, crop, paint) {
     }
   }
   return points.map(visible)
+}
+
+// The directions in which a finger moves something in the page instead of
+// scrolling it: 1 for sideways, 2 for up and down, 3 for both.
+function fingers({ touchAction }) {
+  if (/auto|manipulation/.test(touchAction)) return 0
+  return (/pan-(x|left|right)/.test(touchAction) ? 0 : 1) | (/pan-(y|up|down)/.test(touchAction) ? 0 : 2)
+}
+// Touch screens decide before the finger moves, so the viewer has to know
+// these areas in advance.
+function touchArea(el, style, above) {
+  if (el.localName !== 'input' || el.type !== 'range') return above | fingers(style)
+  return above | (el.clientWidth < el.clientHeight ? 2 : 1)
+}
+// Where it can be touched now, as [x, v, width, height, directions].
+function visibleArea(el, clip, area) {
+  const r = el.getBoundingClientRect()
+  const l = Math.max(clip[0], r.left),
+    t = Math.max(clip[1], r.top)
+  const w = Math.min(clip[2], r.right) - l,
+    h = Math.min(clip[3], r.bottom) - t
+  if (w <= 0 || h <= 0) return []
+  // Something else may cover it, such as a dialog.
+  let top = at(l + w / 2, t + h / 2)
+  while (top && top !== el) top = parent(top)
+  return top ? [[...[l, t, w, h].map(round), area]] : []
 }
 
 // Geometry is a prediction for local cursor feedback. Only interact() authorizes clicks.
@@ -151,7 +187,9 @@ function map(q) {
   let late = false
   const emitted = new Set(),
     through = new Set(),
-    clips = new Map()
+    clips = new Map(),
+    touch = new Map(),
+    drags = []
   const controls = screen && q.thread ? new Map() : null
   const tiles = controls ? new Map() : null
   const editors = new Set()
@@ -217,6 +255,10 @@ function map(q) {
       }
     }
     layers.set(el, id)
+    const above = touch.get(ancestor) || 0
+    const area = touchArea(el, style, above)
+    touch.set(el, area)
+    if (screen && area !== above && drags.length < 24) drags.push([el, clips.get(ancestor) || page, area])
     // An ellipsized link can have a much wider DOMRect than the visible text.
     let clip = fixed ? page : clips.get(ancestor) || page
     if (el !== document.body && (style.overflowX !== 'visible' || style.overflowY !== 'visible')) {
@@ -410,6 +452,7 @@ function map(q) {
       )
       .map(el => rect(el.getBoundingClientRect()))
   }
+  state.drags = drags.flatMap(entry => visibleArea(...entry))
   boxes.push(...fallback)
   state.editors = [...editors]
   if (inputs.size) state.login = signInFields([...inputs])

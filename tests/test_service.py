@@ -142,6 +142,11 @@ class Scripted(Service):
         self.calls.append("leave")
         return self.address
 
+    def cancel(self, job):
+        self.calls.append("let go")
+        with self.guard:
+            self.active = None
+
     def terminate(self):
         self.terminated.set()
 
@@ -503,6 +508,114 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(list(self.service.pages[tab].viewers), [("web", "b")])
         self.assertEqual(peer.wait(self.act(peer, second, tab, generation, KEY))["outcome"], "done")
         peer.call("disconnect", peer="web")
+
+    def test_drag(self):
+        """Moves of a drag must never queue up or lose their points, and nobody else's input may meet a held button."""
+        peer = self.peer()
+        peer.hello()
+        agent = self.agent(peer)
+        tab = self.open(peer, agent)
+        first, second = ({"role": "owner", "peer": "web", "view": view} for view in ("a", "b"))
+        generation = peer.call("control", tab=tab, controller="owner", **{"as": first})["record"]["generation"]
+
+        def grab(step, hold=1, who=first, **q):
+            return self.act(peer, who, tab, generation, dict(op="grab", step=step, hold=hold, rev=1, **q))
+
+        press = dict(x=5, v=5, y=0, endX=9, endY=9)
+        gate = self.service.hold["grab"] = threading.Event()
+        start = grab("start", **press)
+        self.assertTrue(self.service.running.wait(5))
+        done = []
+        perform = self.service.perform
+        self.service.perform = lambda page, key, q, **more: done.append(q) or perform(page, key, q, **more)
+        moves = [grab("move", x=x, v=1) for x in (10, 20)] + [grab("move", x=30, v=1, path=[[25, 1]])]
+        end = grab("end", x=40, v=1)
+        self.assertTrue(all(peer.wait(rid)["merged"] for rid in moves[:2]))
+        gate.set()
+        self.assertEqual(peer.wait(start)["outcome"], "done")
+        self.assertNotIn("merged", peer.wait(moves[2]))
+        self.assertEqual(peer.wait(end)["outcome"], "done")
+        self.assertEqual([q["step"] for q in done], ["move", "end"])
+        self.assertEqual((done[0]["path"], done[0]["x"]), ([[10, 1], [20, 1], [25, 1]], 30))
+        self.assertEqual(peer.call("outcome", of=moves[2])["outcome"]["disposition"], "unknown")
+
+        refused = self.act(peer, agent, tab, generation, dict(op="grab", step="start", hold=1, rev=1, **press))
+        self.assertIn(peer.wait(refused)["refused"], ("protected", "controller"))
+        self.service.calls.clear()
+        peer.wait(grab("start", 2, **press))
+        # Keys of the same window belong to the drag. Another window ends it first.
+        peer.wait(self.act(peer, first, tab, generation, KEY))
+        peer.wait(self.act(peer, second, tab, generation, KEY))
+        self.assertEqual(self.service.calls, ["grab", "key", "let go", "key"])
+        self.service.calls.clear()
+        peer.wait(grab("start", 3, **press))
+        peer.close()
+        self.peer().hello()
+        self.assertEqual(self.service.calls, ["grab", "let go"])
+
+    def test_drag_in_flight(self):
+        """Whatever ends a drag while Firefox still works on its press must count once Firefox is done."""
+        press = dict(op="grab", step="start", rev=1, x=5, v=5, y=0, endX=9, endY=9)
+        first, second = ({"role": "owner", "peer": "web", "view": view} for view in ("a", "b"))
+        for reason in ("view", "input", "broker"):
+            with self.subTest(reason):
+                peer = self.peer()
+                peer.hello()
+                tab = self.open(peer, self.agent(peer))
+                held = peer.call("control", tab=tab, controller="owner", **{"as": first})["record"]
+                self.service.calls.clear()
+                self.service.running.clear()
+                gate = self.service.hold["grab"] = threading.Event()
+                self.act(peer, first, tab, held["generation"], dict(press, hold=1))
+                self.assertTrue(self.service.running.wait(5))
+                expected = ["grab", "let go"]
+                if reason == "view":
+                    peer.send("disconnect", peer="web", view="a")
+                elif reason == "input":
+                    self.act(peer, second, tab, held["generation"], KEY)
+                    expected.append("key")
+                else:
+                    peer.close()
+                    peer = self.peer()
+                    peer.hello(wait=False)
+                time.sleep(0.2)
+                gate.set()
+                late = time.monotonic() + 3
+                while len(self.service.calls) < len(expected) and time.monotonic() < late:
+                    time.sleep(0.01)
+                self.assertEqual(self.service.calls, expected)
+                self.assertIsNone(self.service.pages[tab].held)
+
+    def test_drag_takes_turns(self):
+        """A picture goes ahead of the next move of its drag, but never ahead of input in another tab."""
+        peer = self.peer()
+        peer.hello()
+        agent = self.agent(peer)
+        owner = {"role": "owner", "peer": "web"}
+        dragged, other = self.open(peer, agent), self.open(peer, agent)
+        for tab in (dragged, other):
+            peer.call("control", tab=tab, controller="owner", **{"as": owner})
+        grab = dict(op="grab", hold=1, rev=1)
+        peer.wait(self.act(peer, owner, dragged, 2, dict(grab, step="start", x=5, v=5, y=0, endX=9, endY=9)))
+        self.act(peer, owner, dragged, None, dict(op="sync", rev=1, y=0, frame=1, chain=True, wait=9000))
+        for then, order in [(None, ["grab", "sync", "grab"]), (KEY, ["grab", "key", "sync"])]:
+            time.sleep(0.2)
+            self.service.calls.clear()
+            self.service.running.clear()
+            gate = self.service.hold["grab"] = threading.Event()
+            self.act(peer, owner, dragged, 2, dict(grab, step="move", x=20, v=9))
+            self.assertTrue(self.service.running.wait(5))
+            if then:
+                self.act(peer, owner, other, 2, then)
+            else:
+                self.act(peer, owner, dragged, 2, dict(grab, step="move", x=30, v=9))
+            with self.service.guard:
+                self.assertTrue(self.service.guard.wait_for(lambda: self.service.last_id == peer.last, 5))
+                for waiting in self.service.waiting:
+                    waiting.look_at = time.monotonic()
+            gate.set()
+            time.sleep(0.2)
+            self.assertEqual(self.service.calls[:3], order)
 
     def test_input_first(self):
         """Input must overtake images prepared for another tab, and nothing may overtake input in its own tab."""

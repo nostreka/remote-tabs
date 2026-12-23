@@ -499,7 +499,7 @@ class Tab:
             return dict(rev=self.rev, **self.gecko.run(**q)), b""
 
         self.band = None
-        if op in ("hover", "point", "mouseDrag", "drag", "wheel", "menu", "image"):
+        if op in ("hover", "point", "mouseDrag", "drag", "wheel", "menu", "image") or q.get("step") == "start":
             state = self.inspect()
             if state["rev"] != self.rev:
                 return {"refused": "changed"}, b""
@@ -520,7 +520,7 @@ class Tab:
             if exc.args[0] != "changed" or not self.b.dialog():
                 raise
             result = {}
-            if op == "mouseDrag" or q.get("clickCount", 1) > 1:
+            if op in ("mouseDrag", "grab") or q.get("clickCount", 1) > 1:
                 result = {"refused": "dialog", "outcome": "unknown"}
         self.acted = "refused" not in result or result.get("outcome") == "unknown"
         if file := result.pop("image", None):
@@ -533,7 +533,7 @@ class Tab:
         if (
             "refused" in result
             or "choices" in result
-            or op in ("hover", "leave", "edit", "paste", "drag", "mouseDrag", "menu")
+            or op in ("hover", "leave", "edit", "paste", "drag", "mouseDrag", "grab", "menu")
             or "length" in q
             or (result.get("focus") and not (op == "key" and q["key"] == "Tab"))
         ):

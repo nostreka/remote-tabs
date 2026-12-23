@@ -125,7 +125,8 @@ let busy = 0,
   drawn = Promise.resolve()
 async function request(q, valid, before) {
   // The host sets a waiting request aside. It takes no turn from the others.
-  if (q.wait) return send(q)
+  // A held button cannot wait for them.
+  if (q.wait || q.op === 'grab') return send(q)
   if (busy >= 2) await new Promise(resolve => (q.op === 'strip' ? prefetch : actions).push(resolve))
   else busy++
   try {
@@ -155,7 +156,7 @@ export async function upload(q, bytes) {
 }
 export async function exchange(q, lag, valid) {
   const started = performance.now()
-  if (['point', 'drag', 'wheel', 'key', 'insert'].includes(q.op)) interaction++
+  if (['point', 'drag', 'wheel', 'key', 'insert'].includes(q.op) || q.step === 'start') interaction++
   const before = interaction
   if (lag) await delay()
   if (q.op === 'go' || q.op === 'sample' || q.op === 'attach') q.jxl = await jxl

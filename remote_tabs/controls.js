@@ -798,6 +798,8 @@ async function interact(q) {
     return { refused: 'focus' }
   if (q.op === 'find') return find(q.text)
   if (q.op === 'drop') return drop(q)
+  // A held button follows the pointer wherever the page scrolled meanwhile.
+  if (q.op === 'grab' && q.step !== 'start') return grab(q)
   if (q.op === 'escape') {
     window.getSelection()?.removeAllRanges()
     return { cleared: dispatchKey('Escape') }
@@ -829,6 +831,7 @@ async function interact(q) {
   const { x, v } = q
   if (q.op === 'menu') return menu(q)
   if (q.op === 'image') return image({ ...q, id: q.image })
+  if (q.op === 'grab') return grab(q)
   if (q.op === 'drag' || q.op === 'range') {
     const selected = selection(q)
     if (selected.rich) await settled()
