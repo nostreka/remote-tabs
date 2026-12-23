@@ -1805,8 +1805,8 @@ class Service(Home):
         # Nobody looks for a private field yet, so its kind says nothing about the page.
         field = {"kind": q.get("kind")}
         if "id" in q:
-            live = [*list(page.fields)[1 - KEPT_FIELDS:], kept]
-            result = page.tab.gecko.keep(q, kept, live)
+            # A refusal must not cost the oldest field.
+            result = page.tab.gecko.keep(q, kept, [*page.fields, kept])
             if "refused" in result:
                 return result
             field = result["field"]
@@ -1817,25 +1817,45 @@ class Service(Home):
 
     def reveal(self, job, page):
         """Find a kept field again, scroll to it and show the page there."""
-        base, private = job.page, job.private_input
-        # A new page in a narrow view may still get another size. That comes first.
-        first = sight({"metadataOnly": True}, max(base.tab.rev, 1))
-        meta, _ = self.perform(base, base.key, first, private_input=private, wait=False)
-        if self.browser.dialog():
-            return {"refused": "dialog"}, b""
-        if "refused" in meta:
-            return meta, b""
-        kept, spot = job.q["kept"], None
-        item = base.fields.get(kept)
-        if item and item["origin"] == origin(meta["url"]):
-            spot = base.tab.gecko.reveal(kept, item["field"], list(base.fields), meta["rev"])
-        if not spot:
-            return {"found": False, "reason": "changed"}, b""
-        look = sight(job.q, max(page.tab.rev, 1))
-        meta, data = self.perform(page, page.key, look, private_input=private, wait=False)
-        page.tab.acted = True
-        # The top level id of a reply belongs to its request.
-        return dict(meta, found=True, target=spot["id"], box=spot["box"]), data
+        base, kept = job.page, job.q["kept"]
+
+        def look(target, q):
+            q = sight(q, max(target.tab.rev, 1))
+            return self.perform(target, target.key, q, private_input=job.private_input, wait=False)
+
+        def measure(meta, still=False):
+            item = base.fields.get(kept)
+            if not item or item["origin"] != origin(meta["url"]):
+                return None
+            return base.tab.gecko.reveal(kept, item["field"], list(base.fields), meta["rev"], still)
+
+        meta = {}
+        # Scrolling can make a page load another one or change its size. Measure
+        # again in the same document, shape and place that the picture shows.
+        for _ in range(2):
+            page.tab.acted = False
+            try:
+                # A new page in a narrow view may still get another size first.
+                meta, _ = look(base, {"metadataOnly": True})
+                if self.browser.dialog():
+                    return {"refused": "dialog"}, b""
+                if "refused" in meta or not (spot := measure(meta)):
+                    break
+                seen = meta["rev"], self.browser.layout.shape
+                meta, data = look(page, job.q)
+                page.tab.acted = "refused" not in meta
+                if page.tab.acted and seen == (meta["rev"], self.browser.layout.shape):
+                    now = measure(meta, still=True)
+                    if now and now["id"] == spot["id"] and abs(now["y"] - meta["y"]) < 1:
+                        # The top level id of a reply belongs to its request.
+                        return dict(meta, found=True, target=now["id"], box=now["box"]), data
+            except BrowserError as exc:
+                if exc.args[0] not in ("changed", "no such frame"):
+                    raise
+                meta = {}
+            # The viewer never gets this picture, so the next one starts afresh.
+            page.tab.clear()
+        return (meta if "refused" in meta else {"found": False, "reason": "changed"}), b""
 
     def places(self):
         """The address and site of every open Firefox tab."""

@@ -3,16 +3,31 @@
 // arrives later. The same document usually has the node itself. After a reload,
 // or once the site has replaced the node, only a description is left, never with
 // a value, and exactly one field may fit it. Nothing here clicks, focuses, types or submits.
+let scan
 function keptField(q) {
   // An agent works in a person's own tab there, and nobody arrives later.
   if (desktop) return { refused: 'request' }
   store.kept ??= new Map()
   for (const id of store.kept.keys()) if (!q.live.includes(id)) store.kept.delete(id)
-  if (q.op === 'seek') return seekField(q)
-  if (q.op === 'show') return showField(q)
-  if (Math.abs(scrollY - q.y) > 0.25) return { refused: 'moved' }
-  return keepControl(q)
+  // Firefox works for one tab at a time. Read every form and label once per
+  // search, and end one that takes too long.
+  scan = { forms: new Map(), labels: new Map(), until: q.ms ? Date.now() + q.ms : Infinity }
+  try {
+    if (q.op === 'seek') return seekField(q)
+    if (q.op === 'show') return showField(q)
+    if (Math.abs(scrollY - q.y) > 0.25) return { refused: 'moved' }
+    return keepControl(q)
+  } finally {
+    scan = null
+  }
 }
+const late = () => Date.now() > scan.until
+
+// A document that is still arriving, or already leaving for the next one. Its
+// photos can still load. A frame starts with an empty document of its own.
+const arriving = () =>
+  document.readyState !== 'interactive' &&
+  window.docShell.QueryInterface(Ci.nsIWebProgress).isLoadingDocument
 
 function* elements(tree = document, depth = 0) {
   const walker = document.createTreeWalker(tree, NodeFilter.SHOW_ELEMENT)
@@ -28,9 +43,43 @@ const site = () => {
   return isNullPrincipal ? 'null' : originNoSuffix
 }
 
+// Whether a person can get to see it by scrolling. The clips in map() end at the
+// view and at every scrolling panel, so they can't tell that. A collapsed section
+// keeps its fields at full size and only cuts them off.
 function shown(el) {
-  const { width, height } = el.getBoundingClientRect()
-  return width > 0 && height > 0 && exposed(el)
+  let { left, top, right, bottom } = el.getBoundingClientRect()
+  if (right <= left || bottom <= top || !exposed(el)) return false
+  let { position } = getComputedStyle(el)
+  for (let node = parent(el); node && node !== root && node !== document.body; node = parent(node)) {
+    if (position === 'fixed') return true
+    const style = getComputedStyle(node)
+    // An absolute box ignores what clips the boxes between it and its container.
+    if (position === 'absolute' && style.position === 'static' && style.transform === 'none') continue
+    position = style.position
+    if (style.overflowX === 'visible' && style.overflowY === 'visible') continue
+    const r = node.getBoundingClientRect()
+    if (/auto|scroll/.test(style.overflowX)) ({ left, right } = r)
+    else if (style.overflowX !== 'visible') [left, right] = [Math.max(left, r.left), Math.min(right, r.right)]
+    if (/auto|scroll/.test(style.overflowY)) ({ top, bottom } = r)
+    else if (style.overflowY !== 'visible') [top, bottom] = [Math.max(top, r.top), Math.min(bottom, r.bottom)]
+    if (right - left <= 1 || bottom - top <= 1) return false
+  }
+  return position === 'fixed' || (right + scrollX > 0 && bottom + scrollY > 0)
+}
+
+// The labels property of a field searches the whole page every time.
+function labelOf(el) {
+  const tree = el.getRootNode()
+  let labels = scan.labels.get(tree)
+  if (!labels) {
+    scan.labels.set(tree, (labels = new Map()))
+    for (const label of tree.querySelectorAll('label')) {
+      if (late()) break
+      const target = label.control
+      if (target && !labels.has(target)) labels.set(target, label)
+    }
+  }
+  return labels.get(el)
 }
 
 // The text in an editor belongs to the person, like the value of a field. So
@@ -43,7 +92,7 @@ function fieldLabel(el) {
     node && !node.isContentEditable && !node.querySelector('[contenteditable]') ? pickedText(node).trim() : ''
   const caption = el.localName === 'input' && ['button', 'submit', 'reset'].includes(el.type) && el.value
   const text =
-    el.getAttribute('aria-label') || read(el.ariaLabelledByElements?.[0]) || read(el.labels?.[0]) ||
+    el.getAttribute('aria-label') || read(el.ariaLabelledByElements?.[0]) || read(labelOf(el)) ||
     el.getAttribute('placeholder') || el.getAttribute('aria-placeholder') || (!chosen && read(el)) || caption ||
     el.getAttribute('title') || el.querySelector('img[alt]')?.alt || ''
   return text.replace(/\d(?:[\s-]*\d){11,}/g, '•').trim().replace(/\s+/g, ' ').slice(0, 200).toWellFormed()
@@ -53,8 +102,12 @@ function fieldLabel(el) {
 // says tells a sign-in from a newsletter. A number in an ID is often random.
 const formOf = ({ form }) => {
   if (!form) return ''
+  if (!scan.forms.has(form)) scan.forms.set(form, readForm(form))
+  return scan.forms.get(form)
+}
+function readForm(form) {
   const id = form.getAttribute('id') || ''
-  const button = Array.from(form.elements).find(el => el.type === 'submit')
+  const button = Array.prototype.find.call(form.elements, el => el.type === 'submit')
   // An address can carry a secret after its path.
   const url = URL.parse(form.action, document.baseURI)
   return [
@@ -84,7 +137,8 @@ function keepControl(q) {
     for (const node of elements()) {
       if (store.ids.get(node)?.id !== q.id) continue
       // The same refusal for a protected field as for none at all.
-      if (identity(node) === q.id && !protectedField(node) && shown(node)) {
+      // Ask for the ID last, because that can use up a new one.
+      if (!protectedField(node) && identity(node) === q.id && shown(node)) {
         // A styled check box often hides the real one behind its label.
         el = shown(control(node)) ? control(node) : node
       }
@@ -95,21 +149,20 @@ function keepControl(q) {
   store.kept.set(q.kept, el)
   if (!q.frame) {
     details = Object.fromEntries(Object.entries(traits).map(([key, read]) => [key, read(el)]))
-    // Two of a kind stay two of a kind, even if one is gone later.
-    let same = 0
-    for (const node of elements()) if (fits(node, details) && ++same > 1) break
-    if (same !== 1) details = null
   }
   return { site: site(), details }
 }
 
 function fieldsOfKind(kind) {
   const usable = el => !el.disabled && !el.readOnly && shown(el)
-  if (kind === 'card') return cardNumberInputs().filter(usable).map(el => [el])
   const wanted = kind === 'code' ? 'otp' : 'password'
+  const meant = el => kind === 'card'
+    ? el.matches(':is(input,textarea,select)[autocomplete*="cc-number" i]')
+    : loginKind(el) === wanted && !cardField(el)
   const fields = []
   for (const el of elements()) {
-    if (loginKind(el) !== wanted || cardField(el) || !usable(el)) continue
+    if (fields.length > 1 || late()) break
+    if (!meant(el) || !usable(el)) continue
     const boxes = fields.at(-1)
     // A code split over several boxes is one field, as in signInFields. No
     // code is longer than eight digits, so more boxes are a second one.
@@ -122,7 +175,8 @@ function fieldsOfKind(kind) {
   return fields
 }
 
-// Count what fits in this document and list the frames that can hold more.
+// Count what fits in this document, at most two, and list the frames that can
+// hold more. Without a count nobody can tell, because a part is still missing.
 function seekField(q) {
   const { kind, details, frames: path } = q.field
   const depth = q.depth
@@ -135,19 +189,24 @@ function seekField(q) {
       if (known.localName === 'iframe') inner = [known]
       else store.sought = [[known]]
     }
-  } else if (document.readyState !== 'loading' && (kind || !depth || path[depth - 1] === site())) {
-    // While a page still arrives, the first of two can look like the only one.
+  } else if (arriving()) {
+    // The first of two can look like the only one.
+    return { refused: 'changed' }
+  } else if (kind || !depth || path[depth - 1] === site()) {
     if (kind) store.sought = fieldsOfKind(kind)
     const here = details && depth === path.length
     for (const el of elements()) {
+      if (store.sought.length > 1 || late()) break
       if (here && fits(el, details)) store.sought.push([el])
       if (el.localName === 'iframe' && depth < (kind ? 4 : path.length)) inner.push(el)
+      if (inner.length > q.left) return { refused: 'changed' }
     }
   }
+  if (late()) return { refused: 'changed' }
   const frames = []
   store.frames ??= new Map()
   for (const el of inner) {
-    const frame = frameView(el)
+    const frame = shown(el) && frameView(el)
     if (!frame) continue
     store.frames.set(frame.id, el)
     frames.push(frame)
@@ -202,10 +261,10 @@ function showField(q) {
     const l = Math.min(...rects.map(r => r.left)), t = Math.min(...rects.map(r => r.top))
     box = [l, t, Math.max(...rects.map(r => r.right)) - l, Math.max(...rects.map(r => r.bottom)) - t]
   }
-  box = bring(el, box).map(round)
+  box = (q.still ? box : bring(el, box)).map(round)
   const [x, v, w, h] = box
   if (!(w > 0 && h > 0 && x < innerWidth && x + w > 0 && v < innerHeight && v + h > 0)) return { refused: 'changed' }
   // From now on this document has the node itself.
   if (!q.field.kind) store.kept.set(q.kept, el)
-  return { id: identity(el), box }
+  return { id: identity(el), box, y: scrollY }
 }

@@ -8,8 +8,9 @@ import os
 import threading
 import time
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from PIL import Image, ImageChops
@@ -71,15 +72,19 @@ class Site(test_home.Site):
     relay = None
     # The end of a page that has not arrived yet, and when it may.
     rest, released = b"", threading.Event()
+    # Addresses that answer only when a test lets them.
+    slow = {}
 
     def do_GET(self):
         file = STATIC / self.path[1:]
+        if self.path in self.slow:
+            self.slow[self.path].wait(10)
         if self.path in self.moved:
             self.send_response(302)
             self.send_header("Location", self.moved[self.path])
             self.end_headers()
         elif self.path in self.pages:
-            self.reply(self.pages[self.path].encode(), "text/html", self.rest)
+            self.reply(self.pages[self.path].encode(), KINDS.get(file.suffix, "text/html"), self.rest)
         elif self.path != "/" and file.is_file():
             self.reply(file.read_bytes(), KINDS[file.suffix])
         else:
@@ -175,6 +180,59 @@ class KeptFields(unittest.TestCase):
     def assert_untouched(self):
         log, active = self.page("return [window.wrappedJSObject.log.join(), document.activeElement.localName]")
         self.assertEqual((log, active), ("", "body"))
+
+    @contextmanager
+    def viewer(self, stack, **extra):
+        """The person's viewer inside an application, in a Firefox of its own."""
+
+        def relay(q):
+            caller = {"tab": self.tab, "generation": self.generation, "as": self.owner}
+            return protocol.packet(*self.fetch(self.send("command", command=q, **caller)))[4:]
+
+        prefs = browser.preferences
+        with patch.object(Site, "relay", staticmethod(relay)):
+            with patch.object(browser, "preferences", lambda base, port: prefs(base, port) | extra):
+                viewer = stack.enter_context(browser.firefox(os.getenv("FIREFOX", "firefox")))
+
+            def wait(expr, seconds=15):
+                until = time.monotonic() + seconds
+                while not (value := viewer.content("return " + expr)):
+                    if time.monotonic() > until:
+                        self.fail("Timed out: " + expr)
+                    time.sleep(0.03)
+                return value
+
+            def outside(script, *args):
+                viewer.driver("WebDriver:SwitchToFrame", id=None)
+                try:
+                    return viewer.content(script, *args)
+                finally:
+                    element = viewer.content("return document.querySelector('iframe')")
+                    viewer.driver("WebDriver:SwitchToFrame", element=next(iter(element.values())))
+
+            def said():
+                return json.loads(outside("return JSON.stringify(window.wrappedJSObject.said)"))
+
+            def ask(field, answers=1, seconds=15):
+                before = len(said())
+                if field:
+                    outside("window.wrappedJSObject.ask(arguments[0])", field)
+                until = time.monotonic() + seconds
+                while len(said()) < before + answers:
+                    self.assertLess(time.monotonic(), until, "No answer")
+                    time.sleep(0.05)
+                return said()[before:]
+
+            def enter():
+                viewer.driver("WebDriver:SwitchToFrame", id=None)
+                viewer.navigate("go", self.url + "parent")
+                wait("JSON.stringify(window.wrappedJSObject.said).includes('revealReady')")
+                outside("return true")
+
+            enter()
+            yield SimpleNamespace(
+                driver=viewer.driver, content=viewer.content, wait=wait, ask=ask, said=said, tell=outside, enter=enter
+            )
 
     def test_same_field(self):
         """A kept field is the same node, then the only one that fits after a reload, and never a guess."""
@@ -450,39 +508,9 @@ class KeptFields(unittest.TestCase):
             self.page("window.scrollTo({ top: 0, behavior: 'instant' })")
             self.control()
 
-            def relay(q):
-                caller = {"tab": self.tab, "generation": self.generation, "as": self.owner}
-                return protocol.packet(*self.fetch(self.send("command", command=q, **caller)))[4:]
-
-            self.enterContext(patch.object(Site, "relay", staticmethod(relay)))
-            prefs = browser.preferences
-            calm = lambda base, port: prefs(base, port) | {"ui.prefersReducedMotion": 1}
-            with patch.object(browser, "preferences", calm):
-                viewer = stack.enter_context(browser.firefox(os.getenv("FIREFOX", "firefox")))
-            viewer.navigate("go", self.url + "parent")
-
-            def wait(expr):
-                until = time.monotonic() + 15
-                while not (value := viewer.content("return " + expr)):
-                    if time.monotonic() > until:
-                        self.fail("Timed out: " + expr)
-                    time.sleep(0.03)
-                return value
-
-            said = "JSON.stringify(window.wrappedJSObject.said)"
-
-            def ask(field):
-                viewer.driver("WebDriver:SwitchToFrame", id=None)
-                before = len(json.loads(viewer.content("return " + said)))
-                viewer.content("window.wrappedJSObject.ask(arguments[0])", field)
-                wait(f"window.wrappedJSObject.said.length > {before}")
-                answer = json.loads(viewer.content("return " + said))[-1]
-                element = viewer.content("return document.querySelector('iframe')")
-                viewer.driver("WebDriver:SwitchToFrame", element=next(iter(element.values())))
-                return answer
-
+            viewer = stack.enter_context(self.viewer(stack, **{"ui.prefersReducedMotion": 1}))
+            ask, wait = lambda field: viewer.ask(field)[0], viewer.wait
             # The application can ask before the page is there.
-            wait(said + ".includes('revealReady')")
             self.assertEqual(ask(kept), {"type": "revealed", "kept": kept, "found": True})
             shown = "!document.getElementById('kept').hidden"
             self.assertTrue(viewer.content("return " + shown))
@@ -542,6 +570,278 @@ class KeptFields(unittest.TestCase):
 
             self.assertEqual(ask(password), {"type": "revealed", "kept": password, "found": False})
             self.assertFalse(viewer.content("return " + shown))
+
+
+    def test_slow_frame(self):
+        """While a searched frame has not arrived, the only field so far may not be the only one, but the page itself must not wait."""
+        first, second = threading.Event(), threading.Event()
+        slow = {"/pay": first, "/pay?2": second}
+        with self.broker() as parts:
+            self.start(*parts, "sign-in")
+            self.page("document.querySelector('form').scrollIntoView({ behavior: 'instant', block: 'center' })")
+            user = self.keep("User")["kept"]
+            password = self.act("keep", kind="password")["kept"]
+            self.control()
+            self.enterContext(patch.object(Site, "slow", slow))
+            self.page("window.wrappedJSObject.old = true; location.reload()")
+            self.settle("!window.wrappedJSObject.old && document.readyState === 'interactive'")
+            self.assertEqual(self.under(self.reveal(user)), "user")
+            self.assert_missing(password)
+            first.set()
+            self.settle("document.readyState === 'complete'")
+            self.middle(self.reveal(password))
+            # The frame leaves for another page that can hold a password, too.
+            Site.pages["/pay?2"] = PAY + "<input type=password>"
+            self.page("""const frame = document.querySelector('iframe')
+                frame.onload = () => window.wrappedJSObject.again = true
+                frame.src += '?2'""")
+            self.assert_missing(password)
+            second.set()
+            self.settle("!!window.wrappedJSObject.again")
+            self.assert_missing(password)
+            self.page("document.querySelector('iframe').remove()")
+            self.middle(self.reveal(password))
+
+    def test_twin_in_another_frame(self):
+        """A field with a twin in another frame must be the node itself or nothing."""
+        with self.broker() as parts:
+            self.start(*parts, "form")
+            frame = f"<iframe src='{self.site('app.one.test')}pay' style='width:500px;height:300px;border:0'></iframe>"
+            Site.pages["/two"] = STYLE + WATCH + frame + "<div class=space></div>" + frame
+            Site.pages["/one"] = STYLE + WATCH + frame
+            self.load("go", self.url + "two")
+            with self.home.lock:
+                element = self.home.browser.content("return document.querySelector('iframe')")
+                self.home.browser.driver("WebDriver:SwitchToFrame", element=next(iter(element.values())))
+                self.home.browser.content("window.scrollTo({ top: 1400, behavior: 'instant' })")
+                self.home.browser.driver("WebDriver:SwitchToParentFrame")
+            kept = self.keep("Note")["kept"]
+            self.control()
+            self.middle(self.reveal(kept))
+            self.page("document.querySelector('iframe').remove()")
+            self.assert_missing(kept)
+            self.load("go", self.url + "one")
+            self.assert_missing(kept)
+
+    def test_page_leaves(self):
+        """A page that loads another one when it scrolls must never get the place of the old field on the new page."""
+        with self.broker() as parts:
+            self.start(*parts, "form")
+            Site.pages["/leaves"] = STYLE + WATCH + "<div class=space></div>" + STREET + """<div class=space></div>
+                <script>addEventListener('scroll', () => scrollY > 500 && location.replace('/arrived'))</script>"""
+            Site.pages["/arrived"] = STYLE + WATCH + "<div style='height:700px'></div>" + STREET + "<div class=space></div>"
+            self.load("go", self.url + "leaves")
+            self.page("window.scrollTo({ top: 0, behavior: 'instant' })")
+            self.page("document.querySelector('.space').style.height = '300px'")
+            kept = self.keep("Street")["kept"]
+            self.control()
+            for _ in range(3):
+                self.load("go", self.url + "leaves")
+                reply = self.reveal(kept)
+                if reply.get("found"):
+                    # It can still win the race. Then its place is the one on that page.
+                    top = 700 if reply["url"].endswith("/arrived") else 1500
+                    self.assertAlmostEqual(reply["box"][1] + reply["y"], top, delta=5)
+                self.settle("location.pathname === '/arrived' && document.readyState === 'complete'")
+                self.assertEqual(self.under(self.reveal(kept)), "street")
+
+    def test_many_fields(self):
+        """A huge form must not hold up the other tabs, and a search that takes too long finds nothing."""
+        with self.broker() as parts:
+            self.start(*parts, "form")
+            last = "<label>Last <input></label>"
+            plain, named = "<input>" * 3000, "".join(f"<label>Row {i} <input></label>" for i in range(3000))
+            for name, rows in (("plain", plain), ("named", named)):
+                Site.pages["/" + name] = STYLE + WATCH + f"<form>{last}<div class=space></div>{rows}<button>Send</button></form>"
+                self.load("go", self.url + name)
+                scene = self.act("inspect")
+                target = next(c for c in scene["controls"] if c["name"] == "Last")
+                reply = self.act("keep", id=target["id"], rev=scene["rev"], y=scene["y"])
+                kept, took = reply["kept"], [reply["ms"]]
+                self.control()
+                self.load("reload")
+                found = self.reveal(kept)
+                self.middle(found)
+                took.append(found["ms"])
+                print(f"3,000 {name} inputs: keep {took[0]} ms, reveal {took[1]} ms")
+                self.assertLess(max(took), 500)
+                self.load("reload")
+                with patch.object(gecko, "SOUGHT_SECONDS", 0.0001):
+                    self.assert_missing(kept)
+                # What it had counted by then says nothing.
+                field = self.home.pages[self.tab].fields[kept]["field"]
+                rev = self.act("inspect")["rev"]
+                with self.home.lock:
+                    look = dict(op="seek", rev=rev, kept="", live=[kept], field=field, depth=0, left=64)
+                    seek = lambda ms: self.home.pages[self.tab].tab.gecko.content(dict(look, ms=ms))
+                    self.assertEqual(seek(1000)["count"], 1)
+                    self.assertNotIn("count", seek(0.001))
+                self.control("executor")
+            # Too many frames to search are refused before anyone measures them.
+            password = self.act("keep", kind="password")["kept"]
+            self.control()
+            self.page("""document.querySelector('form').innerHTML = '<input type=password>'
+                document.body.insertAdjacentHTML('beforeend', '<iframe style="width:50px;height:50px"></iframe>'.repeat(arguments[0]))""", 65)
+            self.assert_missing(password)
+            self.page("document.querySelectorAll('iframe').forEach((el, i) => i > 9 && el.remove())")
+            self.middle(self.reveal(password))
+
+    def test_collapsed_field(self):
+        """A field in a collapsed section is not there for the person, and one in a scrolling panel is."""
+        with self.broker() as parts:
+            self.start(*parts, "sign-in")
+            password = self.act("keep", kind="password")["kept"]
+            self.control()
+            self.page("""document.querySelector('form').insertAdjacentHTML('beforebegin',
+                '<div id=shut style="height:0;overflow:hidden"><p>More</p><input type=password id=second></div>')""")
+            under = "return document.elementFromPoint(...arguments).id"
+            self.assertEqual(self.page(under, *self.middle(self.reveal(password))), "")
+            self.page("document.querySelectorAll('[type=password]')[1].remove()")
+            self.assert_missing(password)
+            self.page("document.querySelector('#shut').style.cssText = 'height:80px;overflow:auto'")
+            self.assertEqual(self.page(under, *self.middle(self.reveal(password))), "second")
+            # An absolute box is not cut off by a box that does not hold it.
+            self.page("""const shut = document.querySelector('#shut')
+                shut.style.cssText = 'height:0;overflow:hidden'
+                document.querySelector('#second').style.cssText = 'position:absolute;top:2000px'""")
+            self.assertEqual(self.page(under, *self.middle(self.reveal(password))), "second")
+
+    def test_refused_keep(self):
+        """A refused ninth field must leave the first one, and a refusal must look the same for a protected field."""
+        with self.broker() as parts:
+            self.start(*parts, "form")
+            self.page("""const label = document.querySelector('label')
+                label.after(label.cloneNode(true))
+                label.scrollIntoView({ behavior: 'instant', block: 'center' })""")
+            kept = self.keep("Street")["kept"]
+            for _ in range(7):
+                self.act("keep", kind="code")
+            scene = self.act("inspect")
+            self.assertEqual(self.act("keep", id=10**6, rev=scene["rev"], y=scene["y"])["refused"], "moved")
+            self.control()
+            self.assertEqual(self.under(self.reveal(kept)), "street")
+
+            # The site shows a password. Asking for its number must not use up another one.
+            self.page("""document.body.insertAdjacentHTML('afterbegin',
+                '<div id=top style="position:fixed;top:0"><input type=password></div>')""")
+            password = self.act_as_owner_password()
+            self.page("document.querySelector('[type=password]').type = 'text'")
+            self.control("executor")
+
+            def fresh():
+                self.page("document.querySelector('#top').insertAdjacentHTML('beforeend', '<button>New</button>')")
+                return max(c["id"] for c in self.act("inspect")["controls"] if c["name"] == "New")
+
+            numbers = [fresh()]
+            for probe in (10**6, password):
+                scene = self.act("inspect")
+                self.assertEqual(self.act("keep", id=probe, rev=scene["rev"], y=scene["y"])["refused"], "moved")
+                numbers.append(fresh())
+            self.assertEqual(numbers[2] - numbers[1], numbers[1] - numbers[0])
+
+    def act_as_owner_password(self):
+        self.control("executor")
+        kept = self.act("keep", kind="password")["kept"]
+        self.control()
+        return self.reveal(kept)["target"]
+
+    def test_search_ends(self):
+        """Every request must get one answer in time, on an empty tab, a page that never rests and a lost connection."""
+        source = (STATIC / "kept.js").read_text()
+        self.assertIn("LIMIT = 15000", source)
+        Site.pages["/kept.js"] = source.replace("LIMIT = 15000", "LIMIT = 6000")
+        with self.broker() as parts, ExitStack() as stack:
+            self.start(*parts, "form")
+            kept = self.act("keep", kind="password")["kept"]
+            other = self.act("keep", kind="card")["kept"]
+            blank = self.call("open", **{"as": self.agent})["tab"]
+            self.control()
+            viewer = stack.enter_context(self.viewer(stack))
+            viewer.wait("document.body.dataset.ready")
+
+            # Asking twice starts one new search. The field is there a second later.
+            before = len(viewer.said())
+            for _ in range(2):
+                viewer.tell("window.wrappedJSObject.ask(arguments[0])", kept)
+            time.sleep(1)
+            self.assertEqual(len(viewer.said()), before)
+            self.page("document.body.insertAdjacentHTML('afterbegin', '<input type=password>')")
+            self.assertEqual(viewer.ask(None), [{"type": "revealed", "kept": kept, "found": True}])
+            time.sleep(1)
+            self.assertEqual(len(viewer.said()), before + 1)
+
+            # Another field takes over, and the first request still hears about it.
+            viewer.tell("window.wrappedJSObject.ask(arguments[0])", other)
+            self.assertEqual(
+                [(a["kept"], a["found"]) for a in viewer.ask(kept, 2)], [(other, False), (kept, True)]
+            )
+
+            Site.pages["/restless"] = STYLE + "<p>Again</p><script>setTimeout(() => location.reload(), 900)</script>"
+            self.load("go", self.url + "restless")
+            viewer.wait("document.getElementById('url').value.endsWith('/restless')")
+            began = time.monotonic()
+            self.assertFalse(viewer.ask(kept, seconds=9)[0]["found"])
+            self.assertGreater(time.monotonic() - began, 3)
+
+            self.load("go", self.url + "form")
+            viewer.wait("document.getElementById('url').value.endsWith('/form')")
+            lost = protocol.packet({"refused": "expired"})[4:]
+            with patch.object(Site, "relay", staticmethod(lambda q: lost)):
+                self.assertFalse(viewer.ask(kept, seconds=9)[0]["found"])
+            # A short interruption only delays a search that was still queued.
+            viewer.enter()
+            viewer.wait("document.body.dataset.ready")
+            self.page("document.body.insertAdjacentHTML('afterbegin', '<input type=password>')")
+            relay = Site.relay
+
+            def cut(q):
+                if q["op"] != "escape":
+                    return relay(q)
+                time.sleep(1)
+                return lost
+
+            with patch.object(Site, "relay", staticmethod(cut)):
+                viewer.content("""document.getElementById('view')
+                    .dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))""")
+                self.assertTrue(viewer.ask(kept, seconds=9)[0]["found"])
+
+            self.tab, self.generation = blank, None
+            self.control()
+            viewer.enter()
+            began = time.monotonic()
+            self.assertFalse(viewer.ask(kept, seconds=9)[0]["found"])
+            self.assertLess(time.monotonic() - began, 5.3)  # Nothing can appear there.
+
+    def test_outline_on_pinned_part(self):
+        """The outline must stay on a field in a fixed or sticky part of the page while the person scrolls."""
+        with self.broker() as parts, ExitStack() as stack:
+            self.start(*parts, "form")
+            Site.pages["/pinned"] = STYLE + """<div style="height:300px"></div>
+              <div style="position:sticky;top:120px;height:60px;background:#eee"><label>Town <input name=town></label></div>
+              <div style="position:fixed;top:40px;left:400px;padding:10px;background:#ddd">
+              <label>Shop <input name=shop></label><input type=password></div><div style="height:4000px"></div>"""
+            self.load("go", self.url + "pinned")
+            kept = [self.keep("Shop")["kept"], self.act("keep", kind="password")["kept"], self.keep("Town")["kept"]]
+            self.control()
+            viewer = stack.enter_context(self.viewer(stack))
+            for field, name in zip(kept, ("shop", "", "town")):
+                self.assertTrue(viewer.ask(field)[0]["found"])
+                for y in (150, 700):
+                    viewer.content("""const view = document.getElementById('view')
+                        view.scrollTop = arguments[0] * document.getElementById('stage').getBoundingClientRect().width / 1280""", y)
+                    self.settle(f"Math.abs(scrollY - {y}) < 2")
+                    time.sleep(0.4)
+                    left, top, width, height = viewer.content("""
+                        const kept = document.getElementById('kept')
+                        const stage = document.getElementById('stage').getBoundingClientRect()
+                        const box = kept.getBoundingClientRect(), scale = stage.width / 1280
+                        return [box.x - stage.x, box.y - stage.y, box.width, box.height].map(n => n / scale)""")
+                    self.assertGreater(height, 0, (name, y))
+                    box = self.page(f"""const r = document.querySelector('[name={name}]').getBoundingClientRect()
+                        return [r.x, r.y]""" if name else """const r = document.querySelector('[type=password]').getBoundingClientRect()
+                        return [r.x, r.y]""")
+                    self.assertAlmostEqual(left, box[0], delta=1.5, msg=(name, y))
+                    self.assertAlmostEqual(top, box[1], delta=1.5, msg=(name, y))
 
 
 if __name__ == "__main__":

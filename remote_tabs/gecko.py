@@ -3,6 +3,7 @@
 
 import itertools
 import json
+import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
@@ -24,6 +25,8 @@ FRAME_IDS = itertools.count(1)
 FRAME_BASE = 2**32
 # A page with more frames than this could hide a second field that fits.
 SOUGHT_FRAMES = 64
+# Firefox works for one tab at a time. No page may hold up the others for longer.
+SOUGHT_SECONDS = 1
 
 
 def translate(frame, box):
@@ -184,29 +187,57 @@ class Gecko:
         if "refused" in result:
             return result
         # The site of every frame around the field, without the page itself.
-        return {"field": {"details": result.get("details"), "frames": [*sites, result["site"]][1:]}}
+        field = {"details": result["details"], "frames": [*sites, result["site"]][1:]}
+        # Two of a kind stay two of a kind, even if one is gone later.
+        if len(self.search(dict(kept="", field=field, live=live), q["rev"]) or ()) != 1:
+            field["details"] = None
+        return {"field": field}
 
-    def reveal(self, kept, field, live, rev):
-        """Scroll to the one field that fits. None if there is none, or more than one."""
-        q = dict(kept=kept, field=field, live=live)
+    def search(self, q, rev):
+        """The way to every field that fits, at most two. None if that is uncertain."""
+        until = time.monotonic() + SOUGHT_SECONDS
         found = []
         left = SOUGHT_FRAMES
 
         def seek(rev, route=()):
             nonlocal left
-            here = self.content(dict(q, op="seek", rev=rev, depth=len(route)))
-            found.extend([route] * here.get("count", 0))
-            for frame in here.get("frames", ()):
-                left -= 1
-                if left < 0 or len(found) > 1:
+            ms = 1000 * (until - time.monotonic())
+            if ms <= 0:
+                raise BrowserError("changed")
+            here = self.content(dict(q, op="seek", rev=rev, depth=len(route), left=left, ms=ms))
+            if "count" not in here:
+                raise BrowserError("changed")
+            found.extend([route] * here["count"])
+            left -= len(here["frames"])
+            for frame in here["frames"]:
+                if len(found) > 1:
                     return
-                try:
-                    with self.inside(frame) as entered:
-                        if entered and (child := self.document()):
-                            seek(child, (*route, (frame, child)))
-                except BrowserError as exc:
-                    if exc.args[0] not in ("changed", "no such frame", "stale element reference"):
-                        raise
+                with self.inside(frame) as entered:
+                    if not entered:
+                        raise BrowserError("changed")
+                    if child := self.document():
+                        seek(child, (*route, (frame, child)))
+
+        return found if self.certain(seek, rev) else None
+
+    @staticmethod
+    def certain(work, *args):
+        """Whether the page stood still meanwhile."""
+        try:
+            work(*args)
+            return True
+        except BrowserError as exc:
+            if exc.args[0] not in ("changed", "no such frame", "stale element reference"):
+                raise
+            return False
+
+    def reveal(self, kept, field, live, rev, still=False):
+        """Scroll to the one field that fits and measure it. None if that is not certain."""
+        q = dict(kept=kept, field=field, live=live, still=still)
+        found = self.search(q, rev)
+        if not found or len(found) > 1:
+            return None
+        spot = {}
 
         def show(rev, route):
             if not route:
@@ -219,17 +250,14 @@ class Gecko:
             outer = self.content(dict(q, op="show", rev=rev, within=frame["id"], box=inner["box"]))
             return dict(outer, id=inner["id"])
 
-        seek(rev)
-        if left < 0 or len(found) != 1:
-            return None
-        spot = show(rev, found[0])
-        return {k: spot[k] for k in ("id", "box")} if "box" in spot else None
+        self.certain(lambda: spot.update(show(rev, found[0])))
+        return {k: spot[k] for k in ("id", "box", "y")} if "box" in spot else None
 
     def document(self):
-        """The ID of the document in this frame, or None if nobody may see it yet."""
+        """The ID of the document in this frame, or None if nobody may see it."""
         document = self.b.content(DOCUMENT)
         if not document:
-            return None  # The frame is still loading. Its paint brings it back.
+            raise BrowserError("changed")  # The frame is still loading. Its paint brings it back.
         url, rev = document
         if url not in ("about:blank", "about:srcdoc"):
             try:

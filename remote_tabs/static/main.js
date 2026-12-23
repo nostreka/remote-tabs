@@ -90,7 +90,8 @@ const choices = new Choices(surface, enqueue, list => {
 })
 const finder = new Finder(surface, enqueue, report, activity)
 // The page takes nothing else while it asks a question.
-const kept = new KeptField(surface, () => valid() && $('question').hidden, enqueue, report)
+const fieldState = () => (empty ? 'empty' : valid() && $('question').hidden ? 'ready' : 'busy')
+const kept = new KeptField(surface, fieldState, enqueue, report)
 const id = $('url'),
   hint = $('hint')
 const thread = document.body.hasAttribute('data-thread')
@@ -247,6 +248,7 @@ function stop(message) {
   ask()
   epoch++
   queue.length = 0
+  kept.stop()
   surface.clear()
   editor.close()
   choices.close()
@@ -273,6 +275,7 @@ function navigate(q) {
   editor.close()
   choices.close()
   queue.length = 0
+  kept.stop()
   drop()
   keyboard = focused = pointer = exact = null
   move++
@@ -353,11 +356,11 @@ async function pump() {
   working = true
   try {
     while (queue.length) {
-      const { draft, gesture, ...q } = queue.shift()
+      const { draft, gesture, search, ...q } = queue.shift()
       if (q.op === 'sync' && q.scroll && !(await prepareJump(q))) continue
       const result = await perform({ ...q, ...surface.references, chain: push }, true, draft)
       if (gesture) selection.finish(gesture, result, q.y)
-      if (q.op === 'reveal') kept.answer(q.kept, result)
+      if (search) kept.answer(search, result)
     }
   } finally {
     working = false

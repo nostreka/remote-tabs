@@ -90,9 +90,8 @@ class Document:
     def keep(self, q, kept, live):
         return {"field": {"details": {"label": "Street"}, "frames": []}}
 
-    def reveal(self, kept, field, live, rev):
-        self.sought = field, live
-        return {"id": 7, "box": [1, 2, 3, 4]}
+    def reveal(self, kept, field, live, rev, still=False):
+        return {"id": 7, "box": [1, 2, 3, 4], "y": 0}
 
 
 class Scripted(Service):
@@ -138,7 +137,7 @@ class Scripted(Service):
     def arrive(self, page, q={"metadataOnly": True}):
         if "wait" in q:
             return {"rev": 1, "unchanged": True}, b""
-        meta = {"rev": 1, "url": "https://example.org/page?q=1#x", "title": "Fixture"}
+        meta = {"rev": 1, "y": 0, "url": "https://example.org/page?q=1#x", "title": "Fixture"}
         if q.get("op") == "key":
             meta["draft"] = True
         return meta, b"" if q.get("metadataOnly") else b"pixels"
@@ -965,6 +964,50 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(peer.call("reopen", tab="bad", **{"as": owner})["refused"], "expired")
         _, found = again(peer, tab)
         self.assertFalse(found(kept))
+
+    def test_reveal_measures_again(self):
+        """A place measured in another document or shape than the picture shows must never reach the person, and a refusal is not a success."""
+        peer = self.peer()
+        peer.hello()
+        agent, owner = self.agent(peer), {"role": "owner", "peer": "phone"}
+        tab = self.open(peer, agent)
+        kept = peer.wait(self.act(peer, agent, tab, 1, dict(op="keep", kind="code")))["kept"]
+        peer.call("control", tab=tab, controller="owner", **{"as": owner})
+        layout = self.service.browser.layout
+        self.addCleanup(setattr, layout, "shape", layout.shape)
+        pictures = []
+
+        def perform(page, key, q, **_):
+            meta = {"rev": 1, "y": 0, "url": "https://example.org/", "title": ""}
+            if not q.get("metadataOnly"):
+                change = pictures.pop(0)
+                layout.shape += change.pop("shape", 0)
+                meta |= change
+            return meta, b"pixels"
+
+        def reveal(*expected):
+            pictures[:] = expected
+            reply = peer.wait(self.act(peer, owner, tab, 2, dict(op="reveal", kept=kept)))
+            self.assertEqual(pictures, [])
+            return reply
+
+        gecko = lambda page: SimpleNamespace(reveal=lambda *_: {"id": 7, "box": [1, 2, 3, 4], "y": 0})
+        with patch.object(self.service, "perform", perform), patch.object(Document, "gecko", property(gecko)):
+            self.assertEqual(reveal({})["target"], 7)
+            for change in (dict(rev=2), dict(shape=1), dict(y=300), dict(refused="moved")):
+                again = reveal(dict(change), {})
+                self.assertEqual((again["found"], again["target"], again["data"]), (True, 7, b"pixels"), change)
+            for change in (dict(rev=2), dict(shape=1), dict(y=300)):
+                gone = reveal(dict(change), dict(change))
+                self.assertEqual((gone["found"], gone["reason"], gone["data"]), (False, "changed", b""), change)
+            refused = reveal(dict(refused="render"), dict(refused="render"))
+            self.assertEqual((refused["refused"], refused["outcome"]), ("render", "refused"))
+            self.assertNotIn("found", refused)
+            # The page asks something once it scrolls.
+            questions = [None, {"id": 1}, {"id": 1}]
+            with patch.object(self.service.browser, "dialog", lambda: questions.pop(0)):
+                asked = reveal(dict(rev=2))
+            self.assertEqual((asked["refused"], asked["outcome"]), ("dialog", "refused"))
 
     def test_replaces(self):
         """A tab opened again must name the lost one for as long as it lives, so a question can follow the person through a chain and an update."""
