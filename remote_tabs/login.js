@@ -26,7 +26,9 @@ function signInFields(inputs) {
     account = texts.find(el => /\bemail\b/.test(hint(el)) || accountName.test(el.name + ' ' + el.id))
   }
   const fields = []
-  store.login = new Map()
+  // A resize or a scroll can move a field out of view while the person fills
+  // in the form on their device. Its ID stays good for as long as it exists.
+  store.login ??= new Map()
   for (const el of usable) {
     const kind = loginKind(el) || (el === account ? 'username' : null)
     if (!kind) continue

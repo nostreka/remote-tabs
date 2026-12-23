@@ -15,6 +15,9 @@
   --teal: #086956;
   --muted: #5a6968;
   --line: #cdd5d6;
+  --w: 1280px;
+  --h: 800px;
+  --ratio: 1.6;
   --surface: #fff;
   --hover: #e0e6e6;
   -webkit-font-smoothing: antialiased;
@@ -27,7 +30,7 @@ body {
   overflow: hidden;
 }
 main {
-  width: min(1280px, calc(100vw - 32px), calc((100dvh - 92px) * 1.6));
+  width: min(1280px, calc(100vw - 32px), calc((100dvh - 92px) * var(--ratio)));
   min-width: 0;
 }
 nav,
@@ -91,7 +94,8 @@ svg {
 }
 #history button,
 #address button,
-#lookup {
+#lookup,
+#fit {
   width: 32px;
   height: 32px;
   padding: 0;
@@ -178,7 +182,7 @@ svg {
   transform: translateX(11px);
 }
 #stage {
-  aspect-ratio: 8/5;
+  aspect-ratio: var(--ratio);
   width: 100%;
   isolation: isolate;
   position: relative;
@@ -203,8 +207,8 @@ svg {
 }
 #paper {
   overflow: clip;
-  width: 1280px;
-  height: 800px;
+  width: var(--w);
+  height: var(--h);
   position: relative;
   color-scheme: light;
 }
@@ -217,7 +221,7 @@ svg {
 }
 #buffer {
   position: sticky;
-  height: 800px;
+  height: var(--h);
   top: calc(var(--first, 0px) - var(--last, 0px));
   bottom: 0;
   translate: 0 calc(-1 * var(--first, 0px));
@@ -253,7 +257,7 @@ svg {
 }
 #strips canvas,
 #live {
-  width: 1280px;
+  width: var(--w);
   display: block;
 }
 .pin canvas {
@@ -382,8 +386,8 @@ svg {
   position: absolute;
   top: 0;
   left: 0;
-  width: 1280px;
-  height: 800px;
+  width: var(--w);
+  height: var(--h);
   overflow: visible;
   pointer-events: none;
   stroke: none;
@@ -660,7 +664,7 @@ footer {
 }
 @media (max-width: 980px), (max-height: 680px) {
   main {
-    width: min(calc(100vw - 16px), calc((100dvh - 76px) * 1.6));
+    width: min(calc(100vw - 16px), calc((100dvh - 76px) * var(--ratio)));
   }
   nav {
     gap: 7px;
@@ -692,7 +696,8 @@ footer {
 }
 @media (max-width: 440px) {
   #history button,
-  #lookup {
+  #lookup,
+  #fit {
     width: 26px;
   }
   #find input {
@@ -728,7 +733,7 @@ footer {
   overflow: hidden;
 }
 [data-thread] main {
-  width: min(100vw, calc((100dvh - 76px) * 1.6));
+  width: min(100vw, calc((100dvh - 76px) * var(--ratio)));
 }
 [data-thread] nav {
   padding: 6px 8px;

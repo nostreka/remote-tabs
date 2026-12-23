@@ -14,11 +14,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .gateway import gateway
-from .protocol import DPR, HEIGHT, WIDTH
+from .protocol import DPR, HEIGHT, MAX_HEIGHT, MAX_PIXELS, WIDTH, fitted
 
 HERE = Path(__file__).parent
 LOAD_SECONDS = 20
 LOAD_POLL = 0.025
+# How far a page may be widened to fit all of it in a narrow view, and the
+# overflow that is not worth it.
+WIDE = 1280
+SPILL = 8
 
 
 def chrome_script(target, script):
@@ -93,6 +97,10 @@ def preferences(base, port):
         "dom.lazy-loading.margin.bottom": str(float(HEIGHT * 4)),
         "layout.css.devPixelsPerPx": str(float(DPR)),
         "general.smoothScroll": False,
+        # The viewer draws its own scrollbar. Firefox would flash one in the
+        # pictures after every scroll and resize.
+        "ui.scrollbarFadeBeginDelay": 0,
+        "ui.scrollbarFadeDuration": 0,
     }
 
 
@@ -105,7 +113,9 @@ class Shared:
 
     def __init__(self, path):
         self.path = path
-        self.size = WIDTH * HEIGHT * DPR**2 * 4
+        # One screen at the largest size. Both processes map this once. Untouched
+        # capacity costs no RAM.
+        self.size = MAX_PIXELS * 4
         self.used = False
         with path.open("w+b") as f:
             f.truncate(self.size)
@@ -119,6 +129,23 @@ class Shared:
         self.used = False
         with contextlib.suppress(OSError):
             self.map.madvise(mmap.MADV_REMOVE)
+
+
+@dataclass
+class Layout:
+    """How big a tab is, and who decided."""
+
+    size: tuple = (WIDTH, HEIGHT, DPR)
+    # Raised by every resize. Positions and pixels of another shape are void.
+    shape: int = 0
+    # An agent chose this size. Otherwise the page follows the last view of a
+    # person who controlled it.
+    pinned: bool = False
+    view: tuple | None = None
+    # The view and pin this size was made for. A narrow view can get a wider page.
+    made_for: tuple = (None, False)
+    # The document whose needed width was already measured.
+    measured: int = 0
 
 
 @dataclass
@@ -139,6 +166,7 @@ class Browser:
         self.asking = scratch / "asking"
         self.shared = Shared(scratch / "frame.bgra")
         self.target = 0
+        self.layouts = {}
         self.picking = scratch / "picking"
         self.signing = scratch / "signing"
         self.uploads = False
@@ -190,26 +218,49 @@ class Browser:
         )
         self.cards_visible = visible
 
+    @property
+    def layout(self):
+        """The size of the tab that scripts and captures address now."""
+        return self.layouts.setdefault(self.target, Layout())
+
     def fit(self):
-        # Bound the actual content area. Window decoration can add half a CSS pixel.
+        self.chrome("w.resizeTo(...arguments)", WIDTH + 32, HEIGHT + 210)
+        self.resize(WIDTH, HEIGHT, DPR)
+
+    def resize(self, width, height, density, *, whole=False):
+        """Give the selected tab its own size and density, and return them.
+
+        With whole, a page that is wider than the view gets the width it needs,
+        because the viewer cannot scroll sideways. It is measured only once, so
+        a layout that depends on the width cannot flip back and forth.
+        """
+        self.lay_out(width, height, density)
+        if whole and width < WIDE:
+            needed = min(self.content("return document.scrollingElement?.scrollWidth ?? 0"), WIDE)
+            if needed > width + SPILL:
+                scale = needed / width
+                height = min(round(height * scale), MAX_HEIGHT)
+                width, height, density = fitted(needed, height, density / scale)
+                self.lay_out(width, height, density)
+        return width, height, density
+
+    def document(self):
+        return self.content("return window.windowGlobalChild.innerWindowId")
+
+    def lay_out(self, *size):
+        # A capture of the old size that nobody collected must not write any more.
         self.chrome(
-            """
-            const b = tab;
-            b.style.setProperty("max-width", arguments[0]+"px", "important");
-            b.style.setProperty("max-height", arguments[1]+"px", "important");
-            w.resizeTo(arguments[0]+32, arguments[1]+210);
-            """,
-            WIDTH,
-            HEIGHT,
+            """this.turn = (this.turn ?? 0) + 1
+            w.remoteTabSizes.set(tab, ...arguments)""",
+            *size,
         )
-        for _ in range(50):
-            if self.content("return [innerWidth,innerHeight,devicePixelRatio]") == [
-                WIDTH,
-                HEIGHT,
-                DPR,
-            ]:
-                return
-            time.sleep(0.04)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            # A document that is just being replaced has no size yet.
+            with contextlib.suppress(BrowserError):
+                if self.content("return [innerWidth,innerHeight,devicePixelRatio]") == list(size):
+                    return
+            time.sleep(0.005)
         raise BrowserError("viewport unavailable")
 
     def receive(self):

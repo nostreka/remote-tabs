@@ -94,14 +94,22 @@ class Encoder:
         self.lz4.LZ4_compress_fast.argtypes = [*block_args, c.c_int]
         self.lz4.LZ4_decompress_safe.argtypes = block_args
         self.worker = ThreadPoolExecutor(max_workers=1)
-        self.width = width
-        self.height = height
+        self.capacity = 0
+        self.fit(width, height)
+
+    def fit(self, width, height):
+        """Encode images of this width from now on, up to this height."""
+        if self.capacity and (width, height) == (self.width, self.height):
+            return
+        self.width, self.height = width, height
         self.rects = (Rect * (((width + 127) // 128) * ((height + 127) // 128)))()
-        self.reset_buffers()
+        if (needed := (width * 4 + 1) * height) > self.capacity:
+            self.capacity = needed
+            self.reset_buffers()
 
     def reset_buffers(self):
         # Dropping the old mappings returns dirty pages immediately on idle.
-        self.rows = workspace((self.width * 4 + 1) * self.height)
+        self.rows = workspace(self.capacity)
         self.output = workspace(len(self.rows) + len(self.rows) // 100 + 4096)
 
     def release(self):

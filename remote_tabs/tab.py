@@ -12,7 +12,6 @@ from .gecko import FRAME_BASE, Gecko
 from .pixels import Block, Encoder
 from .protocol import DPR, HEIGHT, INPUT, NAVIGATION, WIDTH, address
 
-ROW = WIDTH * DPR * 4
 MAX_STRIP_BYTES = 24 * 1024 * 1024
 
 
@@ -41,12 +40,11 @@ def improve_base(raw, base, candidate, offset):
     )
 
 
-def align(raw, base, old_height, height):
+def align(raw, base, dy, row):
     # A new banner often moves all content below it by the growth of the page.
-    dy = (height - old_height) * DPR
     if not dy:
         return base, 0
-    moved = improve_base(raw, base, base, dy * ROW)
+    moved = improve_base(raw, base, base, dy * row)
     return moved, dy if moved is not base else 0
 
 
@@ -77,6 +75,7 @@ class Tab:
         self.gecko = Gecko(browser)
         self.encode = encoder or Encoder(WIDTH * DPR, HEIGHT * DPR)
         self.serial = 0
+        self.shape = browser.layout.shape
         self.thread = False
         # Whether the last request reached the document. A later failure or
         # refusal then leaves its outcome unknown rather than refused.
@@ -92,6 +91,12 @@ class Tab:
         self.band = None
         self.full_at = 0.0
         self.partial = False
+
+    @property
+    def row(self):
+        """Bytes in one line of pixels."""
+        width, _, density = self.b.layout.size
+        return width * density * 4
 
     def release_scratch(self):
         # Empty polls must not keep trimming the heap. Retain the acknowledged
@@ -121,7 +126,7 @@ class Tab:
             state["url"] = ""
         else:
             address(state["url"])
-        if not HEIGHT <= state["height"] <= 34_000_000:
+        if not self.b.layout.size[1] <= state["height"] <= 34_000_000:
             raise BrowserError("dimensions")
         return state
 
@@ -143,7 +148,7 @@ class Tab:
             self.raw = bytearray(raw)
         elif raw is not base:
             for _, y, _, _, h in patches:
-                rows = slice(y * ROW, (y + h) * ROW)
+                rows = slice(y * self.row, (y + h) * self.row)
                 memoryview(base)[rows] = raw[rows]
 
     def current(self, q):
@@ -159,17 +164,18 @@ class Tab:
         ids = q.get("strips", [])
         if not ids or not all(i in self.strips for i in ids):
             return None, None
+        _, height, density = self.b.layout.size
         first = self.strips[ids[0]].top
-        if not first <= y < first + HEIGHT:
+        if not first <= y < first + height:
             return None, None
-        pos = round((y - first) * DPR) * ROW
-        n = HEIGHT * DPR * ROW
+        pos = round((y - first) * density) * self.row
+        n = height * density * self.row
         data = self.encode.unpack(self.strips[ids[0]].pixels, pos, n)
         if len(data) == n:
             return data, ids[:1]
         # An infinite feed can grow beyond a once-partial last strip. We may
         # only join adjacent rows, never close the gap with a later strip.
-        if len(data) != n - pos or len(ids) < 2 or self.strips[ids[1]].top != first + HEIGHT:
+        if len(data) != n - pos or len(ids) < 2 or self.strips[ids[1]].top != first + height:
             return None, None
         data += self.encode.unpack(self.strips[ids[1]].pixels, 0, n - len(data))
         return (data, ids) if len(data) == n else (None, None)
@@ -202,7 +208,7 @@ class Tab:
                     "pointer",
                 )
             )
-            or any(abs(top - meta["y"]) < HEIGHT for top in meta["stale"])
+            or any(abs(top - meta["y"]) < self.b.layout.size[1] for top in meta["stale"])
         ):
             return None
         top, h = self.band
@@ -223,6 +229,10 @@ class Tab:
                 meta["reset"] = True
             self.partial = True
             return meta, b""
+        layout = self.b.layout
+        _, height, density = layout.size
+        row = self.row
+        reset = reset or self.shape != layout.shape
         refresh_top = False
         for attempt in range(2):
             # Firefox rasterizes the page while the page itself maps its
@@ -247,7 +257,7 @@ class Tab:
             reset = reset or rev != self.rev
             refresh_top = not y and (reset or refresh_top or 0 in meta["stale"])
             band = self.animation_band(q, meta) if not (attempt or reset) else None
-            top, h = band or (0, HEIGHT)
+            top, h = band or (0, height)
             try:
                 if early and not band and (before["rev"], before["y"]) == (rev, y):
                     raw = self.gecko.captured()
@@ -267,13 +277,14 @@ class Tab:
                 continue
             if reset:
                 self.clear()
+                self.shape = layout.shape
             base, source = self.reference(q, y)
             shift = 0
             self.partial = bool(band) or moved
             if band:
-                a = top * DPR * ROW
+                a = top * density * row
                 b = a + len(raw)
-                patches, data = self.encode.patches(raw, memoryview(base)[a:b], offset=top * DPR)
+                patches, data = self.encode.patches(raw, memoryview(base)[a:b], offset=top * density)
                 memoryview(base)[a:b] = raw
                 if not patches:
                     # A different part of the page may have woken the poller.
@@ -282,13 +293,13 @@ class Tab:
                 raw = base
             else:
                 if source == "frame":
-                    base, shift = align(raw, base, self.state["height"], meta["height"])
+                    base, shift = align(raw, base, (meta["height"] - self.state["height"]) * density, row)
                 patches, data = self.encode.patches(raw, base)
                 self.full_at = time.monotonic()
                 self.band = None
                 if patches and source == "frame":
-                    first = max(0, min(p[1] for p in patches) // DPR - 12)
-                    end = min(HEIGHT, (max(p[1] + p[4] for p in patches) + DPR - 1) // DPR + 12)
+                    first = max(0, min(p[1] for p in patches) // density - 12)
+                    end = min(height, (max(p[1] + p[4] for p in patches) + density - 1) // density + 12)
                     if end - first <= 128:
                         self.band = (first, end - first)
             if "wait" in q and source == "frame" and not (patches or shift or meta["stale"]):
@@ -324,6 +335,9 @@ class Tab:
 
     def strip(self, q):
         top = q["y"]
+        _, height, density = self.b.layout.size
+        if self.shape != self.b.layout.shape:
+            return {"refused": "moved"}, b""
         # Let IntersectionObserver and lazy-loaded images see a long gesture
         # while it is happening. Never move a newer viewport for an old strip.
         if "follow" in q and q["frame"] == self.frame:
@@ -333,14 +347,14 @@ class Tab:
             meta = self.inspect("map", top=top, privateInput=q.get("privateInput", False))
             if meta["rev"] != self.rev:
                 return {"refused": "changed"}, b""
-            h = min(HEIGHT, meta["height"] - top)
+            h = min(height, meta["height"] - top)
             if h <= 0:
                 return {"refused": "range"}, b""
             raw = self.gecko.image(self.rev, top, h, viewport=False)
             after = self.inspect("verify")
             if after["rev"] != self.rev:
                 return {"refused": "changed"}, b""
-            if not after["moved"] and h == min(HEIGHT, after["height"] - top):
+            if not after["moved"] and h == min(height, after["height"] - top):
                 break
         # A late image or banner invalidates the region, but often changes
         # only a small fraction of its pixels. Use the exact acknowledged
@@ -352,13 +366,15 @@ class Tab:
         if cached and cached.top == top:
             candidate = self.encode.unpack(cached.pixels, 0, len(raw) + 1)
             if len(candidate) == len(raw):
-                base, shift = align(raw, candidate, cached.height, meta["height"])
+                base, shift = align(
+                    raw, candidate, (meta["height"] - cached.height) * density, self.row
+                )
         # Photos loaded during a scroll may already have crossed the link
         # in a viewport correction. Copy the overlap only if both versions
         # still match, then patch any differences such as pinned controls.
         overlay = None
         if base is not None and not shift and q.get("copyFrame") == self.frame:
-            offset = round((self.state["y"] - top) * DPR) * ROW
+            offset = round((self.state["y"] - top) * density) * self.row
             better = improve_base(raw, base, self.raw, offset)
             if better is not base:
                 overlay = self.frame
@@ -445,7 +461,7 @@ class Tab:
             return self.strip(q)
         if op == "sync":
             s = self.inspect()
-            if s["rev"] != self.rev:
+            if s["rev"] != self.rev or self.shape != self.b.layout.shape:
                 return self.viewport(q, reset=True)
             if q["scroll"] and abs(s["y"] - q["y"]) > 0.25:
                 self.acted = True

@@ -49,3 +49,26 @@ w.remoteTabLoads = {
     return Date.now() - load.idle > 500 ? "ready" : "loading"
   },
 }
+
+// Each tab has its own size and density. The window draws at density 2, so the
+// page zoom supplies the rest. Firefox forgets the zoom of a tab with every new
+// document. Restore it before the first script of the page can read it.
+const sizes = new WeakMap()
+const zoom = context => {
+  const browser = context?.top === context && context.embedderElement
+  const wanted = browser && sizes.get(browser.permanentKey)
+  if (wanted && context.fullZoom !== wanted) context.fullZoom = wanted
+}
+w.FullZoom.onLocationChange = () => {}
+Services.obs.addObserver(zoom, "browsing-context-did-set-embedder")
+
+w.remoteTabSizes = {
+  set(browser, width, height, density) {
+    const scale = density / 2
+    sizes.set(browser.permanentKey, scale)
+    for (const [name, value] of [["width", width], ["height", height]])
+      for (const limit of ["", "min-", "max-"])
+        browser.style.setProperty(limit + name, value * scale + "px", "important")
+    zoom(browser.browsingContext)
+  },
+}
