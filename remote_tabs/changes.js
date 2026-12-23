@@ -45,7 +45,7 @@ function hook() {
   // Firefox reports no paint when only a canvas changes. It still sends the
   // new picture on, in a transaction without a paint.
   function check(root, { win, seen }) {
-    if (!win.docShell) return roots.delete(root), false
+    if (Cu.isDeadWrapper(win) || !win.docShell) return roots.delete(root), false
     if (!win.browsingContext.isActive) return false
     const { lastTransactionId, paintCount } = win.windowUtils
     if (lastTransactionId - paintCount !== seen) {
@@ -69,7 +69,7 @@ function hook() {
     else pace = 0
   }
   function appear(win) {
-    const root = win.docShell?.chromeEventHandler
+    const root = win?.docShell?.chromeEventHandler
     if (!root || embedded(win)) return
     roots.set(root, { win, seen: null })
     stir()
