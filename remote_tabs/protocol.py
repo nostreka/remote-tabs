@@ -14,7 +14,7 @@ MAX_PIXELS = 1920 * 1080 * 2**2
 NAVIGATION = ("go", "sample", "back", "forward", "reload")
 # Input the page cannot take while it waits for an answer to its question.
 INPUT = (
-    "hover", "leave", "point", "select", "drag", "wheel", "escape", "key", "edit", "paste", "insert",
+    "hover", "leave", "point", "select", "drag", "mouseDrag", "wheel", "escape", "key", "edit", "paste", "insert",
     "menu",
 )
 KEYS = (
@@ -124,6 +124,7 @@ def command(d, size=(WIDTH, HEIGHT)):
         "point",
         "select",
         "drag",
+        "mouseDrag",
         "range",
         "find",
         "escape",
@@ -160,7 +161,7 @@ def command(d, size=(WIDTH, HEIGHT)):
         if not isinstance(text, str) or not text or len(text.encode("utf-16-le")) > 512:
             raise ValueError()
         return dict(q, text=text)
-    if op in ("point", "select", "drag", "range", "wheel", "hover", "menu", "image", "sync", "strip"):
+    if op in ("point", "select", "drag", "mouseDrag", "range", "wheel", "hover", "menu", "image", "sync", "strip"):
         q.update(y=number("y", 34_000_000, fraction=op != "strip"))
     if op == "strip":
         if size and q["y"] % height:
@@ -175,9 +176,9 @@ def command(d, size=(WIDTH, HEIGHT)):
                 frame=number("frame", positive=True),
             )
         return q
-    if op in ("point", "select", "drag", "range", "wheel", "hover", "menu", "image"):
+    if op in ("point", "select", "drag", "mouseDrag", "range", "wheel", "hover", "menu", "image"):
         q.update(x=number("x", width - 1), v=number("v", height - 1))
-    if op in ("point", "select", "wheel", "edit", "paste", "insert", "dialog") or (
+    if op in ("point", "mouseDrag", "select", "wheel", "edit", "paste", "insert", "dialog") or (
         op == "hover" and "id" in d
     ):
         q.update(id=number("id", positive=True))
@@ -187,6 +188,8 @@ def command(d, size=(WIDTH, HEIGHT)):
         if d.get("button") == "middle":
             q["button"] = "middle"
         else:
+            if "clickCount" in d:
+                q["clickCount"] = number("clickCount", 3, positive=True)
             if d.get("ctrl") is True:
                 q["ctrl"] = True
             if d.get("shift") is True:
@@ -195,8 +198,10 @@ def command(d, size=(WIDTH, HEIGHT)):
         q["option"] = None if d["option"] is None else number("option", positive=True)
     if op == "drag" and d.get("word") is True:
         return dict(q, word=True)
-    if op in ("drag", "range"):
+    if op in ("drag", "mouseDrag", "range"):
         q.update(endX=number("endX", width - 1), endY=number("endY", height - 1))
+    if op == "mouseDrag" and "endId" in d:
+        q["endId"] = number("endId", positive=True)
     if op == "range" and d.get("describe") is True:
         q.update(describe=True, frame=number("frame", positive=True))
     if op == "wheel":

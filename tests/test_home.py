@@ -93,6 +93,44 @@ class Site(BaseHTTPRequestHandler):
             return self.wfile.write(f"""<!doctype html><title>{title}</title><iframe src="{frame}"></iframe>
                 <script>addEventListener("pagehide", () => {{ localStorage.session = 1 }})
                 if (document.title === "Signed in") localStorage.session = 1</script>""".encode())
+        if self.path == "/canvas":
+            return self.wfile.write(b"""<!doctype html><style>body{margin:0}canvas{display:block}</style>
+                <canvas width="400" height="240"></canvas><a href="#link">Drag this link</a><input type=password>
+                <script>
+                const canvas = document.querySelector('canvas')
+                const state = {points: [], closed: false, trusted: true, moves: [], clicks: 0}
+                let start, corner, moves
+                function report() { parent.postMessage(JSON.stringify(state), '*') }
+                if (parent === window) onmessage = e => document.title = e.data
+                for (const type of ['pointerdown','pointermove','pointerup','mousedown','mouseup','click','dblclick']) {
+                  canvas.addEventListener(type, e => {
+                    state.trusted &&= e.isTrusted
+                    const point = [e.clientX, e.clientY]
+                    if (type === 'click') {
+                      state.clicks++
+                      if (!state.closed && e.detail === 1) state.points.push(point)
+                    }
+                    if (type === 'dblclick') state.closed = e.shiftKey
+                    if (type === 'pointerdown') {
+                      state.down = true
+                      start = point
+                      corner = state.points.findIndex(p => String(p) === String(point))
+                      moves = 0
+                    }
+                    if (type === 'pointermove' && start && e.buttons === 1 && String(point) !== String(start)) {
+                      moves++
+                      if (corner >= 0) state.points[corner] = point
+                      else state.pan = [point[0] - start[0], point[1] - start[1]]
+                    }
+                    if (type === 'pointerup') {
+                      if (moves && !e.buttons) state.moves.push(moves)
+                      state.down = false
+                      start = null
+                    }
+                    report()
+                  })
+                }
+                </script>""")
         if self.path == "/locale-frame":
             return self.wfile.write(b"""<!doctype html><script>
                 const opts = Intl.DateTimeFormat().resolvedOptions();
@@ -1433,6 +1471,8 @@ class HomeTest(unittest.TestCase):
                 dict(type="prompt", message="Name?", value="x"),
             )
             self.assertEqual(command(who, tab, 1, **click)["refused"], "dialog")
+            drag = dict(click, op="mouseDrag", endX=150, endY=100)
+            self.assertEqual(command(who, tab, 1, **drag)["refused"], "dialog")
             self.assertNotIn("dialog", command(who, other, op="inspect"))
             call("control", tab=tab, controller="owner", **{"as": owner})
             reply = dict(
@@ -1563,6 +1603,192 @@ class HomeTest(unittest.TestCase):
             while command(who, tab, op="inspect")["title"] != "note.txt:hello upload" and time.monotonic() < deadline:
                 time.sleep(0.02)
             self.assertEqual(command(who, tab, op="inspect")["title"], "note.txt:hello upload")
+
+    def test_gesture_targets(self):
+        with self.broker() as (home, call, agent, command):
+            who = agent("host", "targets")
+            tab = call("open", url=self.url, **{"as": who})["tab"]
+            home.browser.content("""
+                document.body.innerHTML = `
+                    <style>body{margin:0} input,iframe{position:absolute;left:200px;width:160px;height:40px}</style>
+                    <canvas width="400" height="300"></canvas>
+                    <input type=password style="top:0">
+                    <input autocomplete=cc-number style="top:60px">
+                    <iframe style="top:120px"></iframe>
+                    <select><option>First</option><option>Second</option></select>`
+                this.presses = 0
+                window.addEventListener('mousedown', () => this.presses++, true)
+                window.addEventListener('mouseup', e => {
+                    if (e.target.localName === 'input') document.title = 'released over input'
+                }, true)
+            """)
+            scene = command(who, tab, op="inspect")
+            pos = dict(rev=scene["rev"], y=0, x=60, v=50, metadataOnly=True)
+            pos["id"] = command(who, tab, 1, op="hover", **pos)["hit"]["id"]
+
+            def drag(y):
+                return command(who, tab, 1, op="mouseDrag", endX=230, endY=y, **pos)
+
+            for y, reason in [(20, "protected"), (80, "privateCard"), (140, "protected")]:
+                reply = drag(y)
+                self.assertEqual((reply["refused"], reply["outcome"]), (reason, "refused"))
+            self.assertEqual(home.browser.content("return this.presses"), 0)
+            home.browser.content("""
+                window.addEventListener('mousemove', e => {
+                    if (e.buttons && e.clientX === 230) document.querySelector("input").style.top = '200px'
+                })
+            """)
+            reply = drag(220)
+            self.assertEqual((reply["refused"], reply["outcome"]), ("protected", "unknown"))
+            self.assertNotEqual(command(who, tab, op="inspect")["title"], "released over input")
+            home.browser.content("document.querySelector('canvas').onclick = e => e.target.remove()")
+            reply = command(who, tab, 1, op="point", clickCount=2, frame=0, **pos)
+            self.assertEqual((reply["refused"], reply["outcome"]), ("moved", "unknown"))
+            self.assertEqual(call("outcome", of=reply["id"])["outcome"]["disposition"], "unknown")
+            scene = command(who, tab, op="inspect")
+            select = next(c for c in scene["controls"] if "options" in c)
+            reply = command(who, tab, 1, op="point", rev=scene["rev"], y=0, frame=0, metadataOnly=True,
+                            clickCount=2, **{k: select[k] for k in ("id", "x", "v")})
+            self.assertEqual(reply["choices"]["id"], select["id"])
+            self.assertEqual(reply["outcome"], "unknown")
+            self.assertEqual(home.browser.content("return this.presses"), 3)
+
+    def test_interrupted_gestures(self):
+        with self.broker() as (home, call, agent, command):
+            who = agent("host", "gestures")
+            tab = call("open", url=self.url, **{"as": who})["tab"]
+            home.browser.content("""
+                document.body.innerHTML = '<canvas width="400" height="300"></canvas>'
+                this.events = []
+                for (const type of ['mousedown', 'mousemove', 'mouseup', 'click']) {
+                    window.addEventListener(type, e => {
+                        if (type === 'mousemove' && !e.buttons) return
+                        this.events.push(type)
+                        if (this.ask === type) {
+                            this.ask = null
+                            window.wrappedJSObject.alert('Pause')
+                        }
+                    }, true)
+                }
+            """)
+            scene = command(who, tab, op="inspect")
+            pos = dict(rev=scene["rev"], y=0, x=60, v=50, metadataOnly=True)
+            pos["id"] = command(who, tab, 1, op="hover", **pos)["hit"]["id"]
+            click = dict(pos, op="point", frame=0)
+            drag = dict(pos, op="mouseDrag", endX=200, endY=140)
+            for trigger, gesture in [("mousedown", drag), ("mousemove", drag),
+                                     ("mousedown", dict(click, clickCount=2)), ("click", dict(click, clickCount=3))]:
+                with self.subTest(trigger=trigger, op=gesture["op"]):
+                    home.browser.content("this.events = []; this.ask = arguments[0]", trigger)
+                    reply = command(who, tab, 1, **gesture)
+                    command(who, tab, 1, op="dialog", rev=pos["rev"], id=reply["dialog"]["id"],
+                            accept=True, frame=0, metadataOnly=True)
+                    events = home.browser.content("""
+                        const done = arguments[0]
+                        let frames = 12
+                        const next = () => --frames ? window.requestAnimationFrame(next) : done(this.events)
+                        next()
+                    """, async_=True)
+                    self.assertEqual([e for e in events[events.index(trigger)+1:] if e != "mouseup"], [], events)
+                    self.assertEqual(events.count("mouseup"), 1, events)
+                    self.assertEqual(reply["outcome"], "unknown")
+                    self.assertEqual(call("outcome", of=reply["id"])["outcome"]["disposition"], "unknown")
+                    self.assertNotIn("refused", command(who, tab, 1, **click))
+                    self.assertEqual(home.browser.content("return this.events.slice(-3)"), ["mousedown", "mouseup", "click"])
+
+    def test_canvas_input(self):
+        cross = self.site("www.two.test") + "canvas"
+        with patch.object(gecko, "address", self.only_fixture), self.broker() as (home, call, agent, command):
+            who = agent("host", "canvas")
+            tab = call("open", url=self.url + "canvas", **{"as": who})["tab"]
+
+            def inspect():
+                return command(who, tab, 1, op="inspect")
+
+            def act(x, y, **extra):
+                scene = inspect()
+                pos = dict(rev=scene["rev"], y=scene["y"], x=left + x, v=top + y, metadataOnly=True)
+                hit = command(who, tab, 1, op="hover", **pos)["hit"]
+                if hit.get("blocked"):
+                    return hit
+                if "endX" in extra:
+                    extra["endX"] += left
+                    extra["endY"] += top
+                    return command(who, tab, 1, op="mouseDrag", id=hit["id"], **pos, **extra)
+                return command(who, tab, 1, op="point", frame=0, id=hit["id"], **pos, **extra)
+
+            self.assertTrue(inspect()["canvasInput"])
+            for left, top in [(0, 0), (40, 30)]:
+                if left:
+                    home.browser.content("""
+                        const [src, done] = arguments
+                        const f = document.createElement('iframe')
+                        f.style.cssText = 'position:absolute;left:40px;top:30px;width:500px;height:360px;border:0'
+                        f.onload = () => done(true)
+                        f.src = src
+                        document.body.replaceChildren(f)
+                    """, cross, async_=True)
+                with self.subTest(frame=bool(left)):
+                    self.assertTrue(act(140, 250)["blocked"])
+                    scene = inspect()
+                    blocked = command(who, tab, 1, op="mouseDrag", rev=scene["rev"], y=0, id=1,
+                                      x=left + 140, v=top + 250, endX=left + 30, endY=top + 30)
+                    self.assertIn("refused", blocked)
+                    self.assertNotIn("refused", act(20, 40))
+                    self.assertNotIn("refused", act(200, 30))
+                    self.assertNotIn("refused", act(80, 190, shift=True, clickCount=2))
+                    self.assertEqual(act(20, 40, endX=70, endY=80, endId=9999)["refused"], "moved")
+                    self.assertNotIn("refused", act(20, 40, endX=70, endY=80))
+                    self.assertNotIn("refused", act(300, 160, endX=260, endY=190))
+                    link = act(20, 250, endX=210, endY=205)
+                    self.assertEqual((link["refused"], link["outcome"]), ("htmlDrag", "unknown"))
+                    self.assertNotIn("refused", act(320, 40))
+                    state = json.loads(inspect()["title"])
+                    self.assertEqual(state["points"], [[70, 80], [200, 30], [80, 190]])
+                    self.assertTrue(state["closed"])
+                    self.assertTrue(state["trusted"])
+                    self.assertEqual(state["pan"], [-40, 30])
+                    self.assertEqual(state["clicks"], 5)
+                    self.assertEqual(len(state["moves"]), 2)
+                    self.assertGreater(min(state["moves"]), 1)
+
+            scene = inspect()
+            pos = dict(rev=scene["rev"], y=0, x=90, v=60, metadataOnly=True)
+            hit = command(who, tab, 1, op="hover", **pos)["hit"]
+            home.browser.content("document.body.style.height = '3000px'; window.scrollTo(0, 100)")
+            for op, args in [("point", dict(frame=0)), ("mouseDrag", dict(endX=200, endY=90))]:
+                self.assertEqual(
+                    command(who, tab, 1, op=op, id=hit["id"], **pos, **args)["refused"], "moved"
+                )
+            self.assertEqual(inspect()["y"], 100)
+
+            # A hidden child can no longer run its next animation frame.
+            home.browser.content("""
+                window.scrollTo(0, 0)
+                const hide = e => {
+                    if (!JSON.parse(e.data).down) return
+                    window.removeEventListener('message', hide)
+                    document.querySelector("iframe").hidden = true
+                }
+                window.addEventListener('message', hide)
+            """)
+            hidden = act(220, 80, endX=350, endY=140)
+            self.assertEqual((hidden.get("refused"), hidden["outcome"]), ("timeout", "unknown"))
+            home.browser.content("document.querySelector('iframe').hidden = false")
+            self.assertNotIn("refused", act(40, 40))
+
+            # Remove the child during a press. The next click must still work in the parent.
+            home.browser.content("""
+                window.scrollTo(0, 0)
+                window.addEventListener('message', e => {
+                    if (!JSON.parse(e.data).down) return
+                    document.body.innerHTML = '<button style="width:200px;height:120px">Ready</button>'
+                    document.querySelector('button').onclick = e => document.title = 'Clicked ' + e.buttons
+                })
+            """)
+            self.assertIn("refused", act(222, 90, endX=350, endY=140))
+            self.assertNotIn("refused", act(40, 40))
+            self.assertEqual(inspect()["title"], "Clicked 0")
 
     def test_gallery_select_and_download(self):
         """An agent must select unnamed photos across a virtual cross-origin grid with click modifiers and download the ZIP."""

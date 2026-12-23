@@ -71,6 +71,8 @@ class Gecko:
         args = dict(op=op, **params)
         if op in ("hover", "point"):
             self.pointer = {k: params[k] for k in ("rev", "x", "v")}
+        elif op == "mouseDrag":
+            self.pointer = None
         elif op == "leave":
             if self.pointer and self.pointer["rev"] == params["rev"] and self.routes:
                 args.update(self.pointer)
@@ -230,7 +232,7 @@ class Gecko:
         if target:
             route = self.routes.get(target // FRAME_BASE)
             if not route or target not in self.points or q["op"] not in (
-                "point", "hover", "select", "edit", "paste", "insert", "key", "wheel"
+                "point", "mouseDrag", "hover", "select", "edit", "paste", "insert", "key", "wheel"
             ):
                 return {"refused": "moved"}
             if "x" not in q:
@@ -294,7 +296,7 @@ class Gecko:
 
         # Moving the pointer in the child can open an overlay in an ancestor.
         # Wait for the move, then recheck the full path before the only click.
-        if q["op"] == "point":
+        if q["op"] in ("point", "mouseDrag"):
             hover = dispatch(dict(q, op="hover"))
             if hover.get("hit", {}).get("id") != target:
                 return {"refused": hover.get("refused", "moved")}
