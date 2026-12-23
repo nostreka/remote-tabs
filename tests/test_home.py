@@ -1021,7 +1021,7 @@ class HomeTest(unittest.TestCase):
                 viewer.content(
                     """
                 const click = this.click = name => {
-                    const target = document.querySelector('[aria-label="Edytuj: '+name+'"]')
+                    const target = document.querySelector('button[aria-label$=": '+name+'"]')
                     this.clickAt(parseFloat(target.style.left), parseFloat(target.style.top))
                 }
                 this.clickAt = (left, top) => {
