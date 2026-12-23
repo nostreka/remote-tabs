@@ -32,6 +32,9 @@ class Browser:
     def chrome(self, script, *args):
         pass
 
+    def dialog(self):
+        pass
+
     def switch(self, name):
         pass
 

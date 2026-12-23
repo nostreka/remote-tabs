@@ -10,7 +10,7 @@ from typing import NamedTuple
 from .browser import LOAD_POLL, BrowserError
 from .gecko import FRAME_BASE, Gecko
 from .pixels import Block, Encoder
-from .protocol import DPR, HEIGHT, NAVIGATION, WIDTH, address
+from .protocol import DPR, HEIGHT, INPUT, NAVIGATION, WIDTH, address
 
 ROW = WIDTH * DPR * 4
 MAX_STRIP_BYTES = 24 * 1024 * 1024
@@ -371,6 +371,15 @@ class Tab:
                 reply = self.arrive()
         return reply
 
+    def reply(self, q, question):
+        self.acted = True
+        self.band = None
+        leaving = question["type"] == "beforeunload" and q["accept"]
+        if leaving:
+            self.navigation, self.load = q, self.b.follow()
+        self.b.answer(question, q["accept"], q["text"])
+        return None if leaving else self.viewport(q)
+
     def loaded(self):
         return self.b.loaded(self.load)
 
@@ -383,6 +392,17 @@ class Tab:
         """Run one command. A navigation returns None and ends with arrive() once loaded()."""
         op = q["op"]
         self.acted = False
+        if question := self.b.dialog():
+            if op == "dialog" and q["id"] == question["id"]:
+                return self.reply(q, question)
+            if op in NAVIGATION:
+                self.b.answer(question, False)  # Leaving closes it, as in any browser.
+            elif op in INPUT:
+                return {"refused": "dialog"}, b""
+            elif op == "sync":
+                q = dict(q, scroll=False)
+        if op == "dialog":
+            return {"refused": "changed"}, b""
         if op == "attach":
             # The new viewer has no acknowledged pixels. Read the current
             # document without navigating, scrolling or replaying an action.
@@ -444,7 +464,13 @@ class Tab:
                 if "y" not in pos or abs(pos["y"] - q["y"]) > 1:
                     return {"refused": "moved"}, b""
                 q = dict(q, y=pos["y"])
-        result = self.gecko.run(**q)
+        try:
+            result = self.gecko.run(**q)
+        except BrowserError as exc:
+            # The page asked something in the middle of this input.
+            if exc.args[0] != "changed" or not self.b.dialog():
+                raise
+            result = {}
         self.acted = "refused" not in result
         if result.get("exited"):
             # Firefox sent focus into its own toolbar. The viewer takes over

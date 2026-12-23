@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: MPL-2.0
+// The page stands still until somebody answers its alert, confirm, prompt or
+// leave question. Watchers see the same card without the buttons.
+import { $, view } from './surface.js'
+import { interactive } from './transport.js'
+
+const card = $('question'),
+  text = $('answer')
+let current, send
+
+export function showQuestion(question, reply) {
+  send = reply
+  if (question?.id === current?.id) return
+  const focused = card.contains(document.activeElement)
+  current = question
+  card.hidden = !question
+  view.inert = !interactive || !!question
+  if (!question) {
+    if (focused) view.focus({ preventScroll: true })
+    return
+  }
+  const { type, origin, message, value } = question
+  const leaving = type === 'beforeunload'
+  const kind = type === 'alert' ? 'Wiadomość' : 'Pytanie'
+  const from = origin ? ' z ' + new URL(origin).host : ' ze strony'
+  $('asker').textContent = leaving ? 'Opuścić tę stronę?' : kind + from
+  $('asked').textContent = leaving ? 'Niezapisane zmiany mogą zniknąć.' : message
+  text.hidden = type !== 'prompt' || !interactive
+  text.value = value || ''
+  $('decline').textContent = leaving ? 'Zostań' : 'Anuluj'
+  $('decline').hidden = type === 'alert'
+  $('accept').textContent = leaving ? 'Opuść stronę' : 'OK'
+  $('choices').hidden = !interactive
+  $('waits').hidden = interactive
+  if (interactive && document.hasFocus()) {
+    const target = type === 'prompt' ? text : $('accept')
+    target.focus({ preventScroll: true })
+    if (type === 'prompt') text.select()
+  }
+}
+
+function answer(accept) {
+  if (!current || !interactive) return
+  const { id, type } = current
+  const reply = { op: 'dialog', id, accept, ...(type === 'prompt' && accept && { text: text.value }) }
+  const deliver = send
+  showQuestion(undefined, send)
+  deliver(reply, accept && type === 'beforeunload')
+}
+$('accept').onclick = () => answer(true)
+$('decline').onclick = () => answer(false)
+card.onkeydown = e => {
+  if (e.isComposing) return
+  if (e.key === 'Escape') answer(false)
+  else if (e.key === 'Enter' && e.target === text) answer(true)
+  else return
+  e.preventDefault()
+}
