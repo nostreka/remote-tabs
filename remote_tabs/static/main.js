@@ -5,6 +5,7 @@ import { Editor } from './editor.js'
 import { Finder, PageSelection, paintSelection, previewSelection } from './text.js'
 import { showQuestion } from './question.js'
 import { pageKey } from './rich.js'
+import { acceptFiles, pageChanged, showPicker } from './uploads.js'
 import { embedded, exchange, fastLink, interactive, simulatedRTT, updates } from './transport.js'
 
 const sites = {
@@ -443,7 +444,10 @@ async function perform(q, foreground, draft) {
     if (!response) return
     const { r, images, parts, ms, bytes } = response
     if (q.op === 'attach' || r.reset) reconnects = 0
-    if (q.op !== 'strip') ask(r.dialog)
+    if (q.op !== 'strip') {
+      ask(r.dialog)
+      showPicker(r.picker)
+    }
     if (embedded && r.empty) {
       loading = false
       $('progress').hidden = true
@@ -458,6 +462,7 @@ async function perform(q, foreground, draft) {
     }
     if (r.reset) {
       if (!loading && r.frame <= surface.frame) return
+      pageChanged()
       epoch++
       inflight.clear()
       queue.length = 0
@@ -935,6 +940,11 @@ view.addEventListener('keydown', e => {
     hint.hidden = true
   }
 })
+acceptFiles(
+  e => (canPoint() ? { rev: surface.rev, y: surface.y, ...surface.location(e) } : null),
+  report,
+  askFrame
+)
 function wake() {
   if (document.hidden) return
   activity()

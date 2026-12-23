@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 """Exercise the broker socket and Firefox containers using an offline site."""
 
+import base64
 import io
 import json
 import os
@@ -932,6 +933,65 @@ class HomeTest(unittest.TestCase):
             home.browser.content("window.setTimeout(() => window.wrappedJSObject.alert('x'), 0)")
             self.assertTrue(call("close", tab=tab, generation=2, **{"as": owner})["closed"])
             self.assertEqual(command(who, other, op="inspect")["title"], "Fixture")
+
+    def test_upload(self):
+        """A takeover halfway through an upload must attach nothing, and the files of a private answer must reach only the page."""
+        with self.broker() as (home, call, agent, command):
+            who = agent("host", "a")
+            owner = {"role": "owner", "peer": "phone"}
+            tab = call("open", url=self.url, **{"as": who})["tab"]
+            home.browser.content("""
+                const input = Object.assign(document.createElement('input'), {type: 'file', multiple: true})
+                document.querySelector('button').onclick = () => input.click()
+                input.onchange = async () => {
+                    const files = window.wrappedJSObject.Array.from(input.files)
+                    const texts = await window.Promise.all(files.map(file => file.text()))
+                    document.title = files.map((file, i) => file.name + '=' + texts[i].length).join()
+                }
+            """)
+            scene = command(who, tab, op="inspect")
+            target = next(x for x in scene["controls"] if x["name"] == "Increment")
+            click = dict(op="point", rev=scene["rev"], y=scene["y"], frame=0, metadataOnly=True)
+            click.update({k: target[k] for k in ("x", "v", "id")})
+            command(who, tab, 1, **click)
+
+            def wait(read):
+                deadline = time.monotonic() + 5
+                while not (value := read()) and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                return value
+
+            picker = wait(lambda: command(who, tab, op="inspect").get("picker"))
+            self.assertEqual(picker, dict(id=picker["id"], multiple=True, accept=""))
+            contents = [b"a" * 70_000, b"b"]
+            files = [dict(name=f"{n}.txt", size=len(x)) for n, x in enumerate(contents)]
+
+            def upload(who, generation, step, **q):
+                return command(who, tab, generation, op="upload", step=step, **q)
+
+            def piece(at):
+                data = contents[at["file"]][at["offset"] :][:65536]
+                place = {k: at[k] for k in ("upload", "file", "offset")}
+                return dict(place, data=base64.b64encode(data).decode())
+
+            started = upload(who, 1, "start", picker=picker["id"], files=files)
+            halfway = upload(who, 1, "data", **piece(started))
+            folder = home.uploads.root / tab / started["upload"]
+            self.assertTrue(folder.exists())
+            self.assertEqual(upload(who, 1, "attach", upload=started["upload"])["refused"], "offset")
+            call("control", tab=tab, controller="owner", private=True, **{"as": owner})
+            self.assertIn(upload(who, 1, "data", **piece(halfway))["refused"], ("private", "controller"))
+            self.assertTrue(wait(lambda: not folder.exists()))
+            self.assertNotIn("picker", command(who, tab, op="inspect"))
+            self.assertEqual(command(owner, tab, op="inspect")["title"], "Fixture")
+            at = upload(owner, 2, "start", picker=picker["id"], files=files)
+            while at["file"] < len(files):
+                at = upload(owner, 2, "data", **piece(at))
+            self.assertEqual(upload(owner, 2, "attach", upload=at["upload"])["attached"], 2)
+            title = "0.txt=70000,1.txt=1"
+            self.assertTrue(wait(lambda: command(owner, tab, op="inspect")["title"] == title))
+            call("close", tab=tab, generation=2, **{"as": owner})
+            self.assertTrue(wait(lambda: not (home.uploads.root / tab).exists()))
 
     def test_slow_page(self):
         """A site that does not answer must not hold other tabs or its own takeover, and a response without a page must keep the current one."""

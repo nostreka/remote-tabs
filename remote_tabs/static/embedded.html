@@ -111,6 +111,14 @@
           </div>
           <p id="waits">Odpowiada ten, kto steruje kartą.</p>
         </section>
+        <section id="upload" aria-label="Pliki dla strony" hidden>
+          <p id="uploading" role="status"></p>
+          <progress id="sent" aria-label="Postęp przesyłania"></progress>
+          <span id="amount"></span>
+          <button id="forget">Anuluj</button>
+          <button id="choose">Wybierz pliki</button>
+          <input id="files" type="file" hidden />
+        </section>
         <div id="splash">
           <span id="message">Łączę z Firefoksem…</span
           ><button id="retry" hidden>Spróbuj ponownie</button>

@@ -43,6 +43,9 @@ class Browser:
     def dialog(self):
         pass
 
+    def picker(self):
+        pass
+
     def switch(self, name):
         pass
 

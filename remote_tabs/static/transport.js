@@ -22,6 +22,8 @@ const jxl = (async () => {
 const decoder = new TextDecoder()
 export const embedded = window.parent !== window
 export let interactive = !embedded
+// Whether everything between here and Firefox can carry files.
+export let receives = false
 export const updates = new EventTarget()
 
 // An embedded document belongs to a single grant. The application replaces
@@ -36,13 +38,14 @@ function channel() {
       window.removeEventListener('message', bind)
       const port = event.ports[0]
       interactive = event.data.interactive === true
+      receives = event.data.uploads === true
       document.body.toggleAttribute('data-watch', !interactive)
       for (const el of document.querySelectorAll('nav, #view, #find, #pages')) el.inert = !interactive
       port.onmessage = ({ data }) => {
         if (data?.type === 'refresh') updates.dispatchEvent(new Event('refresh'))
         else pending.get(data?.id)?.(data)
       }
-      resolve(command => new Promise((accept, reject) => {
+      resolve((command, bytes) => new Promise((accept, reject) => {
         if (!interactive && command.op !== 'attach' && !(command.op === 'sync' && !command.scroll)) {
           reject(Error('refused'))
           return
@@ -58,7 +61,7 @@ function channel() {
           if (raw instanceof ArrayBuffer) accept(raw)
           else reject(Error(error || 'connection'))
         })
-        port.postMessage({ id, command })
+        port.postMessage({ id, command, bytes }, bytes ? [bytes] : [])
       }))
     }
     window.addEventListener('message', bind)
@@ -124,6 +127,14 @@ async function send(q) {
   const sent = performance.now()
   const raw = await (await transport)(q)
   return { raw, elapsed: performance.now() - sent }
+}
+// File contents have their own small window in uploads.js. They never take
+// a place that an input or an image is waiting for.
+export async function upload(q, bytes) {
+  const raw = await (await transport)(q, bytes)
+  const r = JSON.parse(decoder.decode(new Uint8Array(raw, 4, new DataView(raw).getUint32(0))))
+  if (r.refused) throw Error(r.refused)
+  return r
 }
 export async function exchange(q, lag, valid) {
   const started = performance.now()
