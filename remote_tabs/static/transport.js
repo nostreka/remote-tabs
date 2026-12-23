@@ -42,7 +42,7 @@ function channel() {
       const port = event.ports[0]
       interactive = event.data.interactive === true
       receives = event.data.uploads === true
-      if (interactive && event.data.signIn) signIn = asked => port.postMessage({ type: 'signIn', ...asked })
+      if (event.data.signIn) signIn = asked => port.postMessage({ type: 'signIn', ...asked })
       document.body.toggleAttribute('data-watch', !interactive)
       for (const el of document.querySelectorAll('nav, #view, #find, #pages')) el.inert = !interactive
       if (interactive && event.data.describe) port.postMessage({ type: 'pickerReady' })
