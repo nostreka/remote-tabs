@@ -182,7 +182,7 @@ class Browser:
         self.version = res["capabilities"]["browserVersion"]
         self.platform = res["capabilities"]["platformName"]
         self.driver("Marionette:AcceptConnections", value=False)
-        self.driver("WebDriver:SetTimeouts", script=10000)
+        self.patience()
         self.chrome((HERE / "loads.js").read_text())
         # The viewer draws native lists. Never leave an invisible popup open here.
         self.chrome("ChromeUtils.unregisterWindowActor('Select')")
@@ -287,6 +287,10 @@ class Browser:
             raise BrowserError(err["error"])
         return answer
 
+    def patience(self, seconds=10):
+        """How long one asynchronous script may take."""
+        self.driver("WebDriver:SetTimeouts", script=seconds * 1000)
+
     def switch(self, name):
         if self.context != name:
             self.driver("Marionette:SetContext", value=name)
@@ -314,10 +318,10 @@ class Browser:
         self.switch("chrome")
         return self._execute(chrome_script(self.target, script), args, async_)
 
-    def window(self, script, *args):
+    def window(self, script, *args, async_=False):
         """Run a script about all tabs, whether or not the current one still exists."""
         self.switch("chrome")
-        return self._execute(chrome_script(0, script), args, False)
+        return self._execute(chrome_script(0, script), args, async_)
 
     def dialog(self):
         """What the page asks, if it waits for an answer."""
@@ -467,6 +471,7 @@ def firefox(binary="firefox", *, state=None, downloads=False):
                             browser.chrome((HERE / "picker.js").read_text(), str(browser.picking))
                             browser.chrome((HERE / "passkeys.js").read_text(), str(browser.signing))
                             browser.uploads = True
+                            browser.window((HERE / "signins.js").read_text())
                         yield browser
                     finally:
                         if state is not None and process.poll() is None:
