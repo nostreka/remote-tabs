@@ -90,13 +90,16 @@ function hook() {
       Services.cpmm.sendAsyncMessage('RemoteTabs:PasskeyEnd', { id })
       reason()
     })
+    const conditional = options.mediation === 'conditional'
     Services.cpmm.sendAsyncMessage('RemoteTabs:Passkey', {
       id,
       type: name,
       context: win.browsingContext.id,
       inner: win.windowGlobalChild.innerWindowId,
-      conditional: options.mediation === 'conditional',
-      clicked: win.navigator.userActivation.isActive,
+      conditional,
+      // One click counts for one request. A page that tries again by itself
+      // must not look like a person who asked again.
+      clicked: !conditional && win.document.consumeTransientUserGestureActivation(),
       options: options.text,
     })
   }

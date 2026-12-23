@@ -1093,6 +1093,9 @@ class HomeTest(unittest.TestCase):
             command(owner, tab, 2, op="point", rev=scene["rev"], y=scene["y"], frame=0, metadataOnly=True, **place)
             asked = command(owner, tab, op="attach")["passkey"]
             self.assertTrue(asked["clicked"])
+            page("navigator.credentials.get({ publicKey: { challenge: new Uint8Array(4) } }).catch(() => {}); 0")
+            asked = command(owner, tab, op="attach")["passkey"]
+            self.assertFalse(asked["clicked"])
             command(owner, tab, 2, op="passkey", id=asked["id"], error="NotAllowedError")
             # A request ends with its document.
             page(ask)
