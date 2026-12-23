@@ -512,7 +512,9 @@ class Tab:
             if exc.args[0] != "changed" or not self.b.dialog():
                 raise
             result = {}
-        self.acted = "refused" not in result
+            if op == "mouseDrag" or q.get("clickCount", 1) > 1:
+                result = {"refused": "dialog", "outcome": "unknown"}
+        self.acted = "refused" not in result or result.get("outcome") == "unknown"
         if file := result.pop("image", None):
             data = base64.urlsafe_b64decode(file.pop("data"))
             return dict(rev=self.rev, image=dict(file, size=len(data))), data

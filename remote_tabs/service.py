@@ -1851,7 +1851,9 @@ class Service(Home):
                         meta["downloads"] = page.list_downloads(self.browser, job.dispatched_generation)
                     if not page.handle and meta.get("refused") == "expired":
                         meta["refused"] = "empty"  # A blank tab: only go can act.
-                    if "refused" in meta and not (page.tab and page.tab.acted):
+                    if meta.get("outcome") == "unknown":
+                        outcome = "unknown"
+                    elif "refused" in meta and not (page.tab and page.tab.acted):
                         outcome = "refused"
                 # download() leaves another tab selected, and a blank tab has no page.
                 if job.kind != "close" and job.q["op"] != "download" and page.handle:

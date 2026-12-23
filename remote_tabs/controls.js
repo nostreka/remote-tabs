@@ -697,16 +697,40 @@ async function drop(q) {
   return { dropped: files.length }
 }
 
+const interrupted = refused => ({ refused, outcome: 'unknown' })
+
+// A hidden frame stops getting animation frames even while the button is down.
+function dragFrame() {
+  return new Promise(resolve => {
+    const frame = window.requestAnimationFrame(() => {
+      window.clearTimeout(timer)
+      resolve(true)
+    })
+    const timer = window.setTimeout(() => {
+      window.cancelAnimationFrame(frame)
+      resolve(false)
+    }, 500)
+  })
+}
+
 async function mouseDrag(q) {
   let { x, v } = q
-  if (q.endId && hit(q.endX, q.endY).id !== q.endId) return { refused: 'moved' }
+  const checkEnd = () => {
+    const end = hit(q.endX, q.endY)
+    if (end.blocked) return end.card ? 'privateCard' : 'protected'
+    if (q.endId && end.id !== q.endId) return 'moved'
+  }
+  const refused = checkEnd()
+  if (refused) return { refused }
   if (x === q.endX && v === q.endY) return { refused: 'distance' }
   store.pointer = null
   let pressed = true
+  let complete = false
   const release = () => {
     if (!pressed) return
     pressed = false
-    mouse('mouseup', x, v, 0, 0)
+    // An interrupted gesture must not release on a newly covered endpoint.
+    mouse('mouseup', complete ? x : -1, complete ? v : -1, 0, 0)
   }
   // Cancel the native session before it takes over the pointer in headless Firefox.
   let native = false
@@ -722,13 +746,19 @@ async function mouseDrag(q) {
     // Firefox generates a click on release unless the press also has count zero.
     mouse('mousedown', x, v, 1, 0)
     for (let i = 1; i <= 10; i++) {
-      await settled()
-      if (!pressed || q.rev !== revision()) return { refused: 'changed' }
+      if (q.interrupted) return interrupted('dialog')
+      if (!(await dragFrame())) return interrupted('timeout')
+      if (q.interrupted) return interrupted('dialog')
+      if (!pressed || q.rev !== revision()) return interrupted('changed')
       x = q.x + (q.endX - q.x) * i / 10
       v = q.v + (q.endY - q.v) * i / 10
       mouse('mousemove', x, v, 1)
-      if (native) return { refused: 'htmlDrag' }
+      if (native) return interrupted('htmlDrag')
     }
+    if (q.interrupted) return interrupted('dialog')
+    const reason = checkEnd()
+    if (reason) return interrupted(reason)
+    complete = true
     return {}
   } finally {
     window.removeEventListener('dragstart', cancel, options)
@@ -805,6 +835,7 @@ async function interact(q) {
     }
   }
   await store.pointer.ready
+  if (q.interrupted) return interrupted('dialog')
   // The target check and the button events must run in the same JS task.
   if (q.rev !== revision() || Math.abs(scrollY - q.y) > 0.25) return { refused: 'moved' }
   const current = hit(x, v)
@@ -819,19 +850,18 @@ async function interact(q) {
     return {}
   }
   const modifiers = (q.ctrl ? utils.MODIFIER_CONTROL : 0) | (q.shift ? utils.MODIFIER_SHIFT : 0)
-  let moved = false
-  const list = opened(q, () => {
-    for (let count = 1; count <= (q.clickCount || 1); count++) {
-      if (count > 1 && (hit(x, v).id !== q.id || Math.abs(scrollY - q.y) > 0.25)) {
-        moved = true
-        return
-      }
+  const clicks = q.clickCount || 1
+  for (let count = 1; count <= clicks; count++) {
+    if (count > 1 && (hit(x, v).id !== q.id || Math.abs(scrollY - q.y) > 0.25))
+      return interrupted('moved')
+    const list = opened(q, () => {
       mouse('mousedown', x, v, 1, count, 0, modifiers)
-      mouse('mouseup', x, v, 0, count, 0, modifiers)
-    }
-  })
-  if (moved) return { refused: 'moved' }
-  if (list) return { choices: list }
+      if (q.interrupted) mouse('mouseup', -1, -1, 0, 0)
+      else mouse('mouseup', x, v, 0, count, 0, modifiers)
+    })
+    if (q.interrupted) return interrupted('dialog')
+    if (list) return count < clicks ? { choices: list, ...interrupted('choices') } : { choices: list }
+  }
   return { focus: field(true), tabstop: tabstop(), rich: richState() }
 }
 
@@ -853,9 +883,14 @@ function run(q) {
       cardFields = null
     }
   }
+  // Marionette returns to the caller while a page prompt suspends this script.
+  const chrome = q.op === 'mouseDrag' || q.clickCount > 1 ? window.docShell.chromeEventHandler : null
+  const stop = () => { q.interrupted = true }
+  chrome?.addEventListener('DOMWillOpenModalDialog', stop, true)
   return interact(q)
     .then(result => ({ ...result, draft: hasEdits() }))
     .finally(() => {
+      chrome?.removeEventListener('DOMWillOpenModalDialog', stop, true)
       cardFields = null
     })
 }
