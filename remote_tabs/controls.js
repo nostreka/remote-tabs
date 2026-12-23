@@ -720,6 +720,7 @@ async function interact(q) {
     return status()
   }
   if (Math.abs(scrollY - q.y) > 0.25) return { refused: 'moved' }
+  if (q.describe) return describe(q)
   if (q.op === 'select') return selectOption(q)
   const { x, v } = q
   if (q.op === 'drag' || q.op === 'range') {

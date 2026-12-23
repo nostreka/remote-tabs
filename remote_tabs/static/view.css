@@ -781,3 +781,19 @@ footer {
   transform: translate(-50%, -50%);
   pointer-events: auto;
 }
+
+#picker {
+  position: absolute;
+  inset: 0;
+  cursor: crosshair;
+  touch-action: none;
+  outline: none;
+  user-select: none;
+}
+#picker span {
+  position: absolute;
+  pointer-events: none;
+  outline: 2px solid #09856e;
+  background: #15aa8a22;
+  box-shadow: 0 0 0 3px #ffffffbf;
+}

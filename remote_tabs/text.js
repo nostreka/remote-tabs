@@ -214,6 +214,7 @@ function selection(q) {
     if (r.bottom > 0 && r.top < innerHeight && r.width && r.height && r.height < 160) rects.push(rect(r))
     if (rects.length >= 320) break
   }
+  if (q.describe) return { range, rects }
   if (q.op === 'range') return { rects }
   // A pair of synthesized mouse moves may be coalesced by Gecko. Use its
   // actual caret boundaries instead, without activating a link mid-drag.
@@ -230,6 +231,100 @@ function selection(q) {
       .toString()
       .slice(0, 32000)
       .replace(/[\uD800-\uDBFF]$/, ''),
+  }
+}
+
+// Use structural selectors only. IDs, classes and form values can contain
+// personal data. Each embedding document supplies its own part of the path.
+function pathTo(el) {
+  const path = []
+  for (; el && el !== document.documentElement; el = el.parentElement) {
+    if (path.length >= 48) return null
+    let i = 1
+    for (let prev = el.previousElementSibling; prev; prev = prev.previousElementSibling) i++
+    path.unshift(':nth-child(' + i + ')')
+  }
+  return el && [':root', ...path].join(' > ')
+}
+
+// Inspect every layer under the crop, including overlays in ancestors of a
+// picked frame. Never include a neighbouring frame or a protected field.
+function checkCrop(box, paint, frame) {
+  const [x, v, w, h] = box
+  const nodes = utils.nodesFromRect(x, v, 0, w, h, 0, false, true, false)
+  if (utils.paintCount !== paint || utils.isMozAfterPaintPending) return { refused: 'changed' }
+  const texts = []
+  for (const node of nodes) {
+    const el = node.nodeType === 1 ? node : node.parentElement
+    if (!el || el === frame) continue
+    if (protectedField(el) || fileInput(el)) {
+      const r = el.getBoundingClientRect()
+      if (r.left < x + w && r.right > x && r.top < v + h && r.bottom > v)
+        return { redacted: true }
+    }
+    if (node.nodeType === 3) texts.push(node.data)
+  }
+  const text = texts.join(' ')
+  return { redacted: maskCardNumbers(text) !== text }
+}
+
+// Range.toString includes hidden text, option labels and the original
+// contents of textareas. Read only the visible text around form controls.
+function pickedText(root, range) {
+  const nodes = document.createNodeIterator(root, NodeFilter.SHOW_TEXT)
+  let text = ''
+  for (let n; (n = nodes.nextNode());) {
+    if (range && !range.intersectsNode(n)) continue
+    const el = n.parentElement
+    if (!el || el.closest('input,textarea,select,script,style') || !exposed(el)) continue
+    text += n.data.slice(
+      n === range?.startContainer ? range.startOffset : 0,
+      n === range?.endContainer ? range.endOffset : undefined
+    )
+    if (text.length > 4000) break
+  }
+  return text
+}
+
+function describe(q) {
+  const node = at(q.x, q.v)
+  if (!node || !exposed(node) || node.localName === 'iframe') return { refused: 'moved' }
+  const selecting = q.endX !== q.x || q.endY !== q.v
+  const el = selecting ? node : action(node) || node
+  const selector = pathTo(el)
+  if (!selector) return { refused: 'moved' }
+  let box, text, rects
+  if (selecting) {
+    const selected = selection(q)
+    if (!selected.range || !selected.rects.length) return { refused: 'moved' }
+    const range = selected.range
+    text = pickedText(range.commonAncestorContainer, range)
+    if (!text.trim() || text.length > 4000) return { refused: 'moved' }
+    box = range.getBoundingClientRect()
+    rects = selected.rects
+  } else {
+    box = el.getBoundingClientRect()
+    const label = el.ariaLabelledByElements?.[0] || el.labels?.[0]
+    text = el.getAttribute('aria-label') || (label && pickedText(label).trim()) ||
+      el.getAttribute('placeholder') || el.getAttribute('aria-placeholder') ||
+      pickedText(el).trim() || el.getAttribute('title') || el.getAttribute('alt') ||
+      el.querySelector('img[alt]')?.alt || el.getAttribute('name') || ''
+  }
+  const [left, top, right, bottom] = q.clip || [0, 0, innerWidth, innerHeight]
+  const x = Math.max(left, box.left), v = Math.max(top, box.top)
+  const w = Math.min(right, box.right) - x, h = Math.min(bottom, box.bottom) - v
+  if (w <= 0 || h <= 0) return { refused: 'moved' }
+  const crop = [x, v, w, h]
+  const check = checkCrop(crop, q.paint)
+  if (check.refused) return check
+  const label = maskCardNumbers(text)
+  return {
+    rects: rects || [crop],
+    description: {
+      id: identity(el), selector, box: crop, frames: [], tag: el.localName,
+      text: label.trim().replace(/\s+/g, ' ').slice(0, selecting ? 4000 : 160).toWellFormed(),
+      redacted: check.redacted || !!protectedField(el) || fileInput(el) || label !== text,
+    },
   }
 }
 

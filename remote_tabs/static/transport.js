@@ -25,6 +25,7 @@ export let interactive = !embedded
 // Whether everything between here and Firefox can carry files.
 export let receives = false
 export const updates = new EventTarget()
+export let picked
 
 // An embedded document belongs to a single grant. The application replaces
 // the iframe (and closes the old port) when the controller changes.
@@ -41,7 +42,13 @@ function channel() {
       receives = event.data.uploads === true
       document.body.toggleAttribute('data-watch', !interactive)
       for (const el of document.querySelectorAll('nav, #view, #find, #pages')) el.inert = !interactive
+      if (interactive && event.data.describe) port.postMessage({ type: 'pickerReady' })
+      picked = (token, item) => port.postMessage({ type: 'picked', token, item })
       port.onmessage = ({ data }) => {
+        if (interactive && data?.type === 'pick') {
+          updates.dispatchEvent(new CustomEvent('pick', { detail: data.token }))
+          return
+        }
         if (data?.type === 'refresh') updates.dispatchEvent(new Event('refresh'))
         else pending.get(data?.id)?.(data)
       }

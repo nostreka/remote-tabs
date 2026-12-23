@@ -114,12 +114,17 @@ function frameView(el) {
 
 // Only this sandbox knows the embedding element. Recheck it and the
 // ancestor's hit test both after reading the child and before dispatch.
-function remoteFrame(frame, points, enter) {
+function remoteFrame(frame, points, enter, crop, paint) {
   const el = store.frames?.get(frame.id)
   const live = el && frameView(el)
   if (!live || !Object.keys(live).every(k => live[k] === frame[k])) return null
   const visible = ([x, v]) => at(x, v) === el
   if (enter) return !points || points.every(visible) ? el : null
+  if (crop) {
+    const selector = pathTo(el)
+    if (!selector || !points.every(visible)) return null
+    return { selector, ...checkCrop(crop, paint, el) }
+  }
   return points.map(visible)
 }
 
