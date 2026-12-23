@@ -3,14 +3,14 @@
 
 import itertools
 import json
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from .browser import BrowserError
 from .protocol import DPR, HEIGHT, WIDTH, address
 
 HERE = Path(__file__).parent
-CONTROLS = "\n".join((HERE / f).read_text() for f in ("map.js", "text.js", "controls.js"))
+CONTROLS = "\n".join((HERE / f).read_text() for f in ("map.js", "text.js", "login.js", "controls.js"))
 # Only an explicit cache miss can install the script and run the operation.
 # An interrupted navigation can yield null after dispatching a click.
 CALL = """if (!this.remoteTabs || this.state?.doc !== document) return false;
@@ -50,6 +50,8 @@ def geometry(state, child, frame):
             pointer["box"] = translate(frame, pointer["box"])
         state["pointer"] = dict(pointer, x=state["pointer"]["x"], v=state["pointer"]["v"])
     state["editors"].extend(child["editors"])
+    if (login := child.get("login")) and not (state.get("login") or {}).get("sure"):
+        state["login"] = login
     if rich := child.get("rich"):
         rich["box"] = translate(frame, rich["box"])
         state["rich"] = rich
@@ -120,6 +122,20 @@ class Gecko:
         if not reply or reply == "null":
             raise BrowserError("changed")
         return json.loads(reply)
+
+    def login(self, q):
+        """Fill the described fields. They all belong to one document."""
+        route = ()
+        if (target := q["values"][0]["id"]) >= FRAME_BASE:
+            route = self.routes.get(target // FRAME_BASE)
+            if not route:
+                return {"refused": "changed"}
+        with ExitStack() as stack:
+            for frame, rev, _ in route:
+                if not stack.enter_context(self.inside(frame)):
+                    return {"refused": "changed"}
+                q = dict(q, rev=rev, embedded=True)
+            return self.content(q)
 
     @contextmanager
     def inside(self, frame, points=None):

@@ -7,7 +7,7 @@ import { Finder, PageSelection, paintSelection, previewSelection } from './text.
 import { showQuestion } from './question.js'
 import { pageKey } from './rich.js'
 import { acceptFiles, pageChanged, showPicker } from './uploads.js'
-import { embedded, exchange, fastLink, interactive, simulatedRTT, updates } from './transport.js'
+import { embedded, exchange, fastLink, interactive, signIn, simulatedRTT, updates } from './transport.js'
 
 const sites = {
   wiki: 'https://pl.wikipedia.org/wiki/Beskid_%C5%9Al%C4%85ski',
@@ -441,6 +441,19 @@ function ask(question) {
   showQuestion(question, (reply, leaving) => (leaving ? navigate(reply) : enqueue(reply)))
 }
 
+// The application opens the sign-in page. This view only passes on what the
+// remote page shows and asks for. It never sees the values or the answer.
+const wanted = { login: null, passkey: null }
+let told = JSON.stringify(wanted)
+function tellSignIn(r) {
+  if (r.boxes) wanted.login = r.login ? { rev: r.rev, ...r.login } : null
+  wanted.passkey = r.passkey ?? null
+  const text = JSON.stringify(wanted)
+  if (text === told) return
+  told = text
+  signIn(wanted)
+}
+
 async function perform(q, foreground, draft) {
   const gen = epoch
   // Skip obsolete work in the queue. Keep strips already on the wire for
@@ -458,6 +471,7 @@ async function perform(q, foreground, draft) {
     if (q.op !== 'strip') {
       ask(r.dialog)
       showPicker(r.picker)
+      if (signIn) tellSignIn(r)
     }
     if (embedded && r.empty) {
       loading = false

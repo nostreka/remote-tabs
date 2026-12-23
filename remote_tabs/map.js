@@ -149,6 +149,7 @@ function map(q) {
     clips = new Map()
   const controls = screen && q.thread ? new Map() : null
   const editors = new Set()
+  const inputs = new Set()
   const optionBudget = { remaining: q.options ?? 64000 }
   if (screen) {
     store.frames = new Map()
@@ -365,6 +366,7 @@ function map(q) {
         })
       }
     }
+    if (privateInput && screen && el.localName === 'input') inputs.add(el)
     const target = owner(el)
     if (!target || target.hidden || control(target)?.disabled || protectedField(target)) continue
     if (!seen.has(target)) {
@@ -383,6 +385,7 @@ function map(q) {
   }
   boxes.push(...fallback)
   state.editors = [...editors]
+  if (inputs.size) state.login = signInFields([...inputs])
   if (controls) {
     state.controls = Array.from(controls.values()).sort((a, b) => a.v - b.v || a.x - b.x)
     state.text = viewportText(nodes, q.clip)

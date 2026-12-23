@@ -17,6 +17,11 @@ KEYS = (
     "Enter", "Tab", "Escape", " ", "Backspace", "Delete", "Home", "End", "PageUp", "PageDown",
     "ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight",
 )
+# How a page may hear that the person's device did not sign.
+PASSKEY_ERRORS = (
+    "AbortError", "ConstraintError", "InvalidStateError", "NotAllowedError", "NotSupportedError",
+    "SecurityError", "TimeoutError", "UnknownError",
+)
 # Page shortcuts with Ctrl. Copy, cut and paste would use the host's clipboard.
 SHORTCUTS = set("abdefghijklmnopqrstuwyz0123456789")
 
@@ -48,6 +53,17 @@ def command(d):
     if type(d) is not dict:
         raise ValueError()
     op = d["op"]
+    if op == "passkey":
+        # The request names one document. A newer page never gets this answer.
+        q = dict(op=op, id=number("id", positive=True))
+        if "credential" not in d:
+            if d["error"] not in PASSKEY_ERRORS:
+                raise ValueError()
+            return dict(q, error=d["error"])
+        credential = d["credential"]
+        if type(credential) is not dict or type(credential["response"]) is not dict:
+            raise ValueError()
+        return dict(q, credential=credential)
     if op == "attach":
         return dict(op=op, jxl=d.get("jxl") is True)
     if op in ("go", "sample"):
@@ -75,11 +91,24 @@ def command(d):
         "insert",
         "wheel",
         "dialog",
+        "login",
     ):
         raise ValueError()
     q = dict(op=op, rev=number("rev", positive=True))
     if op in NAVIGATION or op == "leave":
         return q
+    if op == "login":
+        values = d["values"]
+        if type(values) is not list or not 1 <= len(values) <= 6:
+            raise ValueError()
+        for item in values:
+            text = item["text"]
+            if type(item["id"]) is not int or not 0 < item["id"] < 2**53:
+                raise ValueError()
+            if not isinstance(text, str) or len(text) > 4096 or any(ord(c) < 32 for c in text):
+                raise ValueError()
+        values = [dict(id=item["id"], text=item["text"]) for item in values]
+        return dict(q, values=values, submit=d.get("submit") is True)
     if op == "find":
         text = d["text"]
         if not isinstance(text, str) or not text or len(text.encode("utf-16-le")) > 512:

@@ -705,6 +705,7 @@ async function interact(q) {
   }
   if (q.op === 'paste') return paste(q)
   if (q.op === 'insert') return insert(q)
+  if (q.op === 'login') return login(q)
   if (q.op === 'edit') return edit(q) ? { edited: true } : { refused: 'focus' }
   if (q.op === 'key') return key(q)
   if (q.op === 'leave') {
