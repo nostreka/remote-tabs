@@ -466,6 +466,11 @@ class Tab:
             if q["frame"] != self.frame or self.partial:
                 return {"refused": "changed"}, b""
             q = dict(q, paint=self.state["paint"])
+        if op == "login":
+            self.acted = True
+            result = self.gecko.login(q)
+            self.acted = "refused" not in result
+            return dict(rev=self.rev, **result), b""
         if op in ("range", "find"):
             return dict(rev=self.rev, **self.gecko.run(**q)), b""
 

@@ -46,6 +46,9 @@ class Browser:
     def picker(self):
         pass
 
+    def passkey(self):
+        return None
+
     def switch(self, name):
         pass
 

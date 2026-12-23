@@ -140,6 +140,7 @@ class Browser:
         self.shared = Shared(scratch / "frame.bgra")
         self.target = 0
         self.picking = scratch / "picking"
+        self.signing = scratch / "signing"
         self.uploads = False
         if self.receive().get("applicationType") != "gecko":
             raise BrowserError("unexpected driver")
@@ -278,6 +279,13 @@ class Browser:
     def pick(self, picker, paths):
         return self.chrome("return w.remoteTabPicker.answer(tab, ...arguments)", picker, paths)
 
+    def passkey(self):
+        """The passkey the page asks for, if it waits for one."""
+        return self.chrome("return w.remoteTabPasskeys.current(tab)") if self.signing.exists() else None
+
+    def sign(self, request, answer):
+        return self.chrome("return w.remoteTabPasskeys.answer(tab, ...arguments)", request, answer)
+
     def answer(self, question, accept, text=None):
         self.chrome("w.remoteTabDialogs.answer(...arguments)", question["id"], accept, text)
 
@@ -406,6 +414,7 @@ def firefox(binary="firefox", *, state=None, downloads=False):
                                 raise BrowserError("downloads")
                             browser.chrome((HERE / "dialogs.js").read_text(), str(browser.asking))
                             browser.chrome((HERE / "picker.js").read_text(), str(browser.picking))
+                            browser.chrome((HERE / "passkeys.js").read_text(), str(browser.signing))
                             browser.uploads = True
                         yield browser
                     finally:

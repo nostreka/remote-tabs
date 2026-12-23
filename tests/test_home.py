@@ -959,6 +959,143 @@ class HomeTest(unittest.TestCase):
             viewer.content("document.execCommand('insertText', false, 'Travel')")
             wait("document.querySelector('#projection p').textContent.includes('Travel')")
 
+    def test_sign_in_fields(self):
+        """Only the private holder may read and fill the sign-in fields, and the page must get real input and one submission."""
+        with self.broker() as (home, call, agent, command):
+            who = agent("host", "a")
+            tab = call("open", url=self.url, **{"as": who})["tab"]
+            owner = {"role": "owner", "peer": "desktop"}
+            home.browser.content("""
+                document.body.innerHTML = `<input type="search" name="q">
+                  <form><label>Work email <input type="email" name="login"></label>
+                  <input type="password" id="pw" autocomplete="current-password" value="old"><button>Go</button></form>
+                  <form><input maxlength="1" autocomplete="one-time-code"><input maxlength="1" autocomplete="one-time-code">
+                  <input maxlength="1" autocomplete="one-time-code"></form>`
+                window.wrappedJSObject.eval(`log = []
+                  for (const form of document.forms) form.onsubmit = e => { e.preventDefault(); log.push([e.isTrusted, ...Array.from(form.querySelectorAll('input'), i => i.value)]) }
+                  document.querySelector('#pw').oninput = e => log.push(e.isTrusted)`)
+            """)
+
+            def act(**q):
+                return command(owner, tab, 2, loginEditor="codepoints", **q)
+
+            call("control", tab=tab, controller="owner", **{"as": owner})
+            self.assertNotIn("login", command(owner, tab, op="attach", loginEditor="codepoints"))
+            value = dict(op="login", rev=1, values=[dict(id=1, text="x")])
+            self.assertEqual(act(**value)["refused"], "protected")
+            call("control", tab=tab, controller="owner", private=True, **{"as": owner})
+
+            def act(**q):
+                return command(owner, tab, 3, loginEditor="codepoints", **q)
+
+            scene = act(op="attach")
+            login, rev = scene["login"], scene["rev"]
+            self.assertTrue(login["sure"])
+            self.assertEqual(login["url"], self.url)
+            self.assertEqual([f["kind"] for f in login["fields"]], ["username", "password"])
+            self.assertEqual((login["fields"][0]["name"], login["fields"][0]["label"]), ("login", "Work email"))
+            self.assertNotIn("old", json.dumps(login))
+            name, password = (f["id"] for f in login["fields"])
+            values = [dict(id=name, text="ala@example.com"), dict(id=password, text="zażółć 🔑")]
+            sent = act(op="login", rev=rev, values=values, submit=True)
+            self.assertTrue(sent["filled"])
+            self.assertNotIn("zażółć", json.dumps(sent))
+            with home.lock:
+                home.browser.content("document.forms[0].style.display = 'none'")
+            (code,) = act(op="attach")["login"]["fields"]
+            self.assertEqual(code["kind"], "otp")
+            act(op="login", rev=rev, values=[dict(id=code["id"], text="378")])
+            with home.lock:
+                log = home.browser.content("return window.wrappedJSObject.eval('JSON.stringify(log)')")
+                boxes = home.browser.content("return Array.from(document.forms[1].elements, i => i.value).join('')")
+            self.assertEqual(json.loads(log), [True, [True, "ala@example.com", "zażółć 🔑"]])
+            self.assertEqual(boxes, "378")
+            gone = act(op="login", rev=rev, values=[dict(id=999, text="x")])
+            self.assertEqual(gone["refused"], "changed")
+            # The same form inside a frame of the page.
+            self.enterContext(patch.object(gecko, "address", self.only_fixture))
+            with home.lock:
+                home.browser.content("""
+                    document.body.innerHTML = '<iframe style="width:600px;height:300px;border:0"></iframe>'
+                    const frame = document.querySelector('iframe')
+                    frame.onload = () => {
+                      frame.contentDocument.body.innerHTML = '<form><input name="user"><input type="password"></form>'
+                      arguments[0](true)
+                    }
+                    frame.src = '/frame'
+                """, async_=True)
+            login = act(op="attach")["login"]
+            self.assertEqual([f["kind"] for f in login["fields"]], ["username", "password"])
+            values = [dict(id=f["id"], text=f["kind"]) for f in login["fields"]]
+            sent = act(op="login", rev=rev, values=values)
+            self.assertEqual((sent.get("refused"), sent.get("filled")), (None, True))
+            with home.lock:
+                filled = home.browser.content("""
+                    const inputs = document.querySelector('iframe').contentDocument.querySelectorAll('input')
+                    return Array.from(inputs, i => i.value)""")
+            self.assertEqual(filled, ["username", "password"])
+
+    def test_passkey(self):
+        """The holder's answer must reach only the page that asked, in the shape sites expect, and agents must not see the request."""
+        with self.broker() as (home, call, agent, command):
+            who = agent("host", "a")
+            tab = call("open", url=self.url, **{"as": who})["tab"]
+            owner = {"role": "owner", "peer": "desktop"}
+
+            def page(code):
+                with home.lock:
+                    return home.browser.content("return window.wrappedJSObject.eval(arguments[0])", code)
+
+            ask = """got = null; stop = new AbortController()
+                navigator.credentials.get({ signal: stop.signal, publicKey: { challenge: new Uint8Array([1, 2, 255]), rpId: '127.0.0.1',
+                  allowCredentials: [{ type: 'public-key', id: new Uint8Array([7, 8]).buffer }] } }).then(c => {
+                    const text = b => Array.from(new Uint8Array(b)).join()
+                    got = [c instanceof PublicKeyCredential, c.response instanceof AuthenticatorAssertionResponse, c.id, text(c.rawId),
+                      text(c.response.signature), c.response.userHandle, c.toJSON().id, text(c.getClientExtensionResults().prf.results.first)].join('|')
+                  }, e => { got = e instanceof DOMException && e.name }); 0"""
+            page(ask)
+            seen = command(who, tab, op="inspect")["passkey"]
+            self.assertEqual(seen, dict(type="get", url=self.url))
+            call("control", tab=tab, controller="owner", **{"as": owner})
+            asked = command(owner, tab, op="attach")["passkey"]
+            self.assertFalse(asked["clicked"])
+            self.assertEqual(asked["options"]["challenge"], "AQL_")
+            self.assertEqual(asked["options"]["allowCredentials"], [dict(type="public-key", id="Bwg")])
+            response = dict(clientDataJSON="e30", authenticatorData="AAE", signature="CQ")
+            answer = dict(id="Bwg", rawId="Bwg", type="public-key", response=response)
+            answer["clientExtensionResults"] = dict(prf=dict(results=dict(first="AwQ")))
+            reply = dict(op="passkey", id=asked["id"], credential=answer)
+            self.assertEqual(command(who, tab, 1, **reply)["refused"], "controller")
+            self.assertNotIn("refused", command(owner, tab, 2, **reply))
+            self.assertEqual(page("got"), "true|true|Bwg|7,8|9||Bwg|3,4")
+            self.assertEqual(command(owner, tab, 2, **reply)["refused"], "passkey")
+            self.assertNotIn("passkey", command(owner, tab, op="attach"))
+
+            page(ask)
+            asked = command(owner, tab, op="attach")["passkey"]
+            command(owner, tab, 2, op="passkey", id=asked["id"], error="NotAllowedError")
+            self.assertEqual(page("got"), "NotAllowedError")
+            page(ask)
+            page("stop.abort(); 0")
+            self.assertNotIn("passkey", command(owner, tab, op="attach"))
+            self.assertEqual(page("got"), "AbortError")
+            page("""const b = document.createElement('button'); b.textContent = 'Use key'; document.body.prepend(b)
+                b.onclick = () => navigator.credentials.get({ publicKey: { challenge: new Uint8Array(4) } }).catch(() => {}); 0""")
+            scene = command(owner, tab, op="inspect")
+            target = next(x for x in scene["controls"] if x["name"] == "Use key")
+            place = {k: target[k] for k in ("x", "v", "id")}
+            command(owner, tab, 2, op="point", rev=scene["rev"], y=scene["y"], frame=0, metadataOnly=True, **place)
+            asked = command(owner, tab, op="attach")["passkey"]
+            self.assertTrue(asked["clicked"])
+            command(owner, tab, 2, op="passkey", id=asked["id"], error="NotAllowedError")
+            # A request ends with its document.
+            page(ask)
+            old = command(owner, tab, op="attach")["passkey"]
+            command(owner, tab, 2, op="go", url=self.url)
+            self.assertNotIn("passkey", command(owner, tab, op="attach"))
+            late = command(owner, tab, 2, op="passkey", id=old["id"], credential=answer)
+            self.assertEqual(late["refused"], "passkey")
+
     def test_dialog(self):
         """A page question must wait for the controller across a takeover instead of being dismissed, and must not hold the click, other tabs or a close."""
         with self.broker() as (home, call, agent, command):

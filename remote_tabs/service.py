@@ -512,6 +512,7 @@ class Service(Home):
             worker=self.worker,
             lastId=self.last_id,
             uploads=True,
+            signIn=True,
             browser={"version": self.browser.version, "platform": self.browser.platform},
             settings=self.settings(),
             admission="held" if self.draining else "open",
@@ -740,6 +741,10 @@ class Service(Home):
         if not reason and op == "range" and inner.get("describe") is True:
             if who["role"] != "owner" or self.records[tab]["private"]:
                 reason = "protected"
+        if not reason and op in ("login", "passkey") and who["role"] != "owner":
+            reason = "protected"
+        if not reason and op == "login" and not self.records[tab]["private"]:
+            reason = "protected"
         if not reason and len(self.jobs) >= MAX_QUEUE:
             reason = "busy"
         if reason:
@@ -1295,6 +1300,12 @@ class Service(Home):
                             reply = {"refused": "dialog"}, b""
                         else:
                             reply = self.upload(job, page), b""
+                    elif job.q["op"] == "passkey" and page.handle:
+                        q = command(job.q)
+                        select_tab(self.browser, page.handle, page.id, focus=False)
+                        answer = {k: q[k] for k in ("credential", "error") if k in q}
+                        done = self.browser.sign(q["id"], answer)
+                        reply = ({} if done else {"refused": "passkey"}), b""
                     else:
                         reply = self.perform(
                             page,
@@ -1323,6 +1334,15 @@ class Service(Home):
                         meta["dialog"] = question
                     if picker := self.browser.picker():
                         meta["picker"] = picker
+                    if passkey := self.browser.passkey():
+                        with self.guard:
+                            record = self.records.get(job.tab)
+                            holder = job.who["role"] == "owner" and record and self.holds(job.who, record)
+                        if holder:
+                            meta["passkey"] = passkey
+                        elif not passkey["conditional"]:
+                            # Others only learn that the page waits for the owner.
+                            meta["passkey"] = {k: passkey[k] for k in ("type", "url")}
             except BrowserError as exc:
                 # The input may have reached the document. Report, never retry.
                 reason = exc.args[0]
@@ -1347,7 +1367,7 @@ class Service(Home):
                 if self.browser.shared.used:
                     self.scratch_at = page.used
         if isinstance(page, View):
-            known, page.asked = page.asked, {k: meta[k] for k in ("dialog", "picker") if k in meta}
+            known, page.asked = page.asked, {k: meta[k] for k in ("dialog", "picker", "passkey") if k in meta}
             if job.wait is None:
                 for view in job.page.viewers.values():
                     view.eager()

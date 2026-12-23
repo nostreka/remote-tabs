@@ -25,6 +25,8 @@ export let interactive = !embedded
 // Whether everything between here and Firefox can carry files.
 export let receives = false
 export const updates = new EventTarget()
+// Tells an application that can sign in on this device what the page asks for.
+export let signIn = null
 export let picked
 
 // An embedded document belongs to a single grant. The application replaces
@@ -40,6 +42,7 @@ function channel() {
       const port = event.ports[0]
       interactive = event.data.interactive === true
       receives = event.data.uploads === true
+      if (event.data.signIn) signIn = asked => port.postMessage({ type: 'signIn', ...asked })
       document.body.toggleAttribute('data-watch', !interactive)
       for (const el of document.querySelectorAll('nav, #view, #find, #pages')) el.inert = !interactive
       if (interactive && event.data.describe) port.postMessage({ type: 'pickerReady' })
