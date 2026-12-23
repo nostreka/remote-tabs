@@ -230,6 +230,9 @@ class Gecko:
                     if len(local) == 2:
                         child["endX"], child["endY"] = local[1]
                     result = dispatch(child, depth + 1)
+                # An untouched frame says nothing about the page around it.
+                if result.pop("draft", None):
+                    result["draft"] = "frame"
                 for key in ("focus", "hit", "rich"):
                     if (item := result.get(key)) and item.get("box"):
                         item["box"] = translate(frame, item["box"])

@@ -97,6 +97,30 @@ class Interaction(unittest.TestCase):
         self.assertEqual(choose(second)["refused"], "moved")
         self.assertEqual(self.browser.content("return this.events"), ["input", "change"] * 2)
 
+    def test_edits(self):
+        """An unsaved field, choice or rich text must be reported until the page sends it, or an idle page would close over a draft."""
+        self.browser.content("""
+            document.body.innerHTML = '<form><input><button>Send</button></form>' +
+              '<input type="checkbox"><div contenteditable="true" style="height:40px"></div>'
+            document.querySelector('form').addEventListener('submit', event => event.preventDefault())
+        """)
+
+        def press(selector):
+            x, v = self.coords(selector)
+            target = self.send("hover", x=x, v=v)["hit"]["id"]
+            return self.send("point", x=x, v=v, id=target)
+
+        field = press("form input")
+        self.assertFalse(field["draft"])
+        edit = dict(id=field["focus"]["id"], value="Jan", start=3, end=3)
+        self.assertTrue(self.send("edit", **edit)["draft"])
+        self.assertFalse(press("form button")["draft"])
+        target = press("[contenteditable]")["rich"]["id"]
+        self.assertTrue(self.send("insert", id=target, text="Draft")["draft"])
+        self.browser.content("document.querySelector('[contenteditable]').textContent = ''")
+        self.assertFalse(self.tab.gecko.content({"op": "edits"})["draft"])
+        self.assertTrue(press("[type=checkbox]")["draft"])
+
     def test_hover_replaces_target(self):
         """A pointer move revealing B must never turn a click intended for A into a click on B."""
         self.assertEqual(self.click("#initial")["refused"], "moved")

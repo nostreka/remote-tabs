@@ -9,6 +9,7 @@ choice or acknowledged outcome. Uncertain input is reported, never replayed.
 import collections
 import contextlib
 import hashlib
+import json
 import os
 import select
 import signal
@@ -24,14 +25,19 @@ from urllib.parse import urlsplit
 from .browser import LOAD_POLL, BrowserError
 from .gecko import Gecko
 from .home import IDLE_SECONDS, SCOPES, Client, Home, Page, locale, open_tab
+from .home import select as select_tab
 from .protocol import address, command, packet
 from .tab import Tab
 
 PROTOCOL = 1
 MAX_QUEUE = 32
 LEDGER = 16384
-# A page nobody used for this long closes by itself.
+# A page nobody used for this long closes by itself, unless the owner controls
+# it or it holds edits.
 UNUSED_SECONDS = 4 * 60 * 60
+# The owner can open the address of a lost page again for this long.
+LOST_SECONDS = 30 * 24 * 60 * 60
+LOST_TABS = 100
 # Control replies never wait for pixels. Large frames wait while this many
 # bytes are still on their way to the broker.
 SMALL = 64 * 1024
@@ -93,6 +99,18 @@ def reads(q):
     )
 
 
+def load_addresses(path):
+    # Every tab listed here belonged to an earlier worker, so its page is gone.
+    try:
+        saved = json.loads(path.read_text())
+        since = time.time() - LOST_SECONDS
+        return {
+            tab: item for tab, item in saved.items() if item["at"] > since and address(item["url"])
+        }
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {}
+
+
 def origin(url):
     parts = urlsplit(url or "")
     if not parts.scheme or not parts.hostname:
@@ -140,6 +158,21 @@ class SharedPage(Page):
         # Firefox keeps painting this tab while another one is selected.
         self.awake = False
         self.visited = 0
+        self.document = None
+        self.draft = None
+        # At the limit Firefox gets one question about edits: None, "asked", "answered".
+        self.recheck = None
+        # The lost tab whose address this one opened again.
+        self.replaces = None
+
+    def note_edits(self, meta):
+        # The main document says whether it holds edits after every input. Edits
+        # inside a frame count until the main document is replaced.
+        if "refused" not in meta and meta.get("rev", self.document) != self.document:
+            self.document, self.draft = meta["rev"], None
+        draft = meta.pop("draft", None)
+        if self.draft != "frame" and draft is not None:
+            self.draft = draft
 
     def list_downloads(self, browser, generation):
         items = browser.chrome(
@@ -253,6 +286,10 @@ class Service(Home):
         self.waiting = []
         self.painted = False
         self.selected = None
+        # Addresses of live and lost tabs. Firefox keeps the same ones in its
+        # history beside this file. They never enter the catalog.
+        self.address_file = state / "tabs"
+        self.addresses = load_addresses(self.address_file)
         super().__init__(state, browser, Broker)
         threading.Thread(target=self.listen, daemon=True).start()
         threading.Thread(target=self.gecko_loop, daemon=True).start()
@@ -284,7 +321,37 @@ class Service(Home):
             self.revision += 1
 
     def catalog(self):
-        return {"revision": self.revision, "tabs": [dict(r) for r in self.records.values()]}
+        now = time.monotonic()
+        return {
+            "revision": self.revision,
+            "tabs": [
+                dict(r, idle=round(now - self.pages[tab].touched)) for tab, r in self.records.items()
+            ],
+        }
+
+    def remember(self, tab, url=None):
+        # Keep what it takes to open this tab again after it expires.
+        record = self.records[tab]
+        url = url or self.addresses.get(tab, {}).get("url")
+        if not url:
+            return
+        item = {k: record[k] for k in ("peer", "environment", "thread", "partition", "private")}
+        item.update(url=url, held=record["controller"] == "owner")
+        if item.items() <= self.addresses.get(tab, {}).items():
+            return
+        self.addresses[tab] = dict(item, at=time.time())
+        self.store_addresses()
+
+    def store_addresses(self):
+        lost = self.addresses.keys() - self.records.keys()
+        for tab in sorted(lost, key=lambda t: self.addresses[t]["at"])[:-LOST_TABS]:
+            del self.addresses[tab]
+        tmp = self.address_file.with_suffix(".tmp")
+        # A full disk must not stop the page itself.
+        with contextlib.suppress(OSError):
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+                json.dump(self.addresses, f)
+            tmp.replace(self.address_file)
 
     def enter(self, rid, q, op, tab=None):
         # Record the operation before it can act. A repeated reference returns
@@ -347,9 +414,11 @@ class Service(Home):
         if job.cancelled:
             return job.cancelled
         if job.kind == "open":
-            bound = self.runs.get(binding(job.who))
+            bound = job.who["role"] == "executor" and self.runs.get(binding(job.who))
             if job.tab not in self.records:
                 return "expired"
+            if job.who["role"] == "owner":
+                return None
             return None if bound and bound["generation"] == job.who["generation"] else "revoked"
         return self.deny(job.who, job.tab, job.control, job.generation)
 
@@ -538,43 +607,79 @@ class Service(Home):
         bound = self.runs.get(binding(who))
         if not bound or bound["generation"] != who["generation"]:
             reason = "revoked"
-        elif self.draining:
-            reason = "updating"
-        elif len(self.jobs) >= MAX_QUEUE:
-            reason = "busy"
         else:
-            reason = None
+            reason = self.full()
         if reason:
             self.settle(entry, "refused", reason)
             return {"refused": reason, "outcome": "refused"}, None
+        job = self.reserve(conn, rid, who, entry, binding(who), self.scope, url)
+        if not url:
+            self.settle(entry, "done")
+            return self.finish(job, {"empty": True}), None
+        return None, None
+
+    def full(self):
+        if self.draining:
+            return "updating"
+        return "busy" if len(self.jobs) >= MAX_QUEUE else None
+
+    def reserve(self, conn, rid, who, entry, key, scope, url, **control):
         # Reserve the tab and freeze its storage partition before navigation.
         # Without an address it stays blank until an explicit go creates it.
         tab = str(uuid.uuid4())
         entry["tab"] = tab
-        page = self.pages[tab] = SharedPage(self.scope)
-        page.key = binding(who)
-        self.records[tab] = self.touch(
-            dict(
-                tab=tab,
-                peer=who["peer"],
-                environment=who["environment"],
-                thread=who["thread"],
-                partition=self.scope,
-                controller="executor",
-                owner=None,
-                private=False,
-                generation=1,
-                state="opening" if url else "live",
-                origin=None,
-                title="",
-            )
+        page = self.pages[tab] = SharedPage(scope)
+        page.key = key
+        peer, environment, thread = key
+        record = dict(
+            tab=tab,
+            peer=peer,
+            environment=environment,
+            thread=thread,
+            partition=scope,
+            controller="executor",
+            owner=None,
+            private=False,
+            generation=1,
+            state="opening" if url else "live",
+            origin=None,
+            title="",
+            edited=False,
         )
+        self.records[tab] = self.touch(record | control)
         job = Job(conn, rid, "open", tab, who=who, entry=entry, control=True)
-        if not url:
+        if url:
+            job.q = {"op": "go", "url": url, "metadataOnly": True}
+            self.jobs.append(job)
+        return job
+
+    def op_reopen(self, conn, rid, q):
+        # Load the address of a lost page in a new tab. It keeps the thread and
+        # storage of the old one, and what the owner held stays with the owner.
+        who = caller(q)
+        if who["role"] != "owner":
+            raise ValueError()
+        lost = name(q["tab"], 64)
+        entry, duplicate = self.enter(rid, q, "reopen", lost)
+        if duplicate:
+            return duplicate, None
+        # The first reply may have been lost. Never open a second copy.
+        opened = next((t for t, page in self.pages.items() if page.replaces == lost), None)
+        if opened:
+            entry["tab"] = opened
             self.settle(entry, "done")
-            return self.finish(job, {"empty": True}), None
-        job.q = {"op": "go", "url": url, "metadataOnly": True}
-        self.jobs.append(job)
+            return self.finish(Job(conn, rid, "reply", opened, who=who, entry=entry), {}), None
+        saved = self.addresses.get(lost)
+        reason = "expired" if not saved or lost in self.records else self.full()
+        if reason:
+            self.settle(entry, "refused", reason)
+            return {"refused": reason, "outcome": "refused"}, None
+        held = dict(controller="owner", owner=who["peer"], private=saved["private"])
+        job = self.reserve(
+            conn, rid, who, entry, binding(saved), saved["partition"], saved["url"],
+            **(held if saved["held"] else {}),
+        )
+        self.pages[job.tab].replaces = lost
         return None, None
 
     def op_command(self, conn, rid, q):
@@ -672,6 +777,7 @@ class Service(Home):
             generation=record["generation"] + 1,
         )
         self.touch(record)
+        self.remember(tab)
         self.settle(entry, "done")
         return None, job
 
@@ -697,6 +803,8 @@ class Service(Home):
             return self.finish(job, {"refused": reason}), None
         job.page = self.pages[tab]
         self.forget(tab)
+        if self.addresses.pop(tab, None):
+            self.store_addresses()
         return None, job
 
     def op_settings(self, conn, rid, q):
@@ -743,6 +851,7 @@ class Service(Home):
         "run": op_run,
         "disconnect": op_disconnect,
         "open": op_open,
+        "reopen": op_reopen,
         "command": op_command,
         "control": op_control,
         "close": op_close,
@@ -783,10 +892,51 @@ class Service(Home):
                         and tab not in busy
                         and tab != self.active
                         and now - page.touched > UNUSED_SECONDS
+                        and record["controller"] != "owner"
                     ):
+                        if not page.recheck:
+                            page.recheck = "asked"
+                            self.urgent.append(Job(Nobody, None, "recheck", tab, page=page))
+                            self.guard.notify_all()
+                        if page.recheck == "asked" or record["edited"]:
+                            continue
                         self.forget(tab)
+                        if tab in self.addresses:
+                            self.addresses[tab]["at"] = time.time()
+                            self.store_addresses()
                         self.urgent.append(Job(Nobody, None, "close", tab, page=page))
                         self.guard.notify_all()
+
+    def recheck(self, job):
+        # The page may have sent its edits by itself, or an input may have ended
+        # without a clear result. Without an answer the last known state counts.
+        page = job.page
+        answer = {}
+        with self.lock:
+            if self.stopping or self.failed:
+                return
+            try:
+                if page.handle:
+                    answer = self.edits(page)
+            except BrowserError:
+                pass
+            except (ConnectionError, TimeoutError):
+                return self.firefox_stopped()
+        with self.guard:
+            self.active = None
+            record = self.records.get(job.tab)
+            # Somebody may have used the page in the meantime.
+            if record and page.recheck:
+                page.recheck = "answered"
+                page.note_edits(answer)
+                if record["edited"] != bool(page.draft):
+                    self.touch(record)["edited"] = bool(page.draft)
+
+    def edits(self, page):
+        select_tab(self.browser, page.handle, page.id, focus=False)
+        if self.browser.dialog():
+            return {}
+        return Gecko(self.browser).content({"op": "edits"})
 
     def upcoming(self):
         """The next job: a person's input first, then agents, then images nobody sees yet."""
@@ -998,8 +1148,9 @@ class Service(Home):
                     # the queue so a takeover during wake-up still fences it.
                     job = None
                 else:
-                    (self.urgent if job.kind == "close" else self.jobs).remove(job)
-                    if job.kind != "close" and (reason := self.check(job)):
+                    ours = job.kind in ("close", "recheck")
+                    (self.urgent if ours else self.jobs).remove(job)
+                    if not ours and (reason := self.check(job)):
                         self.refuse(job, reason)
                         continue
                     meta = None
@@ -1012,6 +1163,10 @@ class Service(Home):
             if meta is not None:
                 job.conn.send(meta)
                 del job, meta
+                continue
+            if job.kind == "recheck":
+                self.recheck(job)
+                idle_at = time.monotonic() + IDLE_SECONDS
                 continue
             reply = self.execute(job)
             idle_at = time.monotonic() + IDLE_SECONDS
@@ -1109,10 +1264,14 @@ class Service(Home):
                 page.paced(began, len(data))
             elif known == page.question and self.park(job, page, seen):
                 job.page.touched = time.monotonic()
+                job.page.recheck = None
                 return None
         with self.guard:
             self.active = None
             job.page.touched = time.monotonic()
+            job.page.recheck = None
+            if job.kind != "close":
+                job.page.note_edits(meta)
             record = self.records.get(job.tab)
             if record and (gone or job.kind == "open" and not page.handle):
                 self.forget(job.tab)
@@ -1124,8 +1283,15 @@ class Service(Home):
                     changes["origin"] = origin(meta["url"])
                 if isinstance(meta.get("title"), str):
                     changes["title"] = meta["title"]
+                changes["edited"] = bool(job.page.draft)
                 if any(record[k] != v for k, v in changes.items()):
                     self.touch(record).update(changes)
+                if lost := job.kind == "open" and job.page.replaces:
+                    # Only a tab that exists takes over the saved address.
+                    if saved := self.addresses.pop(lost, None):
+                        self.addresses[job.tab] = saved
+                        self.store_addresses()
+                self.remember(job.tab, meta.get("url"))
             if job.control or job.kind == "close":
                 self.settle(
                     job.entry, outcome, meta.get("refused") if outcome == "refused" else None

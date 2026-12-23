@@ -42,6 +42,30 @@ if (!this.state || this.state.doc !== document) {
   }
 }
 const store = this.state
+// Fields somebody changed since this document loaded. Firefox reports typing,
+// pasting, lists, checkboxes and rich text editors with an input event. Call
+// markEdited for a change that has none.
+if (!store.edited) {
+  store.edited = new Set()
+  const listen = (name, handle) => window.addEventListener(name, event => event.isTrusted && handle(event),
+    { capture: true, mozSystemGroup: true })
+  listen('input', event => markEdited(event.composedTarget))
+  listen('submit', ({ target }) => {
+    for (const el of store.edited) if (el.form === target || target.contains(el)) store.edited.delete(el)
+  })
+}
+function markEdited(el) {
+  store.edited.add(el)
+}
+// A sent message leaves its field empty, and a finished form often disappears.
+function hasEdits() {
+  for (const el of store.edited) {
+    if (!el.isConnected) store.edited.delete(el)
+    else if (/^(checkbox|radio|select)/.test(el.type) || (el.value ?? el.textContent).trim() || el.querySelector('img'))
+      return true
+  }
+  return false
+}
 // Scoped to a single worker dispatch. The same document can be handed back
 // while the editor is still focused, or viewed from a different device.
 let privateInput = false
@@ -688,7 +712,8 @@ function run(q) {
   if (q.op === 'state') return status()
   if (q.op === 'verify') return { ...status(), moved: movedTargets() }
   if (q.op === 'map') return map(q)
-  return interact(q)
+  if (q.op === 'edits') return { rev: revision(), draft: hasEdits() }
+  return interact(q).then(result => ({ ...result, draft: hasEdits() }))
 }
 this.remoteTabs = run
 this.remoteFrame = remoteFrame

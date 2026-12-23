@@ -112,10 +112,18 @@ class Scripted(Service):
         if "wait" in q:
             return {"rev": 1, "unchanged": True}, b""
         meta = {"rev": 1, "url": "https://example.org/page?q=1#x", "title": "Fixture"}
+        if q.get("op") == "key":
+            meta["draft"] = True
         return meta, b"" if q.get("metadataOnly") else b"pixels"
 
     def destroy(self, page):
         self.calls.append("closed")
+
+    def edits(self, page):
+        self.calls.append("recheck")
+        if error := self.fail.pop(page.handle, None):
+            raise error
+        return {"rev": 1, "draft": False}
 
     def terminate(self):
         self.terminated.set()
@@ -591,6 +599,55 @@ class ServiceTest(unittest.TestCase):
             self.assertEqual([t["tab"] for t in peer.call("catalog")["catalog"]["tabs"]], [used])
             self.assertEqual(self.service.calls.count("closed"), 1)
             self.assertEqual(peer.wait(self.act(peer, agent, forgotten, 1))["refused"], "expired")
+
+    def test_held_tabs_stay(self):
+        """A page the owner holds or somebody edits must outlive the idle rule, and the owner must get a lost address back once, never the agent."""
+        self.stop(self.service)
+        with patch.object(service, "UNUSED_SECONDS", 0.6):
+            self.start()
+            peer = self.peer()
+            peer.hello()
+            agent = self.agent(peer)
+            owner = {"role": "owner", "peer": "phone"}
+            read, held, private, hung, sent = (self.open(peer, agent) for _ in range(5))
+            peer.call("control", tab=held, controller="owner", **{"as": owner})
+            peer.call("control", tab=private, controller="owner", private=True, **{"as": owner})
+            # Firefox gives no answer about the first edited page. The second sent its edits.
+            self.service.fail[self.service.pages[hung].handle] = BrowserError("script timeout")
+            for tab in (hung, sent):
+                edited = peer.wait(self.act(peer, agent, tab, 1, KEY))
+                self.assertTrue(edited["record"]["edited"])
+            time.sleep(1.5)
+            tabs = {t["tab"]: t for t in peer.call("catalog")["catalog"]["tabs"]}
+            self.assertEqual(set(tabs), {held, private, hung})
+            self.assertEqual(self.service.calls.count("recheck"), 3)
+            self.assertGreaterEqual(tabs[held]["idle"], 1)
+            self.assertNotIn("/page", json.dumps(tabs))
+
+            again = dict(tab=read, **{"as": owner})
+            self.assertEqual(peer.call("reopen", tab=read, **{"as": agent})["refused"], "request")
+            opened = peer.call("reopen", **again)["record"]
+            self.assertEqual((opened["thread"], opened["controller"]), ("t1", "executor"))
+            self.assertEqual(peer.call("reopen", **again)["record"]["tab"], opened["tab"])
+
+        # A restart loses every page. A private one comes back private.
+        path = self.state / "tabs"
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.stop(self.service)
+        self.service.shutdown()
+        self.service.server_close()
+        self.start()
+        peer = self.peer()
+        peer.hello()
+        agent = self.agent(peer)
+        back = peer.call("reopen", tab=private, **{"as": owner})["record"]
+        self.assertEqual((back["private"], back["owner"]), (True, "phone"))
+        self.assertNotEqual(back["tab"], private)
+        inspect = {"op": "inspect"}
+        self.assertEqual(peer.wait(self.act(peer, agent, back["tab"], None, inspect))["refused"], "private")
+        peer.call("close", tab=back["tab"], **{"as": owner})
+        for tab in (private, back["tab"]):
+            self.assertEqual(peer.call("reopen", tab=tab, **{"as": owner})["refused"], "expired")
 
     def test_settings(self):
         """A stale profile edit must not overwrite a newer choice, and open tabs keep their storage partition."""
