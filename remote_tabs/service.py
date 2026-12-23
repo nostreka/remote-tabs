@@ -116,11 +116,20 @@ def load_addresses(path):
     try:
         saved = json.loads(path.read_text())
         since = time.time() - LOST_SECONDS
-        return {
-            tab: item for tab, item in saved.items() if item["at"] > since and address(item["url"])
-        }
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        entries = saved.items()
+    except (OSError, ValueError, AttributeError):
         return {}
+    kept = {}
+    for tab, item in entries:
+        # One unusable entry must not cost the others.
+        with contextlib.suppress(ValueError, TypeError, KeyError):
+            if item["at"] > since and address(item["url"]):
+                kept[tab] = item
+    return kept
+
+
+def holding(record):
+    return {k: record[k] for k in ("controller", "owner", "private")}
 
 
 def origin(url):
@@ -183,6 +192,8 @@ class SharedPage(Page):
         self.news = False
         # A tab that opens before this moment came from a middle click.
         self.behind = 0
+        # Who held the page before, and until when in milliseconds.
+        self.holders = collections.deque(maxlen=16)
 
     def note_edits(self, meta):
         # The main document says whether it holds edits after every input. Edits
@@ -368,7 +379,8 @@ class Service(Home):
         # Keep what it takes to open this tab again after it expires.
         record = self.records[tab]
         url = url or self.addresses.get(tab, {}).get("url")
-        if not url:
+        # A window without an address has nothing to open again.
+        if not url or url == "about:blank":
             return
         item = {k: record[k] for k in ("peer", "environment", "thread", "partition", "private")}
         item.update(url=url, held=record["controller"] == "owner")
@@ -852,7 +864,10 @@ class Service(Home):
             return self.finish(job, {"refused": reason}), None
         owner = controller == "owner"
         # Also exclude downloads that started under private control but finish later.
-        self.pages[tab].download_since = time.time_ns() // 1_000_000
+        now = time.time_ns() // 1_000_000
+        self.pages[tab].download_since = now
+        # A tab that the page opened earlier may not be listed yet.
+        self.pages[tab].holders.append((now, holding(record)))
         record.update(
             controller=controller,
             owner=who["peer"] if owner else None,
@@ -1235,52 +1250,73 @@ class Service(Home):
         news = self.browser.window("return w.remoteTabWindows.take()")
         with self.guard:
             known = {page.id: tab for tab, page in self.pages.items() if page.handle}
+        for item in news["opened"]:
+            try:
+                self.take_in(item, known)
+            except BrowserError:
+                # It can close itself at any moment. The others still count.
+                with self.guard:
+                    tab = known.pop(item["id"], None)
+                    self.loading.pop(tab, None)
+                    self.forget(tab)
+                self.browser.layouts.pop(item["id"], None)
+                self.discard(item)
         for gone in news["closed"]:
             if tab := known.get(gone):
                 self.closed_itself(tab)
-        for item in news["opened"]:
-            opener = self.pages.get(known.get(item["opener"]))
-            front = bool(opener) and time.monotonic() > opener.behind
-            with self.guard:
-                base = self.records.get(known.get(item["opener"]))
-                if base:
-                    # It belongs to the same thread and holder and uses the same storage.
-                    who = {k: base[k] for k in ("peer", "environment", "thread")}
-                    who.update(role="executor", generation=0)
-                    job = self.reserve(
-                        Nobody(), None, who, {}, opener.key, opener.scope, None,
-                        state="opening", opener=base["tab"], front=front,
-                        **{k: base[k] for k in ("controller", "owner", "private")},
-                    )
-                    page = job.page = job.view = self.pages[job.tab]
-                    page.handle, page.id = item["handle"], item["id"]
+
+    def discard(self, item):
+        with contextlib.suppress(BrowserError):
             select_tab(self.browser, item["handle"], item["id"])
-            if not base:
-                self.browser.driver("WebDriver:CloseWindow")
-                select_tab(self.browser, self.start)
-                self.shown(None)
-                continue
-            self.shown(page)
-            page.tab = Tab(self.browser, self.encoder)
-            page.tab.thread = True
-            page.tab.navigation = job.q = {"op": "go", "url": "", "metadataOnly": True}
-            layout = replace(self.browser.layouts.get(opener.id, Layout()), shape=0, measured=0)
-            self.browser.layouts[page.id] = layout
-            page.tab.load = self.browser.follow()
-            self.browser.resize(*layout.size)
-            with self.guard:
-                self.loading[job.tab] = job
-            self.tell(opener, base["tab"])
-            if not front:
-                select_tab(self.browser, opener.handle, opener.id)
-                self.shown(opener)
+            self.browser.driver("WebDriver:CloseWindow")
+        select_tab(self.browser, self.start)
+        self.shown(None)
+
+    def take_in(self, item, known):
+        with self.guard:
+            base = self.records.get(known.get(item["opener"]))
+            if base:
+                # It belongs to the same thread and uses the same storage. Whoever
+                # held the page when it opened the tab holds this one, too.
+                opener = self.pages[base["tab"]]
+                held = next((h for until, h in opener.holders if item["at"] <= until), holding(base))
+                front = time.monotonic() > opener.behind
+                who = {k: base[k] for k in ("peer", "environment", "thread")}
+                who.update(role="executor", generation=0)
+                job = self.reserve(
+                    Nobody(), None, who, {}, opener.key, opener.scope, None,
+                    state="opening", opener=base["tab"], front=front, **held,
+                )
+                page = job.page = job.view = self.pages[job.tab]
+                page.handle, page.id = item["handle"], item["id"]
+                known[page.id] = job.tab
+        if not base:
+            return self.discard(item)
+        select_tab(self.browser, page.handle, page.id)
+        self.shown(page)
+        page.tab = Tab(self.browser, self.encoder)
+        page.tab.thread = True
+        page.tab.navigation = job.q = {"op": "go", "url": "", "metadataOnly": True}
+        layout = replace(self.browser.layouts.get(opener.id, Layout()), shape=0, measured=0)
+        self.browser.layouts[page.id] = layout
+        page.tab.load = self.browser.follow()
+        self.browser.resize(*layout.size)
+        with self.guard:
+            self.loading[job.tab] = job
+        self.tell(opener, base["tab"])
+        if not front:
+            select_tab(self.browser, opener.handle, opener.id)
+            self.shown(opener)
 
     def closed_itself(self, tab):
         with self.guard:
             record, page = self.records.get(tab), self.pages.get(tab)
             if not record:
                 return
-            self.loading.pop(tab, None)
+            if job := self.loading.pop(tab, None):
+                # A navigation was under way. Nobody can tell how far it came.
+                self.settle(job.entry, "unknown")
+                job.conn.send(self.finish(job, {"refused": "expired"}))
             self.dismiss(tab)
             self.purge()
         self.browser.layouts.pop(page.id, None)
@@ -1751,6 +1787,8 @@ class Service(Home):
             if meta.get("reset") and job.who["role"] == "owner":
                 # This host answers a waiting sync when the page changes.
                 meta["push"] = True
+                # An older worker would take a middle click for a plain one.
+                meta["windows"] = True
             meta["ms"] = round((time.monotonic() - job.started) * 1000, 1)
             meta = self.finish(job, meta)
             if self.failed:

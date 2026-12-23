@@ -76,6 +76,7 @@ let lastWheel = null,
   clearNotice
 // A host that reports changes itself needs no polling.
 let push = false,
+  windows = false,
   listening = 0,
   hovered = null
 
@@ -534,6 +535,7 @@ async function perform(q, foreground, draft) {
       queue.length = 0
       loading = scrolling = false
       push = r.push === true
+      windows = r.windows === true
       needFrame = 0
       idle = 0
       editor.close()
@@ -862,7 +864,7 @@ view.addEventListener('pointerleave', () => {
 // A middle click, or a click with the shortcut key of this computer, opens a
 // link in another tab. Only the service has one.
 const mac = /Mac/.test(navigator.platform)
-const elsewhere = e => embedded && (e.button === 1 || (e.button === 0 && (mac ? e.metaKey : e.ctrlKey)))
+const elsewhere = e => windows && (e.button === 1 || (e.button === 0 && (mac ? e.metaKey : e.ctrlKey)))
 view.addEventListener('pointerdown', e => {
   if (elsewhere(e) && canPoint() && e.pointerType !== 'touch' && e.target !== editor.el) {
     activity()

@@ -27,7 +27,7 @@ w.gBrowser.tabContainer.addEventListener('TabOpen', ({ target }) => {
   try {
     browser.browsingContext.timezoneOverride = opener.browsingContext.timezoneOverride
   } catch {}
-  opened.push({ browser, opener: opener.browserId })
+  opened.push({ browser, opener: opener.browserId, at: Date.now() })
   news(true)
   w.remoteTabChanged(opener)
 })
@@ -49,8 +49,8 @@ w.remoteTabWindows = {
       opened: opened
         .splice(0)
         .filter(({ browser }) => browser.isConnected)
-        .map(({ browser, opener }) => ({
-          id: browser.browserId, opener, handle: NavigableManager.getIdForBrowser(browser),
+        .map(({ browser, opener, at }) => ({
+          id: browser.browserId, opener, at, handle: NavigableManager.getIdForBrowser(browser),
         })),
     }
   },

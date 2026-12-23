@@ -1047,7 +1047,24 @@ class HomeTest(unittest.TestCase):
             while not (blocked := command(owner, tab, op="attach").get("blocked")) and time.monotonic() < deadline:
                 time.sleep(0.05)
             self.assertEqual((blocked, len(tabs())), (1, 2))
-            appears(command(owner, tab, 2, op="popups"), {tab, behind})
+            allowed = appears(command(owner, tab, 2, op="popups"), {tab, behind})
+
+            # The page opens two windows, one from the other, and is handed back at once.
+            known = {tab, behind, allowed}
+            with home.lock:
+                home.browser.window("Services.prefs.setBoolPref('dom.disable_open_during_load', false)")
+                select(home.browser, first.handle, first.id)
+                home.browser.content(
+                    "window.wrappedJSObject.eval('window.open(`about:blank`).eval(`window.open(\"about:blank\")`)')"
+                )
+                back = self.send("control", tab=tab, controller="executor", generation=2, **{"as": owner})
+                time.sleep(0.2)
+            self.assertFalse(self.receive(back)["record"]["private"])
+            while len(new := tabs().keys() - known) < 2 and time.monotonic() < deadline + 10:
+                time.sleep(0.05)
+            self.assertEqual([tabs()[t]["private"] for t in new], [True, True])
+            with home.guard:
+                self.assertNotIn("about:blank", [item["url"] for item in home.addresses.values()])
 
     def test_sign_in_fields(self):
         """Only the private holder may read and fill the sign-in fields, and the page must get real input and one submission."""
