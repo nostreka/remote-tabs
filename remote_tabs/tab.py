@@ -474,6 +474,7 @@ class Tab:
                     self.state[k] == s[k]
                     for k in ("paint", "loads", "drawn", "height", "locked", "y", "url", "title", "loading")
                 )
+                and not (s["framed"] and self.gecko.frames_changed())
             ):
                 return dict(unchanged=True, rev=self.rev), b""
             return self.viewport(q)

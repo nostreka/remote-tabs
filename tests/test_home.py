@@ -241,6 +241,30 @@ class Site(BaseHTTPRequestHandler):
               <input autocomplete=one-time-code aria-label="Frame code">
               <input autocomplete=cc-number aria-label="Frame card">
               <div><p>Heading</p><p style="height:300px">Scroll</p></div>""")
+        if self.path.startswith("/drawing"):
+            # Draws only when told to: by a message, a click, or all the time.
+            return self.wfile.write(b"""<!doctype html><title>Drawing</title>
+              <style>body{margin:0} canvas,iframe{display:block;border:0;width:300px;height:200px}</style>
+              <canvas role=button tabindex=0 width=600 height=400></canvas>
+              <script>
+                const canvas = document.querySelector('canvas'), g = canvas.getContext('2d')
+                var n = 0
+                var draw = () => {
+                  g.fillStyle = ['#c33', '#3c3', '#33c'][n++ % 3]
+                  g.fillRect(0, 0, 600, 400)
+                }
+                draw()
+                onmessage = () => draw()
+                var tell = () => frames[0].postMessage('draw', '*')
+                canvas.onclick = () => setTimeout(draw, 400)
+                const inner = new URLSearchParams(location.search).get('frame')
+                if (inner) {
+                  const frame = document.createElement('iframe')
+                  frame.src = inner
+                  document.body.append(frame)
+                }
+                if (location.search === '?run') setInterval(draw, 16)
+              </script>""")
         self.wfile.write(b"""<!doctype html><title>Fixture</title>
           <p id="result"></p><input aria-label="Draft"><button>Increment</button>
           <div style="height:1800px"></div>
@@ -1952,6 +1976,73 @@ class HomeTest(unittest.TestCase):
             phone = dict(role="owner", peer="phone")
             call("control", tab=tab, controller="owner", private=True, **{"as": phone})
             self.assertIn(self.receive(last)["refused"], ("private", "controller"))
+
+    def test_drawing(self):
+        """A viewer must see at once what a page only draws on a canvas, also in a frame from another site, and a still canvas must cost no picture."""
+        captures = []
+        capture = gecko.Gecko.capture
+
+        def counted(*args, **params):
+            captures.append(time.monotonic())
+            return capture(*args, **params)
+
+        self.enterContext(patch.object(gecko.Gecko, "capture", counted))
+        self.enterContext(patch.object(gecko, "address", self.only_fixture))
+        owner = dict(role="owner", peer="desktop")
+        top, other = self.site("app.one.test") + "drawing", self.site("www.two.test") + "drawing"
+        with self.broker() as (home, call, agent, command):
+            for place, url in (("page", top), ("same site", top + "?frame=/drawing"), ("other site", top + "?frame=" + other)):
+                with self.subTest(place):
+                    tab = call("open", url=url, **{"as": agent("host", place)})["tab"]
+                    call("control", tab=tab, controller="owner", **{"as": owner})
+                    view = command(owner, tab, op="attach")
+                    page = home.pages[tab]
+
+                    def ask(wait=8000):
+                        sync = dict(op="sync", rev=view["rev"], y=0, frame=view["frame"], chain=True, wait=wait)
+                        return self.send("command", tab=tab, command=sync, **{"as": owner})
+
+                    def settle():
+                        time.sleep(0.3)
+                        while not (reply := self.receive(ask(0))).get("unchanged"):
+                            view.update(reply)
+
+                    settle()
+                    waiting = ask()
+                    before = len(captures)
+                    time.sleep(1.5)
+                    self.assertEqual(len(captures), before)
+                    delays = []
+                    for i in range(3):
+                        time.sleep(0.2 * i)
+                        with home.lock:
+                            select(home.browser, page.handle, page.id, focus=False)
+                            home.browser.content(f"window.wrappedJSObject.{'draw' if place == 'page' else 'tell'}()")
+                        start = time.monotonic()
+                        reply = self.receive(waiting)
+                        delays.append(time.monotonic() - start)
+                        self.assertTrue(reply["patches"])
+                        view.update(reply)
+                        settle()
+                        waiting = ask()
+                    # The look once a second would take half a second on average.
+                    self.assertLess(sorted(delays)[1], 0.25, delays)
+
+                    # The page draws a moment after the click. Its reply cannot show that.
+                    generation = home.records[tab]["generation"]
+                    x, v = 40, 40 if place == "page" else 240
+                    target = next(b[0] for b in view["boxes"] if b[1] <= x < b[1] + b[3] and b[2] <= v < b[2] + b[4])
+                    clicked = command(
+                        owner, tab, generation, op="point", frame=view["frame"], rev=view["rev"], id=target, x=x, v=v, y=0
+                    )
+                    self.assertNotIn("refused", clicked)
+                    start = time.monotonic()
+                    view.update(clicked)
+                    shown = self.receive(waiting)
+                    if not shown.get("patches"):
+                        shown = self.receive(ask())
+                    self.assertTrue(shown.get("patches"))
+                    self.assertLess(time.monotonic() - start, 0.75)
 
     def test_service(self):
         """One broker must drive real tabs: containers per host and thread, agent input, owner takeover with pixels and close."""

@@ -66,6 +66,8 @@ class Gecko:
         self.routes = {}
         self.points = {}
         self.pointer = None
+        # What frames from other sites had painted before the last capture.
+        self.framed = 0
 
     def run(self, op, **params):
         args = dict(op=op, **params)
@@ -347,7 +349,7 @@ class Gecko:
         shared.used = True
         width, screen, density = self.b.layout.size
         height = height or screen
-        self.b.chrome(
+        self.framed = self.b.chrome(
             SNAPSHOT,
             rev,
             str(shared.path),
@@ -358,6 +360,9 @@ class Gecko:
             viewport,
             shared.size,
         )
+
+    def frames_changed(self):
+        return self.b.chrome("return w.remoteTabFrames(tab)") != self.framed
 
     def captured(self, height=None):
         result = self.b.chrome("this.capturing.then(arguments[0])", async_=True)
