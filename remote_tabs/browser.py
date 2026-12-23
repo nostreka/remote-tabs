@@ -19,6 +19,10 @@ from .protocol import DPR, HEIGHT, MAX_HEIGHT, MAX_PIXELS, WIDTH, fitted
 HERE = Path(__file__).parent
 LOAD_SECONDS = 20
 LOAD_POLL = 0.025
+# Firefox writes new containers and site data while it quits, which takes long
+# on a busy machine. It gives up on its own shutdown steps after a minute too.
+# The Browser supervisor and its service manager have to wait longer than this.
+QUIT_SECONDS = 60
 # How far a page may be widened to fit all of it in a narrow view, and the
 # overflow that is not worth it.
 WIDE = 1280
@@ -476,11 +480,13 @@ def firefox(binary="firefox", *, state=None, downloads=False):
                     finally:
                         if state is not None and process.poll() is None:
                             # Let Gecko flush container definitions and persistent site data.
-                            with contextlib.suppress(
-                                BrowserError, OSError, subprocess.TimeoutExpired
-                            ):
+                            # A late answer only means that it is still busy.
+                            deadline = time.monotonic() + QUIT_SECONDS
+                            with contextlib.suppress(BrowserError, OSError):
+                                sock.settimeout(QUIT_SECONDS)
                                 browser.driver("Marionette:Quit", flags=["eForceQuit"])
-                                process.wait(timeout=8)
+                            with contextlib.suppress(subprocess.TimeoutExpired):
+                                process.wait(timeout=max(0, deadline - time.monotonic()))
         finally:
             if process.poll() is None:
                 process.terminate()
