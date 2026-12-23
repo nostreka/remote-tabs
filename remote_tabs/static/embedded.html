@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="pl">
+<html lang="en">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -10,16 +10,16 @@
   </head>
   <body>
     <main>
-      <nav aria-label="Zdalna przeglądarka">
+      <nav>
         <img class="mark" src="./tabs.svg" width="28" height="28" alt="Remote Tabs" />
         <div id="history">
-          <button id="back" title="Wstecz" aria-label="Wstecz" disabled>
+          <button id="back" disabled>
             <svg viewBox="0 0 24 24"><path d="M19 12H5m7-7-7 7 7 7" /></svg>
           </button>
-          <button id="forward" title="Dalej" aria-label="Dalej" disabled>
+          <button id="forward" disabled>
             <svg viewBox="0 0 24 24"><path d="M5 12h14m-7-7 7 7-7 7" /></svg>
           </button>
-          <button id="reload" title="Odśwież" aria-label="Odśwież" disabled>
+          <button id="reload" disabled>
             <svg viewBox="0 0 24 24"><path d="M20 5v6h-6m6-1a8 8 0 1 0-.8 6" /></svg>
           </button>
         </div>
@@ -29,51 +29,32 @@
             <ellipse cx="12" cy="12" rx="4" ry="9" />
             <path d="M3 12h18" />
           </svg>
-          <input
-            id="url"
-            aria-label="Adres strony HTTPS"
-            placeholder="Wpisz adres strony"
-            spellcheck="false"
-            autocapitalize="off"
-            autocomplete="off"
-          />
-          <button id="open" type="button" title="Otwórz" aria-label="Otwórz">
+          <input id="url" spellcheck="false" autocapitalize="off" autocomplete="off" />
+          <button id="open" type="button">
             <svg viewBox="0 0 24 24"><path d="M5 12h14m-7-7 7 7-7 7" /></svg>
           </button>
         </div>
-        <button
-          id="lookup"
-          aria-label="Znajdź na stronie"
-          aria-expanded="false"
-          aria-controls="find"
-          title="Znajdź na stronie (⌘F lub Ctrl+F)"
-          disabled
-        >
+        <button id="lookup" aria-expanded="false" aria-controls="find" disabled>
           <svg viewBox="0 0 24 24">
             <circle cx="10.5" cy="10.5" r="6.5" />
             <path d="m16 16 5 5" />
           </svg>
         </button>
-        <button
-          id="fit"
-          title="Agent ustawił inny rozmiar strony. Dopasuj ją do okna"
-          aria-label="Dopasuj do okna"
-          hidden
-        >
+        <button id="fit" hidden>
           <svg viewBox="0 0 24 24"><path d="M9 4H4v5m11-5h5v5M9 20H4v-5m11 5h5v-5" /></svg>
         </button>
-        <div id="shortcuts" aria-label="Skróty">
+        <div id="shortcuts">
           <button id="wiki">Wikipedia</button>
           <button id="onet">Onet</button>
           <button id="mdn">MDN</button>
-          <button id="sample" title="Strona testowa z listą i polem tekstowym">Próba</button>
+          <button id="sample"></button>
         </div>
-        <label id="lag" title="Dodaj po 60 ms w obie strony">
+        <label id="lag">
           <input type="checkbox" id="delay" /><span aria-hidden="true"></span>+120 ms
         </label>
       </nav>
       <section id="stage">
-        <div id="view" role="application" aria-label="Zdalna karta Firefoksa" tabindex="0">
+        <div id="view" role="application" tabindex="0">
           <div id="paper">
             <div id="buffer">
               <div id="strips"></div>
@@ -86,55 +67,47 @@
             <div id="pins"></div>
             <svg id="range" aria-hidden="true"><path id="drag" /></svg>
             <div id="hint" hidden></div>
-            <section id="projection" aria-label="Treść zdalnej karty" hidden></section>
+            <section id="projection" hidden></section>
           </div>
         </div>
-        <section id="find" aria-label="Wyszukiwanie w treści strony" hidden>
-          <input
-            id="query"
-            aria-label="Znajdź w treści"
-            placeholder="Znajdź w treści"
-            maxlength="256"
-            autocomplete="off"
-            spellcheck="false"
-          />
+        <section id="find" hidden>
+          <input id="query" maxlength="256" autocomplete="off" spellcheck="false" />
           <output id="count" for="query"></output>
-          <button id="prev" title="Poprzedni (Shift+Enter)" aria-label="Poprzedni wynik" disabled>
+          <button id="prev" disabled>
             <svg viewBox="0 0 24 24"><path d="m6 15 6-6 6 6" /></svg>
           </button>
-          <button id="next" title="Następny (Enter)" aria-label="Następny wynik" disabled>
+          <button id="next" disabled>
             <svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></svg>
           </button>
-          <button id="dismiss" title="Zamknij (Esc)" aria-label="Zamknij wyszukiwanie">
+          <button id="dismiss">
             <svg viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6" /></svg>
           </button>
         </section>
         <section id="question" role="alertdialog" aria-labelledby="asker" aria-describedby="asked" hidden>
           <strong id="asker"></strong>
           <p id="asked"></p>
-          <input id="answer" aria-label="Odpowiedź" maxlength="4000" autocomplete="off" />
+          <input id="answer" maxlength="4000" autocomplete="off" />
           <div id="replies">
-            <button id="decline">Anuluj</button>
+            <button id="decline"></button>
             <button id="accept">OK</button>
           </div>
-          <p id="waits">Odpowiada ten, kto steruje kartą.</p>
+          <p id="waits"></p>
         </section>
         <section id="blocked" role="status" hidden>
-          <p>Strona chciała sama otworzyć nowe okno.</p>
-          <button id="ignore">Ukryj</button>
-          <button id="allow">Otwórz</button>
+          <p></p>
+          <button id="ignore"></button>
+          <button id="allow"></button>
         </section>
-        <section id="upload" aria-label="Pliki dla strony" hidden>
+        <section id="upload" hidden>
           <p id="uploading" role="status"></p>
-          <progress id="sent" aria-label="Postęp przesyłania"></progress>
+          <progress id="sent"></progress>
           <span id="amount"></span>
-          <button id="forget">Anuluj</button>
-          <button id="choose">Wybierz pliki</button>
+          <button id="forget"></button>
+          <button id="choose"></button>
           <input id="files" type="file" hidden />
         </section>
         <div id="splash">
-          <span id="message">Łączę z Firefoksem…</span
-          ><button id="retry" hidden>Spróbuj ponownie</button>
+          <span id="message"></span><button id="retry" hidden></button>
         </div>
         <div id="progress" hidden></div>
         <div id="scrollbar" hidden></div>
@@ -142,13 +115,13 @@
       <footer>
         <div id="connection"><i></i><span id="engine">Firefox</span></div>
         <span id="status" role="status"></span>
-        <span id="privacy">Sesja testowa · bez logowania i danych prywatnych</span>
-        <span id="meter" title="Czas odpowiedzi i rozmiar ostatniej aktualizacji obrazu"></span>
+        <span id="privacy"></span>
+        <span id="meter"></span>
         <div id="pages" hidden>
-          <button id="up" aria-label="Przewiń w górę" title="Przewiń w górę">
+          <button id="up">
             <svg viewBox="0 0 24 24"><path d="m6 15 6-6 6 6" /></svg>
           </button>
-          <button id="down" aria-label="Przewiń w dół" title="Przewiń w dół">
+          <button id="down">
             <svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></svg>
           </button>
         </div>

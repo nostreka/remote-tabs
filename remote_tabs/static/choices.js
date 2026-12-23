@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+import { t } from './lang.js'
 import { view } from './surface.js'
 
 const GAP = 4,
@@ -28,7 +29,7 @@ export class Choices {
     box.tabIndex = -1
     box.className = 'list' + (list.run ? ' menu' : '')
     box.setAttribute('role', list.run ? 'menu' : 'listbox')
-    box.setAttribute('aria-label', list.name || 'Lista')
+    box.setAttribute('aria-label', list.name || t('List', 'Lista'))
     this.options = []
     for (const { label, options } of list.groups) {
       let parent = box

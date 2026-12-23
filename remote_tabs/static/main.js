@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+import { t } from './lang.js'
 import { $, view, place, Surface, H, W } from './surface.js'
 import { picker } from './point.js'
 import { Choices } from './choices.js'
@@ -14,17 +15,68 @@ const sites = {
   onet: 'https://www.onet.pl/',
   mdn: 'https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/position',
 }
+const addressPlaceholder = t('Enter web address', 'Wpisz adres strony')
+const connecting = t('Connecting to Firefox…', 'Łączę z Firefoksem…')
+const editing = t('Editing text', 'Edycja tekstu')
 const errors = {
-  request: 'Podaj poprawny publiczny adres HTTPS.',
-  render: 'Firefox nie mógł pokazać tej strony.',
-  protected: 'To pole jest niedostępne.',
-  privateCard: 'Włącz prywatne logowanie, żeby wpisać dane karty.',
-  moved: 'Cel się zmienił. Sprawdź go przed ponownym kliknięciem.',
-  option: 'Lista się zmieniła. Otwórz ją ponownie.',
-  focus: 'Pole straciło fokus. Kliknij je ponownie.',
-  dialog: 'Najpierw odpowiedz na pytanie strony.',
-  connection: 'Przerwano połączenie z przeglądarką.',
-  expired: 'Sesja wygasła. Otwórz stronę ponownie.',
+  request: t('Enter a valid public HTTPS address.', 'Podaj poprawny publiczny adres HTTPS.'),
+  render: t('Firefox couldn’t show this page.', 'Firefox nie mógł pokazać tej strony.'),
+  protected: t('This field isn’t available.', 'To pole jest niedostępne.'),
+  privateCard: t('Turn on private sign-in to enter card details.', 'Włącz prywatne logowanie, żeby wpisać dane karty.'),
+  moved: t('The target changed. Check it before clicking again.', 'Cel się zmienił. Sprawdź go przed ponownym kliknięciem.'),
+  option: t('The list changed. Open it again.', 'Lista się zmieniła. Otwórz ją ponownie.'),
+  focus: t('The field lost focus. Click it again.', 'Pole straciło fokus. Kliknij je ponownie.'),
+  dialog: t('Answer the page’s question first.', 'Najpierw odpowiedz na pytanie strony.'),
+  connection: t('Connection to the browser was lost.', 'Przerwano połączenie z przeglądarką.'),
+  expired: t('The session expired. Open the page again.', 'Sesja wygasła. Otwórz stronę ponownie.'),
+}
+{
+  const tip = (el, text) => {
+    el.title = text
+    el.setAttribute('aria-label', text)
+  }
+  document.querySelector('nav').setAttribute('aria-label', t('Remote browser', 'Zdalna przeglądarka'))
+  tip($('back'), t('Back', 'Wstecz'))
+  tip($('forward'), t('Forward', 'Dalej'))
+  tip($('reload'), t('Reload', 'Odśwież'))
+  $('url').setAttribute('aria-label', t('HTTPS address', 'Adres strony HTTPS'))
+  $('url').placeholder = addressPlaceholder
+  tip($('open'), t('Open', 'Otwórz'))
+  $('lookup').setAttribute('aria-label', t('Find in page', 'Znajdź na stronie'))
+  $('lookup').title = t('Find in page (⌘F or Ctrl+F)', 'Znajdź na stronie (⌘F lub Ctrl+F)')
+  $('fit').title = t('The agent set a different page size. Fit to window', 'Agent ustawił inny rozmiar strony. Dopasuj ją do okna')
+  $('fit').setAttribute('aria-label', t('Fit to window', 'Dopasuj do okna'))
+  $('shortcuts').setAttribute('aria-label', t('Shortcuts', 'Skróty'))
+  $('sample').textContent = t('Sample', 'Próba')
+  $('sample').title = t('Test page with a list and a text field', 'Strona testowa z listą i polem tekstowym')
+  $('lag').title = t('Add 60 ms each way', 'Dodaj po 60 ms w obie strony')
+  view.setAttribute('aria-label', t('Remote Firefox tab', 'Zdalna karta Firefoksa'))
+  $('projection').setAttribute('aria-label', t('Remote tab content', 'Treść zdalnej karty'))
+  $('find').setAttribute('aria-label', t('Find in page', 'Wyszukiwanie w treści strony'))
+  $('query').placeholder = t('Find in page', 'Znajdź w treści')
+  $('query').setAttribute('aria-label', $('query').placeholder)
+  $('prev').title = t('Previous (Shift+Enter)', 'Poprzedni (Shift+Enter)')
+  $('prev').setAttribute('aria-label', t('Previous match', 'Poprzedni wynik'))
+  $('next').title = t('Next (Enter)', 'Następny (Enter)')
+  $('next').setAttribute('aria-label', t('Next match', 'Następny wynik'))
+  $('dismiss').title = t('Close (Esc)', 'Zamknij (Esc)')
+  $('dismiss').setAttribute('aria-label', t('Close find', 'Zamknij wyszukiwanie'))
+  $('answer').setAttribute('aria-label', t('Answer', 'Odpowiedź'))
+  $('decline').textContent = t('Cancel', 'Anuluj')
+  $('waits').textContent = t('Whoever controls the tab answers this.', 'Odpowiada ten, kto steruje kartą.')
+  $('blocked').querySelector('p').textContent = t('This page tried to open a new window.', 'Strona chciała sama otworzyć nowe okno.')
+  $('ignore').textContent = t('Hide', 'Ukryj')
+  $('allow').textContent = t('Open', 'Otwórz')
+  $('upload').setAttribute('aria-label', t('Files for this page', 'Pliki dla strony'))
+  $('sent').setAttribute('aria-label', t('Upload progress', 'Postęp przesyłania'))
+  $('forget').textContent = t('Cancel', 'Anuluj')
+  $('choose').textContent = t('Choose files', 'Wybierz pliki')
+  $('message').textContent = connecting
+  $('retry').textContent = t('Try again', 'Spróbuj ponownie')
+  $('privacy').textContent = t('Test session · no sign-in or private data', 'Sesja testowa · bez logowania i danych prywatnych')
+  $('meter').title = t('Response time and size of the last image update', 'Czas odpowiedzi i rozmiar ostatniej aktualizacji obrazu')
+  tip($('up'), t('Scroll up', 'Przewiń w górę'))
+  tip($('down'), t('Scroll down', 'Przewiń w dół'))
 }
 const surface = new Surface()
 const editor = new Editor(surface, enqueue, report)
@@ -145,7 +197,7 @@ function project(scene) {
       const button = document.createElement('button')
       button.tabIndex = -1
       button.remoteId = id
-      button.setAttribute('aria-label', field ? 'Edytuj: ' + name : name)
+      button.setAttribute('aria-label', field ? t('Edit: ', 'Edytuj: ') + name : name)
       if (link) button.setAttribute('role', 'link')
       button.style.left = x + 'px'
       button.style.top = scene.y + v + 'px'
@@ -172,8 +224,8 @@ function displayURL(url) {
   if (sceneURL === url) return
   sceneURL = url
   if (document.activeElement !== id) id.value = sceneURL
-  id.placeholder = url ? 'Wpisz adres strony' : 'Strona testowa'
-  document.title = (url ? new URL(url).hostname : 'Próba') + ' · Remote Tabs'
+  id.placeholder = url ? addressPlaceholder : t('Test page', 'Strona testowa')
+  document.title = (url ? new URL(url).hostname : t('Sample', 'Próba')) + ' · Remote Tabs'
 }
 function stop(message) {
   project()
@@ -218,11 +270,11 @@ function navigate(q) {
   $('progress').hidden = false
   if (!surface.rev) {
     $('splash').hidden = false
-    $('message').textContent = 'Łączę z Firefoksem…'
+    $('message').textContent = connecting
   }
   if (q.url) id.value = q.url
   if (q.op === 'go' || q.op === 'sample' || q.op === 'attach') nextPage = q
-  report('Otwieram stronę…')
+  report(t('Opening page…', 'Otwieram stronę…'))
   id.blur()
   enqueue(q)
 }
@@ -506,8 +558,8 @@ async function perform(q, foreground, draft) {
       loading = false
       $('progress').hidden = true
       $('message').textContent = interactive
-        ? 'Wpisz adres HTTPS w pasku powyżej.'
-        : 'Karta czeka na otwarcie strony.'
+        ? t('Enter an HTTPS address above.', 'Wpisz adres HTTPS w pasku powyżej.')
+        : t('Waiting for a page to open.', 'Karta czeka na otwarcie strony.')
       report('')
       // The agent may have navigated while the empty reply was in flight.
       empty = true
@@ -554,7 +606,7 @@ async function perform(q, foreground, draft) {
       nextPage = thread ? { op: 'attach' } : r.url ? { op: 'go', url: r.url } : { op: 'sample' }
       displayURL(r.url)
       id.value = r.url
-      id.placeholder = r.url ? 'Wpisz adres strony' : 'Strona testowa'
+      id.placeholder = r.url ? addressPlaceholder : t('Test page', 'Strona testowa')
       const platform = r.platform === 'linux' ? 'Linux' : r.platform
       $('engine').textContent = 'Firefox ' + r.version + ' · ' + platform
       $('splash').hidden = true
@@ -641,7 +693,7 @@ async function perform(q, foreground, draft) {
       for (const action of el.rich.confirm(r.rich))
         append(commands, { ...action, rev: q.rev, stamp: q.stamp })
       queue.unshift(...commands)
-      if (editor.el === el) report('Edycja tekstu')
+      if (editor.el === el) report(editing)
     }
     if (q.op === 'point') {
       if (draft && !draft.rich) {
@@ -655,7 +707,7 @@ async function perform(q, foreground, draft) {
           for (const action of editor.confirm(draft, r.focus))
             append(commands, { ...action, rev: q.rev, stamp: q.stamp })
           queue.unshift(...commands)
-          if (editor.el === draft) report('Edycja tekstu')
+          if (editor.el === draft) report(editing)
         } else if (editor.el === draft) {
           editor.close()
           report(errors.focus, true)
@@ -712,7 +764,7 @@ async function perform(q, foreground, draft) {
       nextPage = { op: 'attach' }
       stop(errors.connection)
       if (reconnects < 5) {
-        $('message').textContent = 'Wznawiam połączenie z Firefoksem…'
+        $('message').textContent = t('Reconnecting to Firefox…', 'Wznawiam połączenie z Firefoksem…')
         const stopped = epoch
         setTimeout(() => {
           if (stopped === epoch) navigate(nextPage)
@@ -874,7 +926,7 @@ view.addEventListener('pointerdown', e => {
     e.preventDefault()
     track(e)
     const id = aim()?.id || exact?.id
-    if (!windows) report('Ta przeglądarka nie otwiera jeszcze linków w nowych kartach.', true)
+    if (!windows) report(t('This browser can’t open links in new tabs yet.', 'Ta przeglądarka nie otwiera jeszcze linków w nowych kartach.'), true)
     else if (id) enqueue({ op: 'point', button: 'middle', x: pointer.x, v: pointer.v, y: surface.y, id })
     return
   }
@@ -918,7 +970,7 @@ function activate(start, end) {
     else if (exact?.blocked) {
       const login = embedded && exact.login
       report(
-        login ? 'Użyj prywatnego logowania, żeby wpisać hasło lub kod.' : errors.protected,
+        login ? t('Use private sign-in to enter a password or code.', 'Użyj prywatnego logowania, żeby wpisać hasło lub kod.') : errors.protected,
         true
       )
     }
@@ -969,7 +1021,7 @@ function openMenu({ id, link, image }, spot) {
       await navigator.clipboard.writeText(value)
       report(done)
     } catch {
-      report('Nie udało się skopiować. Spróbuj ponownie.', true)
+      report(t('Couldn’t copy. Try again.', 'Nie udało się skopiować. Spróbuj ponownie.'), true)
     }
   }
   const save = async () => {
@@ -977,34 +1029,34 @@ function openMenu({ id, link, image }, spot) {
       const reply = await exchange({ op: 'image', rev: surface.rev, ...spot, image: image.id }, $('delay').checked, valid)
       if (reply) handOver({ type: 'save', name: reply.r.image.name, kind: reply.r.image.type }, reply.file)
     } catch {
-      report('Nie udało się zapisać obrazu.', true)
+      report(t('Couldn’t save the image.', 'Nie udało się zapisać obrazu.'), true)
     }
   }
   const runs = []
   const item = (label, run, disabled = false) => ({ id: runs.push(run) - 1, label, disabled })
   const groups = [
     link && [
-      embedded && item('Otwórz w nowej karcie', () => enqueue({ op: 'point', button: 'middle', ...spot, id })),
-      handOver && item('Otwórz na tym komputerze', () => handOver({ type: 'openLink', url: link })),
-      item('Kopiuj adres linku', copy(link, 'Skopiowano adres linku')),
+      embedded && item(t('Open in new tab', 'Otwórz w nowej karcie'), () => enqueue({ op: 'point', button: 'middle', ...spot, id })),
+      handOver && item(t('Open on this computer', 'Otwórz na tym komputerze'), () => handOver({ type: 'openLink', url: link })),
+      item(t('Copy link address', 'Kopiuj adres linku'), copy(link, t('Link address copied', 'Skopiowano adres linku'))),
     ],
     image && [
-      handOver && item('Zapisz obraz', save),
-      image.url && item('Kopiuj adres obrazu', copy(image.url, 'Skopiowano adres obrazu')),
+      handOver && item(t('Save image', 'Zapisz obraz'), save),
+      image.url && item(t('Copy image address', 'Kopiuj adres obrazu'), copy(image.url, t('Image address copied', 'Skopiowano adres obrazu'))),
     ],
-    text && [item('Kopiuj zaznaczenie', copy(text, 'Skopiowano zaznaczenie'))],
+    text && [item(t('Copy selection', 'Kopiuj zaznaczenie'), copy(text, t('Selection copied', 'Skopiowano zaznaczenie')))],
     [
-      item('Wstecz', () => navigate({ op: 'back' }), $('back').disabled),
-      item('Dalej', () => navigate({ op: 'forward' }), $('forward').disabled),
-      item('Odśwież', () => navigate({ op: 'reload' }), $('reload').disabled),
+      item(t('Back', 'Wstecz'), () => navigate({ op: 'back' }), $('back').disabled),
+      item(t('Forward', 'Dalej'), () => navigate({ op: 'forward' }), $('forward').disabled),
+      item(t('Reload', 'Odśwież'), () => navigate({ op: 'reload' }), $('reload').disabled),
       // Video and sound only play on the person's own computer.
       handOver &&
         sceneURL?.startsWith('https://') &&
-        item('Otwórz tę stronę na tym komputerze', () => handOver({ type: 'openLink', url: sceneURL })),
+        item(t('Open this page on this computer', 'Otwórz tę stronę na tym komputerze'), () => handOver({ type: 'openLink', url: sceneURL })),
     ],
   ]
   choices.open({
-    name: 'Menu strony',
+    name: t('Page menu', 'Menu strony'),
     box: [spot.x, spot.v, 0, 0],
     groups: groups.map(options => ({ label: null, options: (options || []).filter(Boolean) })).filter(g => g.options.length),
     run: index => runs[index](),
@@ -1164,11 +1216,11 @@ $('retry').onclick = () => {
 }
 $('delay').onchange = () => {
   activity()
-  report($('delay').checked ? 'Dodano po 60 ms w obie strony' : 'Bez dodatkowego opóźnienia')
+  report($('delay').checked ? t('Added 60 ms each way', 'Dodano po 60 ms w obie strony') : t('No added delay', 'Bez dodatkowego opóźnienia'))
 }
 // Share only the built-in shortcuts. Never take a destination URL from a link to this viewer.
 function openShortcut() {
-  const name = location.hash.slice(1)
+  const name = location.hash.slice(1).split('&')[0]
   if (name === 'sample') navigate({ op: 'sample' })
   else navigate({ op: 'go', url: Object.hasOwn(sites, name) ? sites[name] : sites.wiki })
 }
@@ -1181,7 +1233,7 @@ if (thread) {
   if (document.body.hasAttribute('data-resume')) navigate({ op: 'attach' })
   else if (url) navigate({ op: 'go', url })
   else {
-    $('message').textContent = 'Wpisz publiczny adres HTTPS w pasku powyżej.'
+    $('message').textContent = t('Enter a public HTTPS address above.', 'Wpisz publiczny adres HTTPS w pasku powyżej.')
     id.focus()
   }
 } else {

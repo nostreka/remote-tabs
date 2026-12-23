@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+import { t } from './lang.js'
 import { $, view, H } from './surface.js'
 import { exchange } from './transport.js'
 
@@ -71,7 +72,7 @@ export class PageSelection {
     if (this.pending?.source === gesture) this.pending.resolve(gesture.text)
     if (gesture !== this.current || !result) return
     paintSelection(result.rects, origin)
-    this.report(gesture.text ? 'Zaznaczono tekst · ⌘C lub Ctrl+C' : '')
+    this.report(gesture.text ? t('Text selected · ⌘C or Ctrl+C', 'Zaznaczono tekst · ⌘C lub Ctrl+C') : '')
   }
   cancelCopy() {
     clearTimeout(this.timeout)
@@ -85,7 +86,7 @@ export class PageSelection {
     if (source.text) {
       e.preventDefault()
       e.clipboardData.setData('text/plain', source.text)
-      this.report('Skopiowano zaznaczenie')
+      this.report(t('Selection copied', 'Skopiowano zaznaczenie'))
       return
     }
     if (!e.isTrusted || source.text === '') return
@@ -104,9 +105,9 @@ export class PageSelection {
       await navigator.clipboard.write([new ClipboardItem({ 'text/plain': content })])
       if (this.pending !== copy) return
       this.cancelCopy()
-      this.report('Skopiowano zaznaczenie')
+      this.report(t('Selection copied', 'Skopiowano zaznaczenie'))
     } catch {
-      if (this.pending === copy) this.report('Skopiuj ponownie po zaznaczeniu tekstu.', true)
+      if (this.pending === copy) this.report(t('Copy again after the text is selected.', 'Skopiuj ponownie po zaznaczeniu tekstu.'), true)
     }
   }
   async paste(e) {
@@ -121,7 +122,7 @@ export class PageSelection {
     const text = await copy.promise
     if (!text || this.pending !== copy || el !== document.activeElement || !document.hasFocus()) return
     if (el.value !== value || el.selectionStart !== selectionStart || el.selectionEnd !== selectionEnd) {
-      this.report('Pole się zmieniło. Wklej tekst ponownie.', true)
+      this.report(t('The field changed. Paste again.', 'Pole się zmieniło. Wklej tekst ponownie.'), true)
       return
     }
     if (el === this.editor.el) this.editor.paste(el, text)
@@ -226,7 +227,7 @@ export class Finder {
     } catch {
       if (valid()) {
         this.clear()
-        this.report('Nie udało się przeszukać strony.', true)
+        this.report(t('Couldn’t search the page.', 'Nie udało się przeszukać strony.'), true)
       }
     }
   }
