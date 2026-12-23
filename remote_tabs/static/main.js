@@ -16,6 +16,7 @@ const errors = {
   request: 'Podaj poprawny publiczny adres HTTPS.',
   render: 'Firefox nie mógł pokazać tej strony.',
   protected: 'To pole jest niedostępne.',
+  privateCard: 'Włącz prywatne logowanie, żeby wpisać dane karty.',
   moved: 'Cel się zmienił. Sprawdź go przed ponownym kliknięciem.',
   option: 'Lista się zmieniła. Otwórz ją ponownie.',
   focus: 'Pole straciło fokus. Kliknij je ponownie.',
@@ -89,7 +90,7 @@ function report(text = '', warn = false, duration = 3200) {
   status()
 }
 function status() {
-  const link = exact?.url
+  const link = embedded && exact?.card ? errors.privateCard : exact?.url
   const show = notice && (warning || !link)
   $('status').textContent = show ? notice : link || ''
   $('status').classList.toggle('warn', !!(show && warning))
@@ -788,7 +789,8 @@ function activate(start, end) {
     const draft = target?.field || target?.rich ? editor.start(target) : null
     enqueue({ op: 'point', x, v, y, id, draft })
   } else {
-    if (exact?.blocked) {
+    if (exact?.card && embedded) report(errors.privateCard, true)
+    else if (exact?.blocked) {
       const login = embedded && exact.login
       report(
         login ? 'Użyj prywatnego logowania, żeby wpisać hasło lub kod.' : errors.protected,

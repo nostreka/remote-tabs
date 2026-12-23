@@ -282,6 +282,7 @@ class Home(socketserver.ThreadingUnixStreamServer):
                 q["metadataOnly"] = True
         if op == "sample":
             raise ValueError()
+        self.browser.show_cards(private_input)
         if not page.handle:
             if op == "inspect":
                 return dict(
@@ -309,6 +310,7 @@ class Home(socketserver.ThreadingUnixStreamServer):
                 self.scratch_at = page.used
 
     def arrive(self, page):
+        self.browser.show_cards(page.tab.navigation.get("privateInput", False))
         select(self.browser, page.handle)
         self.encoder.jxl = page.jxl
         return page.tab.arrive()
