@@ -73,7 +73,8 @@ def caller(q):
     if type(who) is not dict:
         raise ValueError()
     if who["role"] == "owner":
-        return dict(role="owner", peer=name(who["peer"]))
+        view = {"view": name(who["view"])} if "view" in who else {}
+        return dict(role="owner", peer=name(who["peer"]), **view)
     if who["role"] != "executor":
         raise ValueError()
     generation = who["generation"]
@@ -86,6 +87,11 @@ def caller(q):
         thread=name(who["thread"]),
         generation=generation,
     )
+
+
+def viewing(who):
+    """One of several views that a device keeps open. The device itself holds control."""
+    return who["peer"], who.get("view")
 
 
 def binding(item):
@@ -215,15 +221,15 @@ class SharedPage(Page):
                 pass
         return {"refused": "expired"}, b""
 
-    def viewer(self, peer, browser, encoder):
-        if peer not in self.viewers:
+    def viewer(self, key, browser, encoder):
+        if key not in self.viewers:
             view = View(self.scope)
             view.key = self.key
             view.tab = Tab(browser, encoder)
             view.tab.thread = True
             view.tab.rev = self.tab.rev
-            self.viewers[peer] = view
-        view = self.viewers[peer]
+            self.viewers[key] = view
+        view = self.viewers[key]
         # A page that opened again has another Firefox tab.
         view.handle, view.id, view.scope = self.handle, self.id, self.scope
         return view
@@ -471,11 +477,11 @@ class Service(Home):
                 self.uploads.drop(tab)
         self.guard.notify_all()
 
-    def release(self, tab, peer):
+    def release(self, tab, who):
         # The next reply to this view brings its own frame.
-        for job in self.watching(tab, peer):
+        for job in self.watching(tab, who):
             self.waiting.remove(job)
-            view = job.page.viewers.get(peer)
+            view = job.page.viewers.get(viewing(who))
             reply = dict(
                 unchanged=True,
                 rev=view.tab.rev if view else job.q["rev"],
@@ -487,9 +493,9 @@ class Service(Home):
                 reply.update(view.asked)
             job.conn.send(self.finish(job, reply))
 
-    def watching(self, tab, peer):
+    def watching(self, tab, who):
         """Requests of one view, oldest first."""
-        return [job for job in self.waiting if job.tab == tab and job.who["peer"] == peer]
+        return [job for job in self.waiting if job.tab == tab and viewing(job.who) == viewing(who)]
 
     def finish(self, job, meta):
         meta = dict(meta, id=job.rid)
@@ -531,6 +537,7 @@ class Service(Home):
             lastId=self.last_id,
             uploads=True,
             signIn=True,
+            views=True,
             browser={"version": self.browser.version, "platform": self.browser.platform},
             settings=self.settings(),
             keptSignIns=True,
@@ -613,18 +620,31 @@ class Service(Home):
         return None, Job(conn, rid, "reply", entry=entry, reply={"generation": generation})
 
     def op_disconnect(self, conn, rid, q):
+        # The whole device, or one of its views.
         peer = name(q["peer"])
+        view = name(q["view"]) if "view" in q else None
         entry, duplicate = self.enter(rid, q, "disconnect")
         if duplicate:
             return duplicate, None
-        for key in [k for k in self.runs if k[0] == peer]:
-            del self.runs[key]
+
+        def gone(who):
+            return who["peer"] == peer and view in (None, who.get("view"))
+
+        def forget():
+            # The Gecko thread alone changes the viewers of a page.
+            for page in self.pages.values():
+                page.viewers.pop((peer, view), None)
+            return {}
+
+        if view is None:
+            for key in [k for k in self.runs if k[0] == peer]:
+                del self.runs[key]
         for job in [*self.jobs, *self.waiting]:
-            if job.who and job.who["peer"] == peer:
+            if job.who and gone(job.who):
                 job.cancelled = "revoked"
-        self.uploads.clear(peer)
+        self.uploads.clear(gone)
         self.settle(entry, "done")
-        return None, Job(conn, rid, "reply", entry=entry, reply={})
+        return None, Job(conn, rid, "reply", entry=entry, reply=forget if view else {})
 
     def op_open(self, conn, rid, q):
         who = caller(q)
@@ -772,7 +792,7 @@ class Service(Home):
             job = Job(conn, rid, "reply", tab, who=who, entry=entry)
             return self.finish(job, {"refused": reason}), None
         if who["role"] == "owner" and wait is None and (op in FRAMES or op == "sync"):
-            self.release(tab, who["peer"])
+            self.release(tab, who)
         job = Job(conn, rid, "command", tab, who=who, q=inner, entry=entry, control=control, wait=wait)
         job.generation = generation
         if wait is None or who["role"] != "owner":
@@ -781,10 +801,10 @@ class Service(Home):
             return None, None
         # It never enters the queue. Real work of any tab goes first.
         job.page = self.pages[tab]
-        view = job.page.viewers.get(who["peer"])
+        view = job.page.viewers.get(viewing(who))
         job.look_at = view.next if view else 0
-        if len(self.watching(tab, who["peer"])) >= VIEW_REQUESTS:
-            self.release(tab, who["peer"])
+        if len(self.watching(tab, who)) >= VIEW_REQUESTS:
+            self.release(tab, who)
         self.waiting.append(job)
         self.guard.notify_all()
         return None, None
@@ -1093,14 +1113,14 @@ class Service(Home):
         now = time.monotonic()
         with self.guard:
             for job in self.waiting:
-                view = job.page.viewers.get(job.who["peer"])
+                view = job.page.viewers.get(viewing(job.who))
                 if painted and view and counts.get(str(job.page.id)) != job.seen:
                     job.look_at = min(job.look_at, view.next)
             if not (job := self.due()):
                 return None
             if now < job.until:
                 # The oldest request of a view gets its next frame.
-                job = self.watching(job.tab, job.who["peer"])[0]
+                job = self.watching(job.tab, job.who)[0]
             self.waiting.remove(job)
             if reason := self.check(job):
                 self.refuse(job, reason)
@@ -1121,7 +1141,7 @@ class Service(Home):
             self.waiting.append(job)
             self.waiting.sort(key=lambda job: job.rid)
             # One look answers for every request of the view.
-            for other in self.watching(job.tab, job.who["peer"]):
+            for other in self.watching(job.tab, job.who):
                 other.seen, other.look_at = seen, min(soon, other.until)
             self.active = None
             return True
@@ -1482,7 +1502,7 @@ class Service(Home):
                         outcome = "refused"
                 else:
                     if job.who["role"] == "owner" and page.handle:
-                        page = page.viewer(job.who["peer"], self.browser, self.encoder)
+                        page = page.viewer(viewing(job.who), self.browser, self.encoder)
                     focus = not reads(job.q) or job.resizes and job.q["op"] == "attach"
                     if page.handle:
                         self.shown(job.page) if focus else self.visit(job.page)

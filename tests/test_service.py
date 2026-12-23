@@ -438,6 +438,31 @@ class ServiceTest(unittest.TestCase):
         peer.call("disconnect", peer="desktop")
         self.assertEqual([peer.wait(rid)["refused"] for rid in waiting], ["revoked"] * 2)
 
+    def test_views_of_one_device(self):
+        """Two windows of one device on the same tab must not take each other's frames or end each other's requests."""
+        peer = self.peer()
+        peer.hello()
+        tab = self.open(peer, self.agent(peer))
+        first, second = ({"role": "owner", "peer": "web", "view": view} for view in ("a", "b"))
+        generation = peer.call("control", tab=tab, controller="owner", private=True, **{"as": first})[
+            "record"
+        ]["generation"]
+        sync = dict(op="sync", rev=1, y=0, frame=1, chain=True, wait=9000)
+        waiting = [self.act(peer, who, tab, None, sync) for who in (first, first, second, second)]
+        time.sleep(0.5)
+        self.assertTrue(all(peer.pending(rid) for rid in waiting))
+        # The device holds the private tab, so its other window may type too.
+        self.assertEqual(peer.wait(self.act(peer, second, tab, generation))["outcome"], "done")
+        self.assertTrue(all(peer.pending(rid) for rid in waiting[:2]))
+        self.assertEqual(len(self.service.pages[tab].viewers), 2)
+        waiting[2:] = [self.act(peer, second, tab, None, sync)]
+        peer.call("disconnect", peer="web", view="a")
+        self.assertEqual([peer.wait(rid)["refused"] for rid in waiting[:2]], ["revoked"] * 2)
+        self.assertTrue(peer.pending(waiting[2]))
+        self.assertEqual(list(self.service.pages[tab].viewers), [("web", "b")])
+        self.assertEqual(peer.wait(self.act(peer, second, tab, generation, KEY))["outcome"], "done")
+        peer.call("disconnect", peer="web")
+
     def test_input_first(self):
         """Input must overtake images prepared for another tab, and nothing may overtake input in its own tab."""
         peer = self.peer()
