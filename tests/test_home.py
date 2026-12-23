@@ -28,6 +28,7 @@ class Site(BaseHTTPRequestHandler):
     asked, answer = threading.Event(), threading.Event()
     accept_languages = {}
     photos = []
+    posts = []
 
     def log_message(self, *_):
         pass
@@ -134,6 +135,15 @@ class Site(BaseHTTPRequestHandler):
             document.querySelector("button").onclick = () => { localStorage.n = ++n; paint() }
             paint()
           </script>""")
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.posts.append(self.path)
+        if self.path == "/redirect":
+            self.send_response(303)
+            self.send_header("Location", "/sent")
+            return self.end_headers()
+        self.do_GET()
 
 
 # What a viewer that can draw any size says about its own.
@@ -1658,6 +1668,91 @@ class HomeTest(unittest.TestCase):
             reply = interrupt(load(owner, 2, op="reload", rev=view["rev"]))
             self.assertEqual((reply.get("url"), reply.get("reset")), (slow, True))
             self.assertTrue(reply["frame"] and self.data)
+
+    def test_update_keeps_unused_tabs(self):
+        """An update must never drop a submitted form, a question, a file or typed text, and must return other tabs to their address and storage."""
+        self.enterContext(patch.object(service, "QUIET_SECONDS", 0))
+        Site.posts.clear()
+        with self.broker() as (home, call, agent, command):
+            who = agent("host", "a")
+            tab = call("open", url=self.url, **{"as": who})["tab"]
+            page = home.pages[tab]
+            size = command(who, tab, 1, op="resize", width=700, height=500)["size"]
+
+            def run(script):
+                with home.lock:
+                    select(home.browser, page.handle, page.id)
+                    return home.browser.content(script)
+
+            def settle(done):
+                until = time.monotonic() + 5
+                while time.monotonic() < until:
+                    with suppress(browser.BrowserError):  # The page is changing.
+                        if done():
+                            return
+                    time.sleep(0.02)
+                self.fail(look())
+
+            def ready(expected):
+                # A page takes a moment to load, ask or receive its file.
+                settle(lambda: look() == expected)
+
+            def look():
+                with home.lock, suppress(browser.BrowserError):
+                    return home.leave(page)
+
+            ready(self.url)
+            run("localStorage.n = 7; history.pushState(null, '', '/moved?q=1#x')")
+            ready(self.url + "moved?q=1#x")
+
+            submit = """const f = document.body.appendChild(document.createElement('form'))
+                f.method = 'post'; f.action = '%s'; f.submit()"""
+            run(submit % "/post")
+            settle(lambda: run("return location.pathname + document.readyState") == "/postcomplete")
+            ready(None)
+            run(submit % "/redirect")
+            ready(self.url + "sent")
+
+            run("setTimeout(() => confirm('Leave?'), 0)")
+            ready(None)
+            with home.lock:
+                select(home.browser, page.handle, page.id, focus=False)
+                home.browser.answer(home.browser.dialog(), False)
+            ready(self.url + "sent")
+
+            run("""const a = document.body.appendChild(document.createElement('a'))
+                a.download = 'a.txt'; a.href = URL.createObjectURL(new Blob(['file'])); a.click()""")
+
+            def finished():
+                with home.lock:
+                    select(home.browser, page.handle, page.id)
+                    return home.browser.chrome("return w.remoteTabDownloads(tab, 0).length")
+
+            settle(finished)
+            ready(None)
+            listed = command(who, tab, 1, op="inspect", includeDownloads=True)
+            self.assertTrue(listed.get("downloads"), listed)
+            ready(self.url + "sent")
+
+            scene = command(who, tab, op="inspect")
+            field = next(x for x in scene["controls"] if x["name"] == "Draft")
+            click = {k: field[k] for k in ("x", "v", "id")}
+            command(who, tab, 1, op="point", rev=scene["rev"], y=scene["y"], frame=0, metadataOnly=True, **click)
+            for value in ("Note", ""):
+                typed = dict(op="edit", id=field["id"], value=value, start=0, end=0)
+                reply = command(who, tab, 1, rev=scene["rev"], frame=0, metadataOnly=True, **typed)
+                self.assertTrue(reply.get("edited"), reply)
+                ready(None if value else self.url + "sent")
+
+            call("run", peer="host", environment="env", thread="a", run=None)
+            self.assertTrue(home.maintenance(dict(action="drain", unused=True))["draining"])
+
+        with self.broker() as (home, call, agent, command):
+            who = agent("host", "a")
+            text = command(who, tab, op="inspect")
+            self.assertEqual((text["url"], text["size"]), (self.url + "sent", size))
+            self.assertIn("Count 7", text["text"])
+        self.assertEqual(Site.posts, ["/post", "/redirect"])
 
     def test_locale_and_time_zone(self):
         """Pages must see the owner's whole language list and time zone in requests, frames and workers, also after a worker restart, while open tabs keep their time zone."""

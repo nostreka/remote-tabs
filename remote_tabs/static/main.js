@@ -706,7 +706,7 @@ async function perform(q, foreground, draft) {
     if (!current()) return
     const reason = e.message
     if (['edit', 'paste', 'insert', 'key'].includes(q.op)) cancelEdit(q.id)
-    const disconnected = ['expired', 'connection'].includes(reason) || e.name === 'TimeoutError'
+    const disconnected = ['expired', 'connection', 'updating'].includes(reason) || e.name === 'TimeoutError'
     if (embedded && disconnected) {
       // The interrupted command may already have run. Only read the live tab.
       nextPage = { op: 'attach' }
