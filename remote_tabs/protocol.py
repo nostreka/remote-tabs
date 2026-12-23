@@ -9,6 +9,10 @@ MAX_COMMAND = 128 * 1024
 MAX_REPLY = 32 * 1024 * 1024
 WIDTH, HEIGHT, DPR = 1280, 800, 2
 NAVIGATION = ("go", "sample", "back", "forward", "reload")
+# Input the page cannot take while it waits for an answer to its question.
+INPUT = (
+    "hover", "leave", "point", "select", "drag", "wheel", "escape", "key", "edit", "paste", "insert"
+)
 KEYS = ("Enter", "Tab", "Escape", "ArrowDown", "ArrowUp", " ")
 
 
@@ -65,6 +69,7 @@ def command(d):
         "paste",
         "insert",
         "wheel",
+        "dialog",
     ):
         raise ValueError()
     q = dict(op=op, rev=number("rev", positive=True))
@@ -92,7 +97,9 @@ def command(d):
         return q
     if op in ("point", "select", "drag", "range", "wheel", "hover"):
         q.update(x=number("x", WIDTH - 1), v=number("v", HEIGHT - 1))
-    if op in ("point", "select", "wheel", "edit", "paste", "insert") or (op == "hover" and "id" in d):
+    if op in ("point", "select", "wheel", "edit", "paste", "insert", "dialog") or (
+        op == "hover" and "id" in d
+    ):
         q.update(id=number("id", positive=True))
     if op == "select":
         q["option"] = None if d["option"] is None else number("option", positive=True)
@@ -105,7 +112,7 @@ def command(d):
             q.update(deltaY=number("deltaY", 34_000_000, minimum=-34_000_000, fraction=True))
         else:
             q.update(top=number("top", 34_000_000, fraction=True))
-    if op in ("sync", "point", "wheel", "key", "escape"):
+    if op in ("sync", "point", "wheel", "key", "escape", "dialog"):
         ids = d.get("strips", [])
         if (
             type(ids) is not list
@@ -116,6 +123,13 @@ def command(d):
         q.update(frame=number("frame"), strips=ids)
     if op == "sync":
         q.update(scroll=d.get("scroll") is True, force=d.get("force") is True)
+    if op == "dialog":
+        text = d.get("text")
+        if type(d["accept"]) is not bool or not (
+            text is None or isinstance(text, str) and len(text.encode("utf-16-le")) <= 32000
+        ):
+            raise ValueError()
+        q.update(accept=d["accept"], text=text)
     if op == "insert":
         # A private editor sends only the change and code point offsets. Never
         # copy a field's previous value into the command or its reply.

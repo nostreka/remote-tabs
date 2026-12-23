@@ -158,6 +158,7 @@ class Home(socketserver.ThreadingUnixStreamServer):
     def destroy(self, page):
         if page.handle:
             select(self.browser, page.handle)
+            self.browser.chrome("w.remoteTabDialogs?.close()")
             self.browser.driver("WebDriver:CloseWindow")
             select(self.browser, self.start)
 

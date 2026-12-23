@@ -32,7 +32,8 @@ w.remoteTabLoads = {
     if (!load?.browser.isConnected) return "ready"
     if (load.state !== "loading") return load.state
     const { browser } = load
-    // An alert stops the document until somebody answers it.
+    // A question stops the document until somebody answers it.
+    if (w.remoteTabDialogs?.waiting(browser)) return "ready"
     const [dialog] = browser.tabDialogBox?.getContentDialogManager().dialogs || []
     if (dialog?.frameContentWindow?.Dialog?.args.inPermitUnload === false) return "ready"
     if (browser.webProgress.isLoadingDocument) {

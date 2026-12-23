@@ -555,6 +555,53 @@ class HomeTest(unittest.TestCase):
                 """)
                 )
 
+    def test_dialog(self):
+        """A page question must wait for the controller across a takeover instead of being dismissed, and must not hold the click, other tabs or a close."""
+        with self.broker() as (home, call, agent, command):
+            who = agent("host", "a")
+            owner = {"role": "owner", "peer": "phone"}
+            other = call("open", url=self.url, **{"as": who})["tab"]
+            tab = call("open", url=self.url, **{"as": who})["tab"]
+            home.browser.content("""
+                document.querySelector('button').onclick = () => {
+                    document.title = 'Name: ' + window.wrappedJSObject.prompt('Name?', 'x')
+                }
+                window.addEventListener('beforeunload', e => e.preventDefault())
+            """)
+            scene = command(who, tab, op="inspect")
+            target = next(x for x in scene["controls"] if x["name"] == "Increment")
+            click = dict(op="point", rev=scene["rev"], y=scene["y"], frame=0, metadataOnly=True)
+            click.update({k: target[k] for k in ("x", "v", "id")})
+            clicked = command(who, tab, 1, **click)
+            question = clicked["dialog"]
+            self.assertEqual(clicked["outcome"], "done")
+            self.assertEqual(
+                {k: question[k] for k in ("type", "message", "value")},
+                dict(type="prompt", message="Name?", value="x"),
+            )
+            self.assertEqual(command(who, tab, 1, **click)["refused"], "dialog")
+            self.assertNotIn("dialog", command(who, other, op="inspect"))
+            call("control", tab=tab, controller="owner", **{"as": owner})
+            reply = dict(
+                op="dialog", rev=scene["rev"], id=question["id"], accept=True, frame=0, metadataOnly=True
+            )
+            self.assertEqual(command(who, tab, 1, **reply)["refused"], "controller")
+            self.assertEqual(command(owner, tab, op="inspect")["dialog"], question)
+            answered = command(owner, tab, 2, text="Zażółć", **reply)
+            self.assertEqual((answered["title"], answered.get("dialog")), ("Name: Zażółć", None))
+            go = dict(op="go", url=self.url, metadataOnly=True)
+            leave = command(owner, tab, 2, **go)["dialog"]
+            self.assertEqual(leave["type"], "beforeunload")
+            reply["id"] = leave["id"]
+            stay = command(owner, tab, 2, **dict(reply, accept=False))
+            self.assertEqual(stay["rev"], scene["rev"])
+            reply["id"] = command(owner, tab, 2, **go)["dialog"]["id"]
+            left = command(owner, tab, 2, **reply)
+            self.assertEqual((left["title"], left["rev"] == scene["rev"]), ("Fixture", False))
+            home.browser.content("window.setTimeout(() => window.wrappedJSObject.alert('x'), 0)")
+            self.assertTrue(call("close", tab=tab, generation=2, **{"as": owner})["closed"])
+            self.assertEqual(command(who, other, op="inspect")["title"], "Fixture")
+
     def test_slow_page(self):
         """A site that does not answer must not hold other tabs or its own takeover, and a response without a page must keep the current one."""
         with self.broker() as (_, call, agent, command):

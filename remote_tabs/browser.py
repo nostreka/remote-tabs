@@ -101,6 +101,8 @@ class Browser:
         self.sequence = 0
         self.context = "content"
         self.scratch = scratch
+        # Firefox keeps this file while any page waits for an answer.
+        self.asking = scratch / "asking"
         if self.receive().get("applicationType") != "gecko":
             raise BrowserError("unexpected driver")
         res = self.driver(
@@ -190,12 +192,22 @@ class Browser:
         self.switch("chrome")
         return self._execute(CHROME + script, args, async_)
 
+    def dialog(self):
+        """What the page in the selected tab asks, if it waits for an answer."""
+        return self.chrome("return w.remoteTabDialogs.current()") if self.asking.exists() else None
+
+    def answer(self, question, accept, text=None):
+        self.chrome("w.remoteTabDialogs.answer(...arguments)", question["id"], accept, text)
+
+    def follow(self):
+        return Load(self.chrome("return w.remoteTabLoads.start()"), time.monotonic() + LOAD_SECONDS)
+
     def start(self, action, url=None):
         """Start a navigation in the selected tab. loaded() tells when its page can be read."""
         command = {"go": "Navigate", "back": "Back", "forward": "Forward", "reload": "Refresh"}[
             action
         ]
-        load = Load(self.chrome("return w.remoteTabLoads.start()"), time.monotonic() + LOAD_SECONDS)
+        load = self.follow()
         self.switch("content")
         self.driver("WebDriver:" + command, **({"url": url} if url else {}))
         return load
@@ -305,6 +317,7 @@ def firefox(binary="firefox", *, state=None, downloads=False):
                                 async_=True,
                             ):
                                 raise BrowserError("downloads")
+                            browser.chrome((HERE / "dialogs.js").read_text(), str(browser.asking))
                         yield browser
                     finally:
                         if state is not None and process.poll() is None:

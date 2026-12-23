@@ -2,6 +2,7 @@
 import { $, view, place, Surface, H } from './surface.js'
 import { Editor } from './editor.js'
 import { Finder, PageSelection, paintSelection, previewSelection } from './text.js'
+import { showQuestion } from './question.js'
 import { embedded, exchange, fastLink, interactive, simulatedRTT, updates } from './transport.js'
 
 const sites = {
@@ -15,6 +16,7 @@ const errors = {
   protected: 'To pole jest niedostępne.',
   moved: 'Cel się zmienił. Sprawdź go przed ponownym kliknięciem.',
   focus: 'Pole straciło fokus. Kliknij je ponownie.',
+  dialog: 'Najpierw odpowiedz na pytanie strony.',
   connection: 'Przerwano połączenie z przeglądarką.',
   expired: 'Sesja wygasła. Otwórz stronę ponownie.',
 }
@@ -146,6 +148,7 @@ function displayURL(url) {
 }
 function stop(message) {
   project()
+  ask()
   epoch++
   queue.length = 0
   surface.clear()
@@ -366,6 +369,12 @@ async function refresh() {
   }
 }
 
+function ask(question) {
+  if (question) editor.close()
+  // Leaving loads another page. Anything else continues on this one.
+  showQuestion(question, (reply, leaving) => (leaving ? navigate(reply) : enqueue(reply)))
+}
+
 async function perform(q, foreground, draft) {
   const gen = epoch
   // Skip obsolete work in the queue. Keep strips already on the wire for
@@ -380,6 +389,7 @@ async function perform(q, foreground, draft) {
     if (!response) return
     const { r, images, parts, ms, bytes } = response
     if (q.op === 'attach' || r.reset) reconnects = 0
+    if (q.op !== 'strip') ask(r.dialog)
     if (embedded && r.empty) {
       loading = false
       $('progress').hidden = true

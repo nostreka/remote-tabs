@@ -801,6 +801,10 @@ class Service(Home):
                         meta["refused"] = "empty"  # A blank tab: only go can act.
                     if "refused" in meta and not (page.tab and page.tab.acted):
                         outcome = "refused"
+                # download() leaves another tab selected, and a blank tab has no page.
+                if job.kind != "close" and job.q["op"] != "download" and page.handle:
+                    if question := self.browser.dialog():
+                        meta["dialog"] = question
             except BrowserError as exc:
                 # The input may have reached the document. Report, never retry.
                 reason = exc.args[0]

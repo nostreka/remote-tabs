@@ -362,6 +362,66 @@ svg {
   background: var(--hover);
   color: var(--teal);
 }
+#question {
+  position: absolute;
+  z-index: 5;
+  top: 12px;
+  left: 50%;
+  translate: -50%;
+  display: grid;
+  gap: 10px;
+  width: min(420px, calc(100% - 24px));
+  max-height: calc(100% - 24px);
+  padding: 16px;
+  border-radius: 12px;
+  box-shadow:
+    0 2px 6px #0001,
+    0 10px 32px #0003,
+    0 0 0 1px var(--line);
+  background: var(--surface);
+  font-size: 14px;
+}
+#question p {
+  margin: 0;
+}
+#asked {
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+#asked:empty {
+  display: none;
+}
+#answer {
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: transparent;
+}
+#answer:focus-visible {
+  outline: 2px solid var(--teal);
+  outline-offset: 1px;
+}
+#choices {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+#choices button {
+  min-height: 40px;
+  padding: 8px 16px;
+}
+#accept {
+  background: #15584c;
+  color: #fff;
+}
+#accept:hover:not(:disabled) {
+  background: #0c4138;
+}
+#waits {
+  color: var(--muted);
+}
 #splash {
   display: flex;
   flex-direction: column;
