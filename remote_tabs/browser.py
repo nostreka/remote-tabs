@@ -16,14 +16,21 @@ from pathlib import Path
 from .gateway import gateway
 from .protocol import DPR, HEIGHT, WIDTH
 
-# Scripts work on one tab, which need not be the selected one.
-CHROME = (
-    'const w=Services.wm.getMostRecentWindow("navigator:browser"),'
-    "tab=w.gBrowser.browsers.find(b=>b.browserId===%d)??w.gBrowser.selectedBrowser;"
-)
 HERE = Path(__file__).parent
 LOAD_SECONDS = 20
 LOAD_POLL = 0.025
+
+
+def chrome_script(target, script):
+    # A script gets the tab of the current command, which need not be the
+    # selected one. Never let a missing tab turn into somebody else's. The
+    # inner function lets the script use any names of its own.
+    return f"""const w = Services.wm.getMostRecentWindow("navigator:browser"), target = {int(target)}
+        const tab = target ? w.gBrowser.browsers.find(b => b.browserId === target)
+          : w.gBrowser.selectedBrowser
+        if (!tab) throw Error("no such tab")
+        return (function () {{ {script}
+        }}).apply(this, arguments)"""
 
 
 def preferences(base, port):
@@ -164,7 +171,7 @@ class Browser:
         # frames before their first paint. Gecko serves one request at a time.
         if visible == self.cards_visible:
             return
-        self.chrome(
+        self.window(
             """
             const sheets = Cc['@mozilla.org/content/style-sheet-service;1']
                 .getService(Ci.nsIStyleSheetService)
@@ -252,7 +259,12 @@ class Browser:
 
     def chrome(self, script, *args, async_=False):
         self.switch("chrome")
-        return self._execute(CHROME % self.target + script, args, async_)
+        return self._execute(chrome_script(self.target, script), args, async_)
+
+    def window(self, script, *args):
+        """Run a script about all tabs, whether or not the current one still exists."""
+        self.switch("chrome")
+        return self._execute(chrome_script(0, script), args, False)
 
     def dialog(self):
         """What the page asks, if it waits for an answer."""
@@ -277,7 +289,7 @@ class Browser:
     def loaded(self, load):
         # Works for any tab, whichever one is selected. A page that never
         # finishes counts as loaded in the end, so its current state is shown.
-        state = self.chrome("return w.remoteTabLoads.state(arguments[0])", load.id)
+        state = self.window("return w.remoteTabLoads.state(arguments[0])", load.id)
         load.failed = state == "failed"
         return state != "loading" or time.monotonic() >= load.deadline
 

@@ -40,6 +40,8 @@ SMALL = 64 * 1024
 LOOK_SECONDS = 1
 # Image strips prepared ahead of a scroll give way to input for this long.
 PATIENCE = 0.25
+# One request shows the next change, another the one after it.
+VIEW_REQUESTS = 2
 # An endless animation may use two thirds of a core and this many bytes per
 # second after a short burst. Input lifts both limits.
 STREAM_BYTES = 4_000_000
@@ -140,7 +142,9 @@ class SharedPage(Page):
         self.visited = 0
 
     def list_downloads(self, browser, generation):
-        items = browser.chrome("return w.remoteTabDownloads(arguments[0])", self.download_since)
+        items = browser.chrome(
+            "return w.remoteTabDownloads(tab, arguments[0])", self.download_since
+        )
         self.downloads = {}
         result = []
         for item in items:
@@ -205,10 +209,12 @@ class Job:
         self.dispatched_generation = None
         self.created = time.monotonic()
         self.started = None
-        # Paints counted before the last look at a page this job waits for.
+        # How long this job may wait for its page to change, in milliseconds.
+        self.wait = fields.get("wait")
+        # Paints counted before the last look at the page.
         self.seen = None
         self.look_at = 0
-        self.until = 0
+        self.until = self.created + (self.wait or 0) / 1000
         # The view whose navigation is under way, until arrive() ends this job.
         self.view = None
 
@@ -373,17 +379,23 @@ class Service(Home):
 
     def release(self, tab, peer):
         # The next reply to this view brings its own frame.
-        for job in [j for j in self.waiting if j.tab == tab and j.who["peer"] == peer]:
+        for job in self.watching(tab, peer):
             self.waiting.remove(job)
-            job.conn.send(self.finish(job, self.still(job)))
+            view = job.page.viewers.get(peer)
+            reply = dict(
+                unchanged=True,
+                rev=view.tab.rev if view else job.q["rev"],
+                loginScope=job.page.scope,
+                newTabScope=self.scope,
+                ms=round((time.monotonic() - job.created) * 1000, 1),
+            )
+            if view and view.question:
+                reply["dialog"] = view.question
+            job.conn.send(self.finish(job, reply))
 
-    def still(self, job):
-        view = job.page.viewers[job.who["peer"]]
-        ms = round((time.monotonic() - job.started) * 1000, 1)
-        reply = dict(
-            unchanged=True, rev=view.tab.rev, loginScope=job.page.scope, newTabScope=self.scope, ms=ms
-        )
-        return dict(reply, dialog=view.question) if view.question else reply
+    def watching(self, tab, peer):
+        """Requests of one view, oldest first."""
+        return [job for job in self.waiting if job.tab == tab and job.who["peer"] == peer]
 
     def finish(self, job, meta):
         meta = dict(meta, id=job.rid)
@@ -507,7 +519,7 @@ class Service(Home):
             return duplicate, None
         for key in [k for k in self.runs if k[0] == peer]:
             del self.runs[key]
-        for job in self.jobs:
+        for job in [*self.jobs, *self.waiting]:
             if job.who and job.who["peer"] == peer:
                 job.cancelled = "revoked"
         self.settle(entry, "done")
@@ -570,6 +582,7 @@ class Service(Home):
         tab = name(q["tab"], 64)
         inner = q["command"]
         op = inner["op"]
+        wait = None
         if op == "sample":
             raise ValueError()
         files = op == "download" or (op == "inspect" and inner.get("includeDownloads") is True)
@@ -580,7 +593,7 @@ class Service(Home):
             if type(inner["offset"]) is not int or inner["offset"] < 0:
                 raise ValueError()
         elif op not in ("inspect", "snapshot"):
-            command(inner)
+            wait = command(inner).get("wait")
         control = files or not reads(inner)
         generation = q.get("generation")
         entry = None
@@ -602,11 +615,22 @@ class Service(Home):
             self.settle(entry, "refused", reason)
             job = Job(conn, rid, "reply", tab, who=who, entry=entry)
             return self.finish(job, {"refused": reason}), None
-        if who["role"] == "owner" and (op in FRAMES or op == "sync" and "wait" not in inner):
+        if who["role"] == "owner" and wait is None and (op in FRAMES or op == "sync"):
             self.release(tab, who["peer"])
-        job = Job(conn, rid, "command", tab, who=who, q=inner, entry=entry, control=control)
+        job = Job(conn, rid, "command", tab, who=who, q=inner, entry=entry, control=control, wait=wait)
         job.generation = generation
-        self.jobs.append(job)
+        if wait is None or who["role"] != "owner":
+            job.wait = None
+            self.jobs.append(job)
+            return None, None
+        # It never enters the queue. Real work of any tab goes first.
+        job.page = self.pages[tab]
+        view = job.page.viewers.get(who["peer"])
+        job.look_at = view.next if view else 0
+        if len(self.watching(tab, who["peer"])) >= VIEW_REQUESTS:
+            self.release(tab, who["peer"])
+        self.waiting.append(job)
+        self.guard.notify_all()
         return None, None
 
     def op_control(self, conn, rid, q):
@@ -795,53 +819,57 @@ class Service(Home):
                         self.guard.notify_all()
 
     def paints(self, page):
-        return self.browser.chrome("return w.remoteTabPaints()").get(str(page.id))
+        return self.browser.window("return w.remoteTabPaints()").get(str(page.id))
+
+    def due(self, late=0):
+        """A waiting view whose next look is due, or overdue by this many seconds."""
+        now = time.monotonic() - late
+        return next((j for j in self.waiting if j.tab not in self.loading and now >= j.look_at), None)
 
     def stirred(self):
         """The first waiting view whose page may have changed."""
         with self.guard:
-            waiting, painted, self.painted = list(self.waiting), self.painted, False
-        now = time.monotonic()
+            painted, self.painted = self.painted, False
         with self.lock:
             if self.stopping or self.failed:
                 return None
             try:
-                counts = self.browser.chrome("return w.remoteTabPaints()") if painted else {}
+                counts = self.browser.window("return w.remoteTabPaints()") if painted else {}
             except (BrowserError, ConnectionError, TimeoutError):
                 counts = {}
+        now = time.monotonic()
         with self.guard:
-            for job in waiting:
-                if painted and counts.get(str(job.page.id)) != job.seen:
-                    view = job.page.viewers[job.who["peer"]]
+            for job in self.waiting:
+                view = job.page.viewers.get(job.who["peer"])
+                if painted and view and counts.get(str(job.page.id)) != job.seen:
                     job.look_at = min(job.look_at, view.next)
-            job = next((job for job in self.waiting if now >= job.look_at), None)
-            if job and now < job.until:
+            if not (job := self.due()):
+                return None
+            if now < job.until:
                 # The oldest request of a view gets its next frame.
-                view = job.tab, job.who["peer"]
-                job = next(j for j in self.waiting if (j.tab, j.who["peer"]) == view)
-            if job:
-                self.waiting.remove(job)
-                if reason := self.check(job):
-                    self.refuse(job, reason)
-                    return None
-                self.active = job.tab
+                job = self.watching(job.tab, job.who["peer"])[0]
+            self.waiting.remove(job)
+            if reason := self.check(job):
+                self.refuse(job, reason)
+                return None
+            self.dispatch(job)
             return job
 
-    def park(self, job, seen):
+    def park(self, job, view, seen):
         """Keep an unchanged view waiting. False once its time is up or its access ended."""
         now = time.monotonic()
-        job.until = job.started + job.q["wait"] / 1000
         with self.guard:
             if now >= job.until or self.check(job):
                 return False
-            view = job.page.viewers[job.who["peer"]]
             if job.seen not in (None, seen):
                 view.missed()
             # A narrow capture says nothing about the rest of the page.
             soon = view.next if view.tab.partial else now + LOOK_SECONDS
-            job.seen, job.look_at = seen, min(soon, job.until)
             self.waiting.append(job)
             self.waiting.sort(key=lambda job: job.rid)
+            # One look answers for every request of the view.
+            for other in self.watching(job.tab, job.who["peer"]):
+                other.seen, other.look_at = seen, min(soon, other.until)
             self.active = None
             return True
 
@@ -862,9 +890,13 @@ class Service(Home):
         page.visited = time.monotonic()
         if self.selected is not page and not page.awake:
             page.awake = True
-            self.browser.target = page.id
-            self.browser.chrome(
-                "tab.preserveLayers(true);tab.docShellIsActive=true;tab.renderLayers=true"
+            self.browser.window(
+                """for (const b of w.gBrowser.browsers) if (b.browserId === arguments[0]) {
+                    b.preserveLayers(true)
+                    b.docShellIsActive = true
+                    b.renderLayers = true
+                }""",
+                page.id,
             )
 
     def rest(self):
@@ -878,13 +910,26 @@ class Service(Home):
             for page in pages:
                 page.awake = False
             with contextlib.suppress(BrowserError, ConnectionError, TimeoutError):
-                self.browser.chrome(
+                self.browser.window(
                     """for (const b of w.gBrowser.browsers) {
                         if (b !== w.gBrowser.selectedBrowser && arguments[0].includes(b.browserId))
                             b.docShellIsActive = false
                     }""",
                     [page.id for page in pages if page is not self.selected],
                 )
+
+    def dispatch(self, job):
+        # Under the guard, right after check(). A waiting view comes here again
+        # before every look, because control can have changed meanwhile.
+        job.page = job.page or self.pages[job.tab]
+        if job.kind == "command":
+            # check() verified the holder under this lock. Also require a
+            # viewer that knows how to mask local drafts.
+            record = self.records[job.tab]
+            job.private_input = record["private"] and job.q.get("loginEditor") == "codepoints"
+            job.dispatched_generation = record["generation"]
+        self.settle(job.entry, "dispatched")
+        self.active = job.tab
 
     def arrived(self):
         """The first navigation whose page can be read now."""
@@ -921,27 +966,29 @@ class Service(Home):
                 self.rest()
                 rest_at = time.monotonic() + LOOK_SECONDS
             with self.guard:
-                quiet = self.waiting and not self.upcoming()
-            if quiet and (job := self.stirred()):
-                started = time.monotonic()
+                look = self.waiting and (not self.upcoming() or self.due(PATIENCE))
+            if look and sleeping:
+                sleeping = False
+                self.set_active(True)
+            if look and (job := self.stirred()):
                 reply = self.execute(job)
                 idle_at = time.monotonic() + IDLE_SECONDS
                 if reply:
-                    job.page.viewers[job.who["peer"]].paced(started, len(reply[1]))
                     job.conn.send(*reply)
                 del job, reply
             with self.guard:
                 times = [look_at] if self.loading else []
-                times += [job.look_at for job in self.waiting]
+                times += [job.look_at for job in self.waiting if job.tab not in self.loading]
                 wake = min(times) if times else idle_at
                 timeout = None if wake is None else wake - time.monotonic()
                 self.guard.wait_for(
-                    lambda: self.upcoming() or self.stopping or self.painted and self.waiting, timeout
+                    lambda: self.upcoming() or self.stopping or self.painted and self.waiting or self.due(),
+                    timeout,
                 )
                 if self.stopping:
                     return
                 job = self.upcoming()
-                if not job and times:
+                if not job and (times or self.waiting):
                     continue
                 if job and job.kind == "reply":
                     self.urgent.popleft()
@@ -956,17 +1003,7 @@ class Service(Home):
                         self.refuse(job, reason)
                         continue
                     meta = None
-                    job.page = job.page or self.pages[job.tab]
-                    if job.kind == "command":
-                        # check() verified the holder under this lock. Also
-                        # require a viewer that knows how to mask local drafts.
-                        record = self.records[job.tab]
-                        job.private_input = (
-                            record["private"] and job.q.get("loginEditor") == "codepoints"
-                        )
-                        job.dispatched_generation = record["generation"]
-                    self.settle(job.entry, "dispatched")
-                    self.active = job.tab
+                    self.dispatch(job)
             if job is None:
                 sleeping = not sleeping
                 self.set_active(not sleeping)
@@ -991,6 +1028,7 @@ class Service(Home):
         outcome = "done"
         gone = False
         seen = None
+        began = time.monotonic()
         with self.lock:
             try:
                 if self.stopping or self.failed or job.view and job.tab not in self.records:
@@ -1012,7 +1050,7 @@ class Service(Home):
                     focus = not reads(job.q)
                     if page.handle:
                         self.shown(job.page) if focus else self.visit(job.page)
-                    if "wait" in job.q:
+                    if job.wait is not None:
                         seen = self.paints(page)
                     reply = self.perform(
                         page,
@@ -1064,10 +1102,14 @@ class Service(Home):
                     self.scratch_at = page.used
         if isinstance(page, View):
             known, page.question = page.question, meta.get("dialog")
-            if seen is not None and meta.get("unchanged") and known == page.question:
-                if self.park(job, seen):
-                    job.page.touched = time.monotonic()
-                    return None
+            if job.wait is None:
+                for view in job.page.viewers.values():
+                    view.eager()
+            elif not meta.get("unchanged"):
+                page.paced(began, len(data))
+            elif known == page.question and self.park(job, page, seen):
+                job.page.touched = time.monotonic()
+                return None
         with self.guard:
             self.active = None
             job.page.touched = time.monotonic()
@@ -1099,9 +1141,6 @@ class Service(Home):
             if meta.get("reset") and job.who["role"] == "owner":
                 # This host answers a waiting sync when the page changes.
                 meta["push"] = True
-            if job.who and job.who["role"] == "owner" and "wait" not in (job.q or {}):
-                for view in job.page.viewers.values():
-                    view.eager()
             meta["ms"] = round((time.monotonic() - job.started) * 1000, 1)
             meta = self.finish(job, meta)
             if self.failed:

@@ -36,8 +36,8 @@ Downloads.getList(Downloads.ALL).then(async list => {
     for (const { download } of tabs.get(key) || []) discard(download).catch(() => {})
     tabs.delete(key)
   })
-  w.remoteTabDownloads = since => {
-    const records = tabs.get(w.gBrowser.selectedBrowser.permanentKey) || []
+  w.remoteTabDownloads = (browser, since) => {
+    const records = tabs.get(browser.permanentKey) || []
     return records.flatMap(({ id, download: d }) => {
       if (!d.succeeded || !d.target.exists || d.target.size > limit || d.startTime.getTime() <= since)
         return []

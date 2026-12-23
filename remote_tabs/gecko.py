@@ -260,7 +260,7 @@ class Gecko:
 
     def active(self, visible):
         # Several watched tabs can be active at once. Wake the same ones again.
-        self.b.chrome(
+        self.b.window(
             """const active = arguments[0] ? this.resting ?? [] :
                 w.gBrowser.browsers.filter(b => b.docShellIsActive)
             for (const b of active) if (b.isConnected) b.docShellIsActive = arguments[0]

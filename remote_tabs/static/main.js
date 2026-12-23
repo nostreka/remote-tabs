@@ -413,7 +413,7 @@ async function refresh() {
   }
   background = true
   try {
-    await perform({ y, rev: surface.rev, stamp: scrollStamp, chain: push, ...surface.references, ...q }, false)
+    await perform({ y, rev: surface.rev, stamp: scrollStamp, chain: push && !q.force, ...surface.references, ...q }, false)
   } finally {
     background = false
     schedule(0)
@@ -664,7 +664,10 @@ async function perform(q, foreground, draft) {
     } else if (!foreground) {
       if (++frameErrors > 4) stop(errors[reason] || errors.render)
       else {
-        checkAt = now() + 360
+        // The host may already count on the frame that failed here. Only a
+        // forced sync builds on the last one this view has.
+        if (push) askFrame(360)
+        else checkAt = now() + 360
         scrolling = false
       }
     } else {

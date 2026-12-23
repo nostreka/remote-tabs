@@ -73,7 +73,7 @@ def open_tab(browser, owner, scope, languages, zone):
     browser.switch("content")
     before = browser.driver("WebDriver:GetWindowHandles")
     name = "remote-tabs-" + hashlib.sha256(json_bytes(owner)).hexdigest()
-    context = browser.chrome(
+    context = browser.window(
         """
         const [name, shared, languages, zone] = arguments
         // One Firefox serves one owner, so the language list can be global. The

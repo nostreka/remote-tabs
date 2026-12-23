@@ -11,7 +11,7 @@ import threading
 import time
 import unittest
 import zipfile
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -242,13 +242,12 @@ class HomeTest(unittest.TestCase):
             threading.Thread(target=home.serve_forever, args=(0.05,), daemon=True).start()
             stack.callback(home.shutdown)
             sock = stack.enter_context(socket.socket(socket.AF_UNIX))
-            sock.settimeout(30)
             sock.connect(home.server_address)
             source = stack.enter_context(sock.makefile("rb"))
             ids = iter(range(1000))
 
             replies = {}
-            writing, reading = threading.Lock(), threading.Lock()
+            writing, arrived = threading.Lock(), threading.Condition()
 
             def send(op, **params):
                 with writing:
@@ -256,16 +255,21 @@ class HomeTest(unittest.TestCase):
                     sock.sendall(protocol.json_bytes(dict(params, id=rid, op=op)) + b"\n")
                     return rid
 
-            def fetch(rid):
-                # A viewer has several requests open, some waiting for a change.
-                while True:
-                    with reading:
-                        if rid in replies:
-                            return replies.pop(rid)
+            def read():
+                with suppress(OSError, ValueError):
+                    while True:
                         packet = protocol.read_reply(source)
                         end = 4 + int.from_bytes(packet[:4], "big")
                         reply = json.loads(packet[4:end])
-                        replies[reply["id"]] = reply, packet[end:]
+                        with arrived:
+                            replies[reply["id"]] = reply, packet[end:]
+                            arrived.notify_all()
+
+            def fetch(rid):
+                # A viewer has several requests open, some waiting for a change.
+                with arrived:
+                    self.assertTrue(arrived.wait_for(lambda: rid in replies, 30))
+                    return replies.pop(rid)
 
             def receive(rid):
                 reply, self.data = fetch(rid)
@@ -275,6 +279,10 @@ class HomeTest(unittest.TestCase):
                 return receive(send(op, **params))
 
             self.send, self.receive, self.fetch = send, receive, fetch
+            reader = threading.Thread(target=read, daemon=True)
+            reader.start()
+            stack.callback(reader.join, 5)
+            stack.callback(sock.shutdown, socket.SHUT_RDWR)
 
             self.assertEqual(call("hello", protocol=1, role="broker")["lastId"], 0)
 
@@ -330,6 +338,11 @@ class HomeTest(unittest.TestCase):
             owner = {"role": "owner", "peer": "phone"}
             call("control", tab=tab, controller="owner", private=True, **{"as": owner})
             self.assertEqual(command(who, tab, 2, **read)["refused"], "private")
+            # The agent reads its other tab while Firefox shows the private one.
+            with home.lock:
+                select(home.browser, home.pages[tab].handle, home.pages[tab].id)
+                home.shown(home.pages[tab])
+            self.assertEqual(files(other), [])
             call("control", tab=tab, controller="executor", **{"as": owner})
             self.assertEqual(command(who, tab, 3, **read)["refused"], "expired")
             self.assertEqual(files(tab, 3), [])
@@ -964,6 +977,9 @@ class HomeTest(unittest.TestCase):
             first, second = ask(), ask()
             time.sleep(1.5)
             page = home.pages[tab]
+            with home.lock:
+                select(home.browser, page.handle, page.id, focus=False)
+                self.assertFalse(home.browser.content("return document.hidden"))
             for color in ("red", "blue"):
                 with home.lock:
                     select(home.browser, page.handle, page.id, focus=False)
