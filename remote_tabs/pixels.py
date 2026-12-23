@@ -47,6 +47,11 @@ def group(rects):
     return groups
 
 
+def pointer(data):
+    # Pass shared and retained frames to C without copying them.
+    return data if isinstance(data, bytes) else (c.c_char * len(data)).from_buffer(data)
+
+
 def workspace(size):
     # Reuse scratch space across captures. Untouched capacity costs no RAM.
     return (c.c_char * size).from_buffer(mmap.mmap(-1, size))
@@ -56,8 +61,8 @@ class Encoder:
     def __init__(self, width, height):
         self.lib = c.CDLL(str(Path(__file__).with_name("libpixels.so")))
         self.lib.changed.argtypes = [
-            c.c_char_p,
-            c.c_char_p,
+            c.c_void_p,
+            c.c_void_p,
             c.c_int,
             c.c_int,
             c.POINTER(Rect),
@@ -65,8 +70,8 @@ class Encoder:
         ]
         self.lib.changed.restype = c.c_int
         self.lib.encode.argtypes = [
-            c.c_char_p,
-            c.c_char_p,
+            c.c_void_p,
+            c.c_void_p,
             c.c_int,
             c.c_int,
             Rect,
@@ -78,7 +83,7 @@ class Encoder:
         self.jxl = False
         self.photo = getattr(self.lib, "encode_photo", None)
         if self.photo:
-            self.photo.argtypes = [c.c_char_p, *self.lib.encode.argtypes[2:]]
+            self.photo.argtypes = [c.c_void_p, *self.lib.encode.argtypes[2:]]
             self.photo.restype = c.c_size_t
         self.lib.separate.argtypes = [c.c_void_p, c.c_void_p, c.c_size_t]
         self.lib.combine.argtypes = [*self.lib.separate.argtypes, c.c_size_t, c.c_size_t]
@@ -112,6 +117,7 @@ class Encoder:
         # bounded, private reference cache, using the same two work buffers.
         if not raw or len(raw) > self.width * self.height * 4 or len(raw) % 4:
             raise ValueError("invalid strip size")
+        raw = pointer(raw)
         planar = bool(self.lib.separate(raw, self.rows, len(raw) // 4))
         source = self.rows if planar else raw
         n = self.lz4.LZ4_compress_fast(source, self.output, len(raw), len(self.output), 3)
@@ -136,6 +142,8 @@ class Encoder:
         h, rest = divmod(len(data), self.width * 4)
         if rest or not 1 <= h <= self.height or (base is not None and len(base) != len(data)):
             raise ValueError("invalid frame size")
+        data = pointer(data)
+        base = None if base is None else pointer(base)
         rects = [Rect(0, 0, self.width, h)]
         mask = None
         if base is not None:

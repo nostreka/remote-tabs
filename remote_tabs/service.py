@@ -834,7 +834,7 @@ class Service(Home):
                 self.firefox_stopped()
             finally:
                 page.used = time.monotonic()
-                if (self.browser.scratch / "frame.bgra").exists():
+                if self.browser.shared.used:
                     self.scratch_at = page.used
         with self.guard:
             self.active = None

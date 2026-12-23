@@ -218,7 +218,7 @@ class Home(socketserver.ThreadingUnixStreamServer):
                 return
             now = time.monotonic()
             if self.scratch_at and now - self.scratch_at > 1:
-                (self.browser.scratch / "frame.bgra").unlink(missing_ok=True)
+                self.browser.shared.release()
                 self.encoder.release()
                 self.scratch_at = None
             for page in list(self.pages.values()):
@@ -306,7 +306,7 @@ class Home(socketserver.ThreadingUnixStreamServer):
             return page.tab.request(q) if wait else page.tab.begin(q)
         finally:
             page.used = time.monotonic()
-            if (self.browser.scratch / "frame.bgra").exists():
+            if self.browser.shared.used:
                 self.scratch_at = page.used
 
     def arrive(self, page):

@@ -61,7 +61,6 @@ def geometry(state, child, frame):
 class Gecko:
     def __init__(self, browser):
         self.b = browser
-        self.raw = self.b.scratch / "frame.bgra"
         self.routes = {}
         self.points = {}
         self.pointer = None
@@ -272,23 +271,22 @@ class Gecko:
         )
 
     def image(self, rev, top=0, height=HEIGHT, *, viewport=True):
+        """Capture pixels in place. The next capture overwrites the returned view."""
+        shared = self.b.shared
+        shared.used = True
         result = self.b.chrome(
             SNAPSHOT,
             rev,
-            str(self.raw),
+            str(shared.path),
             WIDTH,
             height,
             top,
             DPR,
             viewport,
             WIDTH * HEIGHT * DPR**2 * 4,
+            shared.size,
             async_=True,
         )
         if result != "ok":
             raise BrowserError(result)
-        size = WIDTH * DPR * height * DPR * 4
-        with self.raw.open("rb") as frame:
-            data = frame.read(size)
-        if len(data) != size:
-            raise BrowserError("short frame")
-        return data
+        return shared.view(WIDTH * DPR * height * DPR * 4)

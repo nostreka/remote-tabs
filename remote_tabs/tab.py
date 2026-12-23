@@ -94,10 +94,10 @@ class Tab:
         self.partial = False
 
     def release_scratch(self):
-        # Only a new capture creates this file. Empty polls must not keep
-        # trimming the heap. Retain the acknowledged frame and strip cache.
-        if self.gecko.raw.exists():
-            self.gecko.raw.unlink()
+        # Empty polls must not keep trimming the heap. Retain the acknowledged
+        # frame and strip cache.
+        if self.b.shared.used:
+            self.b.shared.release()
             self.encode.release()
 
     def active(self, visible):
@@ -135,6 +135,16 @@ class Tab:
         ):
             del self.strips[next(iter(self.strips))]
         return self.serial
+
+    def keep(self, raw, patches, base):
+        # The next capture overwrites raw. Bring the previous copy up to date
+        # by copying only the rows that changed.
+        if base is None or base is not self.raw:
+            self.raw = bytearray(raw)
+        elif raw is not base:
+            for _, y, _, _, h in patches:
+                rows = slice(y * ROW, (y + h) * ROW)
+                memoryview(base)[rows] = raw[rows]
 
     def reference(self, q, y):
         if q.get("frame") and q["frame"] == self.frame and self.state.get("y") == y:
@@ -256,14 +266,13 @@ class Tab:
             if band:
                 a = top * DPR * ROW
                 b = a + len(raw)
-                patches, data = self.encode.patches(raw, base[a:b], offset=top * DPR)
-                if patches:
-                    raw = b"".join((memoryview(base)[:a], raw, memoryview(base)[b:]))
-                else:
+                patches, data = self.encode.patches(raw, memoryview(base)[a:b], offset=top * DPR)
+                memoryview(base)[a:b] = raw
+                if not patches:
                     # A different part of the page may have woken the poller.
                     # Check the whole viewport on the next poll before idling.
-                    raw = base
                     self.band = None
+                raw = base
             else:
                 if source == "frame":
                     base, shift = align(raw, base, self.state["height"], meta["height"])
@@ -276,7 +285,8 @@ class Tab:
                     if end - first <= 128:
                         self.band = (first, end - first)
             self.serial += 1
-            self.rev, self.frame, self.raw = rev, self.serial, raw
+            self.rev, self.frame = rev, self.serial
+            self.keep(raw, patches, base)
             route_changed = self.state.get("url") != meta["url"]
             self.state = meta
             answer = dict(meta, frame=self.frame, patches=patches, base=source, shift=shift)

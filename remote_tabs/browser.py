@@ -3,6 +3,7 @@
 
 import contextlib
 import json
+import mmap
 import os
 import shutil
 import socket
@@ -86,6 +87,28 @@ class BrowserError(RuntimeError):
     """Only propagate the error category. WebDriver messages can contain page data."""
 
 
+class Shared:
+    """Pixels of the latest capture. Firefox writes them, this process reads them in place."""
+
+    def __init__(self, path):
+        self.path = path
+        # The first capture of a page can cover two screens.
+        self.size = 2 * WIDTH * HEIGHT * DPR**2 * 4
+        self.used = False
+        with path.open("w+b") as f:
+            f.truncate(self.size)
+            self.map = mmap.mmap(f.fileno(), self.size)
+
+    def view(self, size):
+        return memoryview(self.map)[:size]
+
+    def release(self):
+        # Return the pages while both processes keep their mapping.
+        self.used = False
+        with contextlib.suppress(OSError):
+            self.map.madvise(mmap.MADV_REMOVE)
+
+
 @dataclass
 class Load:
     id: int
@@ -100,9 +123,9 @@ class Browser:
         self.reader = sock.makefile("rb")
         self.sequence = 0
         self.context = "content"
-        self.scratch = scratch
         # Firefox keeps this file while any page waits for an answer.
         self.asking = scratch / "asking"
+        self.shared = Shared(scratch / "frame.bgra")
         if self.receive().get("applicationType") != "gecko":
             raise BrowserError("unexpected driver")
         res = self.driver(

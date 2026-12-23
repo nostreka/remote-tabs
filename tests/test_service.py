@@ -10,6 +10,7 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from remote_tabs import home, protocol, service
@@ -24,7 +25,7 @@ class Browser:
     version, platform = "test", "test"
 
     def __init__(self, scratch):
-        self.scratch = scratch
+        self.shared = SimpleNamespace(used=False)
 
     def running(self):
         return True
