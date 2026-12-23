@@ -44,7 +44,7 @@ The socket (`0600`) trusts the broker to authenticate callers, enforce control a
 
 For native single-choice lists, `inspect` and `snapshot` include option IDs, labels, values and selection and disabled states. The broker resolves the requested value or label and sends `select {rev, id, x, v, y, option}` with the option ID or `null` to clear the selection. Firefox checks the live control and option before changing either. A truncated list only offers the options in the reply.
 
-By default each environment and thread pair gets a Firefox container. The owner can choose shared site storage for new tabs across threads. Changing this preference leaves open tabs in their original containers. The profile, persistent site data and preference survive a clean restart. Live documents, drafts and history survive a viewer disconnect while Firefox keeps running. After a short interruption the embedded viewer reconnects to the existing tab. It never replays input or navigation. Restarting Firefox does not reopen those tabs. Stop the host with Ctrl+C.
+By default each environment and thread pair gets a Firefox container. The owner can choose shared site storage for new tabs across threads. Changing this preference leaves open tabs in their original containers. The profile, persistent site data and preference survive a clean restart. Live documents, drafts and history survive a viewer disconnect while Firefox keeps running. After a short interruption the embedded viewer reconnects to the existing tab. It never replays input or navigation. Restarting Firefox does not reopen those tabs. With `--service`, a tab closes after four hours without a command or a viewer. Stop the host with Ctrl+C.
 
 ## Browser service
 
