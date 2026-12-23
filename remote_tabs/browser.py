@@ -117,6 +117,8 @@ class Browser:
         self.driver("Marionette:AcceptConnections", value=False)
         self.driver("WebDriver:SetTimeouts", script=10000)
         self.chrome((HERE / "loads.js").read_text())
+        # The viewer draws native lists. Never leave an invisible popup open here.
+        self.chrome("ChromeUtils.unregisterWindowActor('Select')")
         self.fit()
 
     def fit(self):

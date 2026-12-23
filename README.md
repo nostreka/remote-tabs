@@ -44,6 +44,8 @@ The socket (`0600`) trusts the broker to authenticate callers, enforce control a
 
 For native single-choice lists, `inspect` and `snapshot` include option IDs, labels, values and selection and disabled states. The broker resolves the requested value or label and sends `select {rev, id, x, v, y, option}` with the option ID or `null` to clear the selection. Firefox checks the live control and option before changing either. A truncated list only offers the options in the reply.
 
+For people, a `point` or a Space `key` that would open a native list returns `choices` instead of a new image: `{id, name, x, v, y, box, groups: [{label, options: [{id, label, selected, disabled}]}]}`. A `label` of `null` holds the options outside any group. Firefox never opens its own popup, and a page that cancels the click gets no list. The viewer shows the choices and answers with the same `select`, using the returned `id`, `x`, `v` and `y`. If the control or that option changed in the meantime, the reply is `moved` or `option` and nothing is selected. `select` also accepts the `frame` and `strips` of a `point`, so its reply can be a delta. `tabstop.list` marks a focused control that opens this way. Lists inside embedded frames return no `choices` yet.
+
 By default each environment and thread pair gets a Firefox container. The owner can choose shared site storage for new tabs across threads. Changing this preference leaves open tabs in their original containers. The profile, persistent site data and preference survive a clean restart. Live documents, drafts and history survive a viewer disconnect while Firefox keeps running. After a short interruption the embedded viewer reconnects to the existing tab. It never replays input or navigation. Restarting Firefox does not reopen those tabs. With `--service`, a tab closes after four hours without a command or a viewer. Stop the host with Ctrl+C.
 
 ## Browser service
@@ -102,7 +104,7 @@ Thread mode sends a bounded text sample and up to 130 named controls from the cu
 
 - Scroll the article quickly, reverse direction and follow a link. Use the viewer’s back button to return. Home and End jump to the beginning and end of the document.
 - Turn on **+120 ms** to add a nominal 60 ms before each request and 60 ms after the response. The footer reports the last image update, including transfer and decode. Local scroll frames and keystrokes have their own timing.
-- Press Tab or Shift+Tab to move through the page’s controls. Enter follows a focused link or activates a button. Space activates a focused button. Escape clears the keyboard highlight, then Shift+Tab returns to the viewer toolbar.
+- Press Tab or Shift+Tab to move through the page’s controls. Enter follows a focused link or activates a button. Space activates a focused button. On a native list, Enter, Space and the up and down arrows open it. Type to find an option, press Enter to choose or Escape to close. Escape clears the keyboard highlight, then Shift+Tab returns to the viewer toolbar.
 - Use the magnifier or Ctrl/⌘+F to find text. Enter and Shift+Enter move through matches. Drag across text or double-click a word in a paragraph. Use Ctrl/⌘+C to copy plain text.
 - Choose **Próba**. Paste multiple lines into the notes field or type in the search box. **Przesuń treść** inserts and removes a banner. The two buttons that trade places on hover exercise the stale-click check.
 

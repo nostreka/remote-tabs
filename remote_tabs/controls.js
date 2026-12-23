@@ -332,7 +332,12 @@ function insert(q) {
 function dispatchKey(key, shift = false) {
   const tip = Cc['@mozilla.org/text-input-processor;1'].createInstance(Ci.nsITextInputProcessor)
   if (!tip.beginInputTransactionForTests(window)) return false
-  const event = new window.KeyboardEvent('', { key, code: key === ' ' ? 'Space' : key })
+  const event = new window.KeyboardEvent('', {
+    key,
+    code: key === ' ' ? 'Space' : key,
+    // Firefox derives the code of a named key, but not of a printable one.
+    keyCode: key === ' ' ? 32 : 0,
+  })
   const flags = key === ' ' ? 0 : tip.KEY_NON_PRINTABLE_KEY
   const modifier = tip.KEY_NON_PRINTABLE_KEY | tip.KEY_DONT_DISPATCH_MODIFIER_KEY_EVENT
   const left = new window.KeyboardEvent('', { key: 'Shift', code: 'ShiftLeft' })
@@ -349,7 +354,11 @@ function dispatchKey(key, shift = false) {
 function tabstop() {
   const el = activeElement()
   if (!el || el.disabled || protectedField(el) || editable(el) || action(el) !== el) return null
-  return { id: identity(el), space: !el.matches('a[href],[role="link"]') }
+  return {
+    id: identity(el),
+    space: !el.matches('a[href],[role="link"]'),
+    list: el.matches('select:not([multiple])') && el.size <= 1,
+  }
 }
 
 async function key(q) {
@@ -364,7 +373,10 @@ async function key(q) {
         return { refused: 'focus' }
     }
   } else if (!tab) return { refused: 'focus' }
-  if (!dispatchKey(q.key, q.shift)) return { refused: 'focus' }
+  let sent
+  const list = opened(q, () => (sent = dispatchKey(q.key, q.shift)))
+  if (!sent) return { refused: 'focus' }
+  if (list) return { choices: list }
   // Autocomplete widgets often update their input in a microtask.
   if (q.key === 'ArrowDown' || q.key === 'ArrowUp') await settled()
   if (tab && !document.hasFocus()) {
@@ -430,12 +442,56 @@ function hiddenOption(option) {
   )
 }
 
+// Firefox asks its own window to show a list, which nobody can see. Browser
+// turned that popup off. Run the input and read the list it asked for, so a
+// page that cancels the click or draws its own menu keeps working.
+function opened(q, input) {
+  let el = null
+  const show = event => (el = event.composedTarget)
+  const chrome = window.docShell.chromeEventHandler
+  chrome.addEventListener('mozshowdropdown', show, true)
+  try {
+    input()
+  } finally {
+    chrome.removeEventListener('mozshowdropdown', show, true)
+  }
+  if (q.embedded || !el?.isConnected || protectedField(el)) return null
+  const box = rect(el.getBoundingClientRect())
+  const middle = (start, size, limit) =>
+    Math.floor((Math.max(start, 0) + Math.min(start + size, limit)) / 2)
+  let x = middle(box[0], box[2], innerWidth),
+    v = middle(box[1], box[3], innerHeight)
+  if (q.op === 'point' && action(at(q.x, q.v)) === el) ({ x, v } = q)
+  if (action(at(x, v)) !== el) return null
+  const groups = []
+  let last // undefined until the first option, null outside a group
+  for (const option of el.options) {
+    if (hiddenOption(option)) continue
+    const group = option.closest('optgroup')
+    if (group !== last) {
+      groups.push({ label: group && group.label.toWellFormed(), options: [] })
+      last = group
+    }
+    groups.at(-1).options.push({
+      id: identity(option),
+      label: option.label.slice(0, 1000).toWellFormed(),
+      selected: option.selected,
+      disabled: option.matches(':disabled'),
+    })
+  }
+  // Sites often lay a transparent native list over their own styling.
+  store.opened = el
+  const name = projectedControl(el, 0, x, v, { remaining: 0 })?.name
+  return { id: identity(el), name, x, v, y: scrollY, box, groups }
+}
+
 function selectOption(q) {
   const node = at(q.x, q.v)
   const el = action(node)
   if (!(el instanceof window.HTMLSelectElement) || el.multiple || identity(el) !== q.id)
     return { refused: 'moved' }
-  if (!exposed(el) || protectedField(node) || protectedField(el) || el.matches(':disabled'))
+  const visible = exposed(el) || el === store.opened
+  if (!visible || protectedField(node) || protectedField(el) || el.matches(':disabled'))
     return { refused: 'protected' }
   let index = -1
   if (q.option !== null) {
@@ -516,8 +572,11 @@ async function interact(q) {
   if (current.blocked) return { refused: 'protected' }
   if (q.embedded && !exposed(at(x, v))) return { refused: 'moved' }
   if (q.op === 'point' && (!q.id || current.id !== q.id)) return { refused: 'moved' }
-  mouse('mousedown', x, v, 1)
-  mouse('mouseup', x, v)
+  const list = opened(q, () => {
+    mouse('mousedown', x, v, 1)
+    mouse('mouseup', x, v)
+  })
+  if (list) return { choices: list }
   return { focus: field(true) }
 }
 

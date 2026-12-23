@@ -112,7 +112,9 @@ def command(d):
             q.update(deltaY=number("deltaY", 34_000_000, minimum=-34_000_000, fraction=True))
         else:
             q.update(top=number("top", 34_000_000, fraction=True))
-    if op in ("sync", "point", "wheel", "key", "escape", "dialog"):
+    if op in ("sync", "point", "wheel", "key", "escape", "dialog") or (
+        op == "select" and "frame" in d
+    ):
         ids = d.get("strips", [])
         if (
             type(ids) is not list
