@@ -551,12 +551,18 @@ class ServiceTest(unittest.TestCase):
         (self.state / "new-tabs").write_text("shared")
         self.start()
         peer = self.peer()
-        self.assertEqual(peer.hello()["settings"], {"scope": "shared", "revision": 0})
+        self.assertEqual(
+            peer.hello()["settings"],
+            {"scope": "shared", "revision": 0, "languages": [], "timeZone": None},
+        )
         agent = self.agent(peer)
         owner = {"role": "owner", "peer": "phone"}
         first = self.open(peer, agent)
         changed = peer.call("settings", scope="thread", revision=0, **{"as": owner})
-        self.assertEqual(changed["settings"], {"scope": "thread", "revision": 1})
+        self.assertEqual(
+            changed["settings"],
+            {"scope": "thread", "revision": 1, "languages": [], "timeZone": None},
+        )
         stale = peer.call("settings", scope="shared", revision=0, **{"as": owner})
         self.assertEqual((stale["refused"], stale["settings"]["scope"]), ("stale", "thread"))
         self.assertEqual(
@@ -565,7 +571,7 @@ class ServiceTest(unittest.TestCase):
         second = self.open(peer, agent)
         partitions = {r["tab"]: r["partition"] for r in peer.call("catalog")["catalog"]["tabs"]}
         self.assertEqual(partitions, {first: "shared", second: "thread"})
-        self.assertEqual(home.load_settings(self.state / "new-tabs"), ("thread", 1))
+        self.assertEqual(home.load_settings(self.state / "new-tabs"), ("thread", 1, home.locale({})))
 
 
 if __name__ == "__main__":
