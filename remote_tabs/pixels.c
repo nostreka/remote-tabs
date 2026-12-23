@@ -74,6 +74,51 @@ int changed(const uint8_t *pixels, const uint8_t *base, int width, int height,
     return count;
 }
 
+// A dragged map is the previous picture, moved. Find the part that changed and
+// matches its old self at (dx, dy). Returns how many samples need the move, or
+// zero if it would harm about as many as it helps.
+int moved(const uint8_t *pixels, const uint8_t *base, int width, int height,
+          int dx, int dy, Rect *out) {
+    enum { STEP = 8 };
+    const uint32_t *now = (const uint32_t *)pixels, *old = (const uint32_t *)base;
+    int left = dx > 0 ? dx : 0, right = dx < 0 ? width + dx : width;
+    int top = dy > 0 ? dy : 0, bottom = dy < 0 ? height + dy : height;
+    int gain = 0, loss = 0, x0 = right, y0 = bottom, x1 = left, y1 = top;
+    for (int y = top; y < bottom; y += STEP) {
+        const uint32_t *a = now + (size_t)y * width, *b = old + (size_t)y * width;
+        const uint32_t *from = old + (size_t)(y - dy) * width;
+        for (int x = left + y % 7; x < right; x += STEP) {
+            if (a[x] == b[x] || a[x] != from[x - dx]) continue;
+            gain++;
+            if (x < x0) x0 = x;
+            if (x >= x1) x1 = x + 1;
+            if (y < y0) y0 = y;
+            if (y >= y1) y1 = y + 1;
+        }
+    }
+    for (int y = y0; y < y1; y += STEP) {
+        const uint32_t *a = now + (size_t)y * width, *b = old + (size_t)y * width;
+        const uint32_t *from = old + (size_t)(y - dy) * width;
+        for (int x = x0; x < x1; x += STEP) loss += a[x] == b[x] && a[x] != from[x - dx];
+    }
+    if (gain <= loss * 2) return 0;
+    x0 = x0 - STEP > left ? x0 - STEP : left;
+    y0 = y0 - STEP > top ? y0 - STEP : top;
+    x1 = x1 + STEP < right ? x1 + STEP : right;
+    y1 = y1 + STEP < bottom ? y1 + STEP : bottom;
+    *out = (Rect){x0, y0, x1 - x0, y1 - y0};
+    return gain;
+}
+
+// Move a part of the picture in place, as the viewer does on its canvas.
+void move(uint8_t *base, int width, Rect from, int dx, int dy) {
+    for (int i = 0; i < from.height; i++) {
+        int row = from.y + (dy > 0 ? from.height - 1 - i : i);
+        memmove(base + ((size_t)(row + dy) * width + from.x + dx) * 4,
+                base + ((size_t)row * width + from.x) * 4, (size_t)from.width * 4);
+    }
+}
+
 static int fits(Rect r, int width, int height) {
     return r.x >= 0 && r.y >= 0 && r.width > 0 && r.height > 0 &&
            r.x <= width - r.width && r.y <= height - r.height;

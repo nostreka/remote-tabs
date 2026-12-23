@@ -10,6 +10,10 @@ from pathlib import Path
 from typing import NamedTuple
 
 
+# Move pixels only if this many samples need it. Each stands for 64 pixels.
+MOVED = 64
+
+
 class Block(NamedTuple):
     data: bytes
     planar: bool
@@ -85,6 +89,10 @@ class Encoder:
         if self.photo:
             self.photo.argtypes = [c.c_void_p, *self.lib.encode.argtypes[2:]]
             self.photo.restype = c.c_size_t
+        self.lib.moved.argtypes = [*self.lib.changed.argtypes[:4], c.c_int, c.c_int, c.POINTER(Rect)]
+        self.lib.moved.restype = c.c_int
+        self.lib.move.argtypes = [c.c_void_p, c.c_int, Rect, c.c_int, c.c_int]
+        self.lib.move.restype = None
         self.lib.separate.argtypes = [c.c_void_p, c.c_void_p, c.c_size_t]
         self.lib.combine.argtypes = [*self.lib.separate.argtypes, c.c_size_t, c.c_size_t]
         self.lib.separate.restype = c.c_int
@@ -145,6 +153,28 @@ class Encoder:
             self.lib.combine(self.rows, self.output, n // 4, offset // 4, (end + 3) // 4)
             return self.output[offset:end]
         return self.rows[offset:end]
+
+    def follow(self, data, base, ways):
+        """Move the part of base that followed the pointer in one of these ways.
+
+        Returns it as [x, y, w, h, dx, dy], or None if too little of the picture moved.
+        """
+        now, old = pointer(data), pointer(base)
+        best, found = MOVED, None
+        for dx, dy in ways:
+            to = Rect()
+            gain = self.lib.moved(now, old, self.width, self.height, dx, dy, to)
+            if gain > best:
+                # Only pixels that stay inside the part have a source and a place.
+                x, y = max(to.x, to.x - dx), max(to.y, to.y - dy)
+                w = min(to.x + to.w, to.x + to.w - dx) - x
+                h = min(to.y + to.h, to.y + to.h - dy) - y
+                if w > 0 and h > 0:
+                    best, found = gain, [x, y, w, h, dx, dy]
+        if found:
+            *part, dx, dy = found
+            self.lib.move(old, self.width, Rect(*part), dx, dy)
+        return found
 
     def patches(self, data, base=None, *, offset=0, single_png=False):
         h, rest = divmod(len(data), self.width * 4)

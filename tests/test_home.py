@@ -2132,6 +2132,7 @@ class HomeTest(unittest.TestCase):
         with self.drags() as d, self.shown(d) as (look, drag):
             log = drag((200, 150), (120, 100), (260, 170), ms=900)
             self.assertEqual(d["state"]()["map"], [60, 20])
+            self.assertGreater(sum("followed" in reply for _, _, reply in log), 0)
             self.assert_exact(d, look)
             self.assertNotIn("drag", {op for op, _, _ in log})
 

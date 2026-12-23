@@ -389,6 +389,10 @@ export class Surface {
       }
     }
     if (r.shift) ctx.drawImage(live, 0, r.shift)
+    if (r.followed) {
+      const [x, y, w, h, dx, dy] = r.followed
+      ctx.drawImage(live, x, y, w, h, x + dx, y + dy, w, h)
+    }
     for (let i = 0; i < images.length; i++) {
       const [x, y] = r.patches[i]
       ctx.drawImage(images[i], x, y)
@@ -396,7 +400,7 @@ export class Surface {
     // Only a viewport assembled from these exact strip IDs can lend
     // pixels back to them. Drop the history on a shift or a full repaint.
     if (Array.isArray(r.base)) this.correction = { bases: r.base, parts }
-    else if (this.correction && r.base === 'frame' && !r.shift) this.correction.parts.push(...parts)
+    else if (this.correction && r.base === 'frame' && !r.shift && !r.followed) this.correction.parts.push(...parts)
     else this.correction = null
     if (this.correction && !canReplay(this.correction.parts, 1)) this.correction = null
     this.frame = r.frame
