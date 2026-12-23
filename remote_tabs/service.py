@@ -20,7 +20,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .browser import BrowserError
+from .browser import LOAD_POLL, BrowserError
 from .gecko import Gecko
 from .home import IDLE_SECONDS, SCOPES, Client, Home, Page, open_tab
 from .protocol import address, command, packet
@@ -158,6 +158,9 @@ class Job:
         self.cancelled = None
         self.private_input = False
         self.dispatched_generation = None
+        self.started = None
+        # The view whose navigation is under way, until arrive() ends this job.
+        self.view = None
 
 
 class Nobody:
@@ -186,6 +189,9 @@ class Service(Home):
         self.broker = None
         self.draining = False
         self.active = None
+        # Navigations waiting for their page, by tab. Only the Gecko thread
+        # changes this, under the guard. Other tabs keep using Firefox.
+        self.loading = {}
         super().__init__(state, browser, Broker)
         threading.Thread(target=self.gecko_loop, daemon=True).start()
         threading.Thread(target=self.close_unused, daemon=True).start()
@@ -658,7 +664,7 @@ class Service(Home):
                 if self.guard.wait_for(lambda: self.stopping, UNUSED_SECONDS / 60):
                     return
                 now = time.monotonic()
-                busy = {job.tab for job in self.jobs}
+                busy = {job.tab for job in self.jobs} | self.loading.keys()
                 for tab, record in list(self.records.items()):
                     page = self.pages[tab]
                     if (
@@ -671,25 +677,60 @@ class Service(Home):
                         self.urgent.append(Job(Nobody, None, "close", tab, page=page))
                         self.guard.notify_all()
 
+    def upcoming(self):
+        if self.urgent:
+            return self.urgent[0]
+        # Work for one tab stays in order, so it waits for that tab's page.
+        return next((job for job in self.jobs if job.tab not in self.loading), None)
+
+    def arrived(self):
+        """The first navigation whose page can be read now."""
+        with self.lock:
+            for job in self.loading.values():
+                if self.stopping or self.failed or job.tab not in self.records:
+                    return job
+                try:
+                    if job.view.tab.loaded():
+                        return job
+                except BrowserError:
+                    return job
+                except (ConnectionError, TimeoutError):
+                    self.firefox_stopped()
+                    return job
+        return None
+
     def gecko_loop(self):
         idle_at = None
+        look_at = 0
         sleeping = False
         while True:
+            if self.loading and time.monotonic() >= look_at:
+                if job := self.arrived():
+                    with self.guard:
+                        del self.loading[job.tab]
+                        self.active = job.tab
+                    job.conn.send(*self.execute(job))
+                    idle_at = time.monotonic() + IDLE_SECONDS
+                    del job
+                look_at = time.monotonic() + LOAD_POLL
             with self.guard:
-                timeout = None if idle_at is None else idle_at - time.monotonic()
-                self.guard.wait_for(lambda: self.urgent or self.jobs or self.stopping, timeout)
+                wake = look_at if self.loading else idle_at
+                timeout = None if wake is None else wake - time.monotonic()
+                self.guard.wait_for(lambda: self.upcoming() or self.stopping, timeout)
                 if self.stopping:
                     return
-                queue = self.urgent or self.jobs
-                if queue and queue[0].kind == "reply":
-                    job = queue.popleft()
+                job = self.upcoming()
+                if not job and self.loading:
+                    continue
+                if job and job.kind == "reply":
+                    self.urgent.popleft()
                     meta = self.finish(job, job.reply() if callable(job.reply) else job.reply)
-                elif not queue or sleeping:
+                elif not job or sleeping:
                     # Timeout or first job after a pause. Leave the job in
                     # the queue so a takeover during wake-up still fences it.
                     job = None
                 else:
-                    job = queue.popleft()
+                    (self.urgent if job.kind == "close" else self.jobs).remove(job)
                     if job.kind != "close" and (reason := self.check(job)):
                         self.refuse(job, reason)
                         continue
@@ -714,23 +755,27 @@ class Service(Home):
                 job.conn.send(meta)
                 del job, meta
                 continue
-            meta, data = self.execute(job)
+            reply = self.execute(job)
             idle_at = time.monotonic() + IDLE_SECONDS
-            job.conn.send(meta, data)
+            if reply:
+                job.conn.send(*reply)
             # The next request can be minutes away. Do not retain the last
             # keystroke or image in the idle Gecko thread.
-            del job, meta, data
+            del job, meta, reply
 
     def execute(self, job):
-        start = time.monotonic()
-        page = job.page
+        """Run one job, or end a navigation whose page arrived. None means its page is loading."""
+        job.started = job.started or time.monotonic()
+        page = job.view or job.page
         outcome = "done"
         gone = False
         with self.lock:
             try:
-                if self.stopping or self.failed:
+                if self.stopping or self.failed or job.view and job.tab not in self.records:
                     raise BrowserError("stopping")
-                if job.kind == "close":
+                if job.view:
+                    meta, data = self.arrive(page)
+                elif job.kind == "close":
                     self.destroy(page)
                     meta, data = {"closed": True}, b""
                 elif job.q["op"] == "download":
@@ -740,9 +785,16 @@ class Service(Home):
                 else:
                     if job.who["role"] == "owner" and page.handle:
                         page = page.viewer(job.who["peer"], self.browser, self.encoder)
-                    meta, data = self.perform(
-                        page, page.key, job.q, private_input=job.private_input
+                    reply = self.perform(
+                        page, page.key, job.q, private_input=job.private_input, wait=False
                     )
+                    if reply is None:
+                        job.view = page
+                        with self.guard:
+                            self.active = None
+                            self.loading[job.tab] = job
+                        return None
+                    meta, data = reply
                     if job.q["op"] == "inspect" and job.q.get("includeDownloads") is True and page.handle:
                         meta["downloads"] = page.list_downloads(self.browser, job.dispatched_generation)
                     if not page.handle and meta.get("refused") == "expired":
@@ -800,7 +852,7 @@ class Service(Home):
                 meta, data = {"refused": "controller" if record else "expired"}, b""
             if job.kind != "close":
                 meta.update(loginScope=page.scope, newTabScope=self.scope)
-            meta["ms"] = round((time.monotonic() - start) * 1000, 1)
+            meta["ms"] = round((time.monotonic() - job.started) * 1000, 1)
             meta = self.finish(job, meta)
             if self.failed:
                 for queued in self.jobs:

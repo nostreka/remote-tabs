@@ -9,6 +9,7 @@ import socket
 import subprocess
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from .gateway import gateway
@@ -16,6 +17,8 @@ from .protocol import DPR, HEIGHT, WIDTH
 
 CHROME = 'const w=Services.wm.getMostRecentWindow("navigator:browser");'
 HERE = Path(__file__).parent
+LOAD_SECONDS = 20
+LOAD_POLL = 0.025
 
 
 def preferences(base, port):
@@ -83,6 +86,13 @@ class BrowserError(RuntimeError):
     """Only propagate the error category. WebDriver messages can contain page data."""
 
 
+@dataclass
+class Load:
+    id: int
+    deadline: float
+    failed: bool = False
+
+
 class Browser:
     def __init__(self, sock, scratch, process):
         self.process = process
@@ -95,15 +105,16 @@ class Browser:
             raise BrowserError("unexpected driver")
         res = self.driver(
             "WebDriver:NewSession",
-            pageLoadStrategy="eager",
+            pageLoadStrategy="none",
             unhandledPromptBehavior="dismiss",
         )
-        if res["capabilities"]["pageLoadStrategy"] != "eager":
+        if res["capabilities"]["pageLoadStrategy"] != "none":
             raise BrowserError("unexpected page load strategy")
         self.version = res["capabilities"]["browserVersion"]
         self.platform = res["capabilities"]["platformName"]
         self.driver("Marionette:AcceptConnections", value=False)
-        self.driver("WebDriver:SetTimeouts", pageLoad=20000, script=10000)
+        self.driver("WebDriver:SetTimeouts", script=10000)
+        self.chrome((HERE / "loads.js").read_text())
         self.fit()
 
     def fit(self):
@@ -179,12 +190,27 @@ class Browser:
         self.switch("chrome")
         return self._execute(CHROME + script, args, async_)
 
-    def navigate(self, action, url=None):
+    def start(self, action, url=None):
+        """Start a navigation in the selected tab. loaded() tells when its page can be read."""
         command = {"go": "Navigate", "back": "Back", "forward": "Forward", "reload": "Refresh"}[
             action
         ]
+        load = Load(self.chrome("return w.remoteTabLoads.start()"), time.monotonic() + LOAD_SECONDS)
         self.switch("content")
         self.driver("WebDriver:" + command, **({"url": url} if url else {}))
+        return load
+
+    def loaded(self, load):
+        # Works for any tab, whichever one is selected. A page that never
+        # finishes counts as loaded in the end, so its current state is shown.
+        state = self.chrome("return w.remoteTabLoads.state(arguments[0])", load.id)
+        load.failed = state == "failed"
+        return state != "loading" or time.monotonic() >= load.deadline
+
+    def navigate(self, action, url=None):
+        load = self.start(action, url)
+        while not self.loaded(load):
+            time.sleep(LOAD_POLL)
 
 
 @contextlib.contextmanager

@@ -24,10 +24,18 @@ from remote_tabs.viewer import LocalServer
 
 
 class Site(BaseHTTPRequestHandler):
+    asked, answer = threading.Event(), threading.Event()
+
     def log_message(self, *_):
         pass
 
     def do_GET(self):
+        if self.path == "/slow":
+            self.asked.set()
+            self.answer.wait(15)
+        elif self.path == "/empty":
+            self.send_response(204)
+            return self.end_headers()
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         self.end_headers()
@@ -61,7 +69,7 @@ class HomeTest(unittest.TestCase):
             self.enterContext(patch.object(module, "address", self.only_fixture))
 
     def only_fixture(self, url):
-        if url != self.url:
+        if not url.startswith(self.url):
             raise ValueError()
         return url
 
@@ -177,15 +185,26 @@ class HomeTest(unittest.TestCase):
             source = stack.enter_context(sock.makefile("rb"))
             ids = iter(range(1000))
 
-            def call(op, **params):
+            replies = {}
+
+            def send(op, **params):
                 rid = next(ids)
                 sock.sendall(protocol.json_bytes(dict(params, id=rid, op=op)) + b"\n")
-                packet = protocol.read_reply(source)
-                end = 4 + int.from_bytes(packet[:4], "big")
-                self.data = packet[end:]
-                reply = json.loads(packet[4:end])
-                self.assertEqual(reply["id"], rid)
+                return rid
+
+            def receive(rid):
+                while rid not in replies:
+                    packet = protocol.read_reply(source)
+                    end = 4 + int.from_bytes(packet[:4], "big")
+                    reply = json.loads(packet[4:end])
+                    replies[reply["id"]] = reply, packet[end:]
+                reply, self.data = replies.pop(rid)
                 return reply
+
+            def call(op, **params):
+                return receive(send(op, **params))
+
+            self.send, self.receive = send, receive
 
             self.assertEqual(call("hello", protocol=1, role="broker")["lastId"], 0)
 
@@ -535,6 +554,28 @@ class HomeTest(unittest.TestCase):
                     return a.value === "3" && b.value === "7" && !other.value
                 """)
                 )
+
+    def test_slow_page(self):
+        """A site that does not answer must not hold other tabs or its own takeover, and a response without a page must keep the current one."""
+        with self.broker() as (_, call, agent, command):
+            who = agent("host", "a")
+            owner = {"role": "owner", "peer": "phone"}
+            tab = call("open", url=self.url, **{"as": who})["tab"]
+            slow = self.send("open", url=self.url + "slow", **{"as": who})
+            self.assertTrue(Site.asked.wait(10))
+            start = time.monotonic()
+            self.assertEqual(command(who, tab, op="inspect")["title"], "Fixture")
+            call("control", tab=tab, controller="owner", **{"as": owner})
+            (row,) = [t for t in call("catalog")["catalog"]["tabs"] if t["state"] == "opening"]
+            taken = call("control", tab=row["tab"], controller="owner", **{"as": owner})
+            self.assertEqual(taken["record"]["generation"], 2)
+            self.assertLess(time.monotonic() - start, 3)
+            Site.answer.set()
+            opened = self.receive(slow)
+            self.assertEqual((opened["outcome"], opened["record"]["title"]), ("done", "Fixture"))
+            go = dict(op="go", url=self.url + "empty", metadataOnly=True)
+            kept = command(owner, tab, 2, **go)
+            self.assertEqual((kept["outcome"], kept["url"]), ("done", self.url))
 
     def test_service(self):
         """One broker must drive real tabs: containers per host and thread, agent input, owner takeover with pixels and close."""

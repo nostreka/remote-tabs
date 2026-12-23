@@ -240,8 +240,9 @@ class Home(socketserver.ThreadingUnixStreamServer):
             return {"closed": True}, b""
         return self.perform(page, key, q)
 
-    def perform(self, page, key, q, *, private_input=False):
+    def perform(self, page, key, q, *, private_input=False, wait=True):
         # One Gecko command for one page. The caller holds the browser lock.
+        # Without wait, a navigation returns None and the caller ends it with arrive().
         op = q["op"]
         if op not in ("inspect", "snapshot"):
             metadata_only = q.get("metadataOnly") is True
@@ -277,11 +278,16 @@ class Home(socketserver.ThreadingUnixStreamServer):
         try:
             if op in ("inspect", "snapshot"):
                 return page.inspect(op == "snapshot")
-            return page.tab.request(q)
+            return page.tab.request(q) if wait else page.tab.begin(q)
         finally:
             page.used = time.monotonic()
             if (self.browser.scratch / "frame.bgra").exists():
                 self.scratch_at = page.used
+
+    def arrive(self, page):
+        select(self.browser, page.handle)
+        self.encoder.jxl = page.jxl
+        return page.tab.arrive()
 
 
 class Client(socketserver.StreamRequestHandler):
