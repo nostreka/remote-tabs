@@ -250,6 +250,36 @@ class Viewer(unittest.TestCase):
         self.assertEqual(selects[0]["title"], "Chose Three")
         self.assertEqual(selects[1]["refused"], "option")
 
+    def test_tap(self):
+        """A tap must press what is under the finger, also on iOS, where its click claims to come from a mouse."""
+        exchange = self.bridge.exchange
+        titles = []
+
+        def record(owner, q):
+            body = exchange(owner, q)
+            if q["op"] == "point":
+                titles.append(json.loads(body[4 : 4 + int.from_bytes(body[:4], "big")]).get("title"))
+            return body
+
+        self.show("""<!doctype html><title>-</title><body style="margin:0;height:800px">
+            <button style="position:absolute;left:100px;top:100px;width:200px;height:40px"
+              onclick="document.title = 'Tapped ' + (window.n = (window.n || 0) + 1)">Tap</button>""")
+        with patch.object(self.bridge, "exchange", record):
+            for n, click in enumerate(("touch", "mouse"), 1):
+                self.viewer.content(
+                    """
+                    const r = this.el('stage').getBoundingClientRect()
+                    const at = { clientX: r.left + r.width * .15, clientY: r.top + r.height * .15, bubbles: true }
+                    for (const [name, pointerType] of [['pointerdown', 'touch'], ['pointerup', 'touch'], ['click', '%s']])
+                      this.el('view').dispatchEvent(new PointerEvent(name, { ...at, pointerType }))
+                """
+                    % click
+                )
+                start = time.monotonic()
+                while len(titles) < n and time.monotonic() - start < 5:
+                    time.sleep(0.03)
+        self.assertEqual(titles, ["Tapped 1", "Tapped 2"])
+
     def test_rich_text(self):
         """Keys pressed before Firefox answers must reach a rich text editor once and in order."""
         self.show("""<!doctype html><meta charset=utf-8><body style="margin:0;height:800px">

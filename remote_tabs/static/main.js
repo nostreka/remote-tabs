@@ -984,8 +984,11 @@ view.addEventListener('pointerup', e => {
   hint.classList.remove('down')
   activate(start, surface.location(e))
 })
+// Whether the last press was a finger. WebKit on iOS calls the click of a tap a mouse's.
+let touched = false
+view.addEventListener('pointerdown', e => (touched = e.pointerType === 'touch'), true)
 view.addEventListener('click', e => {
-  if (!canPoint() || e.pointerType !== 'touch' || e.target === editor.el) return
+  if (!canPoint() || !touched || e.target === editor.el) return
   track(e)
   const target = aim()
   if (target) activate({ ...pointer, target, id: target.id, y: surface.y }, pointer)
@@ -1063,7 +1066,7 @@ function openMenu({ id, link, image }, spot) {
   })
 }
 view.addEventListener('dblclick', e => {
-  if (!canPoint() || e.button !== 0 || e.target === editor.el || e.pointerType === 'touch') return
+  if (!canPoint() || e.button !== 0 || e.target === editor.el || touched) return
   const { x, v } = surface.location(e)
   const target = surface.target(x, v)
   const rich = target?.rich || exact?.rich
