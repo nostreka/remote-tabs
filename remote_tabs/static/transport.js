@@ -27,6 +27,8 @@ export let receives = false
 export const updates = new EventTarget()
 // Tells an application that can sign in on this device what the page asks for.
 export let signIn = null
+// Opens a link or saves a file on this computer.
+export let handOver = null
 export let picked
 // Every resize of the page gets a new number. The host refuses a position
 // that was read from another shape.
@@ -46,6 +48,7 @@ function channel() {
       const port = event.ports[0]
       interactive = event.data.interactive === true
       receives = event.data.uploads === true
+      if (event.data.menu) handOver = (item, bytes) => port.postMessage({ ...item, bytes }, bytes ? [bytes] : [])
       if (event.data.signIn) signIn = asked => port.postMessage({ type: 'signIn', ...asked })
       document.body.toggleAttribute('data-watch', !interactive)
       for (const el of document.querySelectorAll('nav, #view, #find, #pages')) el.inert = !interactive
@@ -174,6 +177,7 @@ export async function exchange(q, lag, valid) {
     const rate = raw.byteLength / Math.max(1, elapsed - r.ms)
     fastLink = rate > (fastLink ? 8000 : 12000)
   }
+  if (r.image) return { r, file: raw.slice(4 + size) }
   let pos = 4 + size
   const parts = r.shift ? [{ shift: r.shift }] : []
   const patches = r.patches || []

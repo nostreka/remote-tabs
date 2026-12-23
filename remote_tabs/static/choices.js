@@ -26,11 +26,13 @@ export class Choices {
     }
     const box = (this.box = document.createElement('div'))
     box.tabIndex = -1
-    box.setAttribute('role', 'listbox')
+    box.className = 'list' + (list.run ? ' menu' : '')
+    box.setAttribute('role', list.run ? 'menu' : 'listbox')
     box.setAttribute('aria-label', list.name || 'Lista')
     this.options = []
     for (const { label, options } of list.groups) {
       let parent = box
+      if (list.run && this.options.length) box.append(document.createElement('hr'))
       if (label !== null) {
         parent = document.createElement('div')
         parent.setAttribute('role', 'group')
@@ -46,8 +48,9 @@ export class Choices {
         const el = document.createElement('div')
         el.id = 'choice-' + this.options.length
         el.remoteId = option.id
-        el.setAttribute('role', 'option')
-        el.setAttribute('aria-selected', option.selected)
+        el.className = 'choice'
+        el.setAttribute('role', list.run ? 'menuitem' : 'option')
+        if (!list.run) el.setAttribute('aria-selected', option.selected)
         if (option.disabled) el.setAttribute('aria-disabled', 'true')
         else {
           el.onclick = () => this.pick(el)
@@ -151,6 +154,8 @@ export class Choices {
     const { current, list } = this
     const [l, t, w, h] = this.anchor
     this.dismiss()
+    // A menu of this viewer runs its own items.
+    if (list.run) return el && !tab && list.run(el.remoteId)
     if (el && el !== current) {
       let { id, x, v, y } = list
       // Firefox checks that this point still hits the same control.
@@ -165,7 +170,7 @@ export class Choices {
   dismiss() {
     const { list } = this
     this.close()
-    this.closed(list)
+    if (!list.run) this.closed(list)
   }
   close() {
     if (!this.box) return

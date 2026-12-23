@@ -330,7 +330,7 @@ svg {
   inset: 0;
   z-index: 10;
 }
-#choices [role='listbox'] {
+#choices .list {
   position: absolute;
   max-width: calc(100vw - 16px);
   padding: 4px;
@@ -345,7 +345,7 @@ svg {
     0 8px 28px #0004;
   user-select: none;
 }
-#choices [role='option'],
+#choices .choice,
 #choices .heading {
   min-height: 28px;
   padding: 5px 12px 5px 28px;
@@ -359,9 +359,20 @@ svg {
   color: var(--muted);
   font-weight: 600;
 }
-#choices [role='option'] {
+#choices .choice {
   position: relative;
   cursor: default;
+}
+#choices .menu {
+  min-width: 210px !important;
+}
+#choices .menu .choice {
+  padding-left: 12px;
+}
+#choices hr {
+  margin: 4px 8px;
+  border: 0;
+  border-top: 1px solid var(--line);
 }
 #choices .active {
   background: color-mix(in srgb, var(--teal) 20%, var(--surface));
@@ -376,7 +387,7 @@ svg {
 #choices [aria-disabled] {
   opacity: 0.45;
 }
-#choices.touch :is([role='option'], .heading) {
+#choices.touch :is(.choice, .heading) {
   min-height: 44px;
   padding-block: 11px;
   font-size: 16px;
