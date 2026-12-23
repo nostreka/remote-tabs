@@ -1413,6 +1413,10 @@ class Service(Home):
                 not record or record["generation"] != job.dispatched_generation
             ):
                 meta, data = {"refused": "controller" if record else "expired"}, b""
+            elif job.kind == "open" and job.tab in self.records:
+                # The owner can take a tab in private while its page still loads.
+                if reason := self.deny(job.who, job.tab, False):
+                    meta, data = {"refused": reason}, b""
             if job.kind != "close":
                 meta.update(loginScope=page.scope, newTabScope=self.scope)
             if meta.get("reset") and job.who["role"] == "owner":

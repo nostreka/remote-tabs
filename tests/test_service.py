@@ -416,6 +416,13 @@ class ServiceTest(unittest.TestCase):
         closed = peer.wait(opening)
         self.assertEqual((closed["refused"], closed["outcome"]), ("expired", "unknown"))
 
+        arrived, opening, loading = slow()
+        peer.call("control", tab=loading, controller="owner", private=True, **{"as": owner})
+        arrived.set()
+        hidden = peer.wait(opening)
+        self.assertEqual((hidden["refused"], hidden["outcome"]), ("private", "done"))
+        self.assertFalse({"url", "title"} & hidden.keys())
+
     def test_quiet_view(self):
         """Two open requests of a quiet view must cost one look a second and end with their device's connection."""
         peer = self.peer()
