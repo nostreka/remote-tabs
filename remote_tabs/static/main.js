@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-import { $, view, place, Surface, H } from './surface.js'
+import { $, view, place, Surface, H, W } from './surface.js'
 import { picker } from './point.js'
 import { Choices } from './choices.js'
 import { Editor } from './editor.js'
@@ -269,7 +269,7 @@ function append(list, q) {
 }
 function enqueue(q) {
   if (!interactive && q.op !== 'attach') return
-  append(queue, { ...q, rev: surface.rev, stamp: scrollStamp })
+  append(queue, { ...q, rev: surface.rev, stamp: scrollStamp, shape: surface.shape })
   pump()
 }
 function cancelEdit(id) {
@@ -455,6 +455,29 @@ function tellSignIn(r) {
   signIn(wanted)
 }
 
+// The page takes the size of the view that controls it. A person who drags a
+// window edge gets the old picture scaled until the window rests.
+let resizing, asked
+function resized() {
+  const { room } = surface
+  // An on-screen keyboard only covers the page.
+  const keyboard = editor.el && room.width === asked?.width && room.height < asked.height &&
+    matchMedia('(pointer: coarse)').matches
+  $('fit').hidden = !interactive || !surface.pinned || !surface.scene || same(room, { width: W, height: H })
+  if (!interactive || surface.shape === undefined || surface.pinned || keyboard || same(room, asked)) return
+  clearTimeout(resizing)
+  resizing = setTimeout(() => {
+    // A question, a list or a file picker stays as it is until the person is done.
+    const busy = !$('question').hidden || !$('upload').hidden || choices.box
+    if (!valid() || down || busy) return resized()
+    enqueue({ op: 'attach' })
+  }, 150)
+}
+const same = (a, b) =>
+  a.width === b?.width && a.height === b.height && (b.density === undefined || a.density === b.density)
+window.addEventListener('resize', resized)
+$('fit').onclick = () => enqueue({ op: 'attach', fit: true })
+
 async function perform(q, foreground, draft) {
   const gen = epoch
   // Skip obsolete work in the queue. Keep strips already on the wire for
@@ -465,6 +488,7 @@ async function perform(q, foreground, draft) {
   try {
     if (q.op === 'strip' && (await surface.recall(q.y))) return
     const lag = $('delay').checked
+    if (q.op === 'attach') q.room = asked = surface.room
     response = await exchange(q, lag, current)
     if (!response) return
     const { r, images, parts, ms, bytes } = response
@@ -474,6 +498,7 @@ async function perform(q, foreground, draft) {
       showPicker(r.picker)
       if (signIn) tellSignIn(r)
     }
+    if (r.empty || r.unsized) asked = undefined
     if (embedded && r.empty) {
       loading = false
       $('progress').hidden = true
@@ -486,7 +511,21 @@ async function perform(q, foreground, draft) {
       if (needFrame && !document.hidden) wake()
       return
     }
-    if (r.reset) {
+    // A resize keeps the document, the open editor and everything typed in it.
+    const reshaped = r.reset && !loading && r.rev === surface.rev && r.shape !== surface.shape
+    if (reshaped) {
+      inflight.clear()
+      failedStrips.clear()
+      scrolling = false
+      down = exact = lastWheel = null
+      selection.reset()
+      move++
+    } else if (r.shape !== surface.shape && !r.reset) {
+      // Pixels from before the resize fit nothing any more.
+      if (q.op === 'strip') return
+      delete r.frame
+    }
+    if (r.reset && !reshaped) {
       if (!loading && r.frame <= surface.frame) return
       pageChanged()
       epoch++
@@ -542,7 +581,8 @@ async function perform(q, foreground, draft) {
         askFrame()
         if (!draft?.rich) return
       }
-      if (resize && !r.reset) finder.reflow()
+      if (r.reset) resized()
+      if (resize && !r.reset || reshaped) finder.reflow()
       if (!down && selection.current?.text) paintSelection()
       if (r.reset || (q.stamp === scrollStamp && (!scrolling || q.scroll || foreground))) {
         scrolling = false

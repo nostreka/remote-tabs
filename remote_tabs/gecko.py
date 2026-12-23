@@ -7,7 +7,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from .browser import BrowserError
-from .protocol import DPR, HEIGHT, WIDTH, address
+from .protocol import address
 
 HERE = Path(__file__).parent
 CONTROLS = "\n".join((HERE / f).read_text() for f in ("map.js", "text.js", "login.js", "controls.js"))
@@ -311,30 +311,33 @@ class Gecko:
             visible,
         )
 
-    def image(self, rev, top=0, height=HEIGHT, *, viewport=True):
+    def image(self, rev, top=0, height=None, *, viewport=True):
         """Capture pixels in place. The next capture overwrites the returned view."""
         self.capture(rev, top, height, viewport=viewport)
         return self.captured(height)
 
-    def capture(self, rev, top=0, height=HEIGHT, *, viewport=True):
+    def capture(self, rev, top=0, height=None, *, viewport=True):
         # Firefox rasterizes in its parent process. The page can answer other
         # questions until captured() collects the pixels.
         shared = self.b.shared
         shared.used = True
+        width, screen, density = self.b.layout.size
+        height = height or screen
         self.b.chrome(
             SNAPSHOT,
             rev,
             str(shared.path),
-            WIDTH,
+            width,
             height,
             top,
-            DPR,
+            density,
             viewport,
             shared.size,
         )
 
-    def captured(self, height=HEIGHT):
+    def captured(self, height=None):
         result = self.b.chrome("this.capturing.then(arguments[0])", async_=True)
         if result != "ok":
             raise BrowserError(result)
-        return self.b.shared.view(WIDTH * DPR * height * DPR * 4)
+        width, screen, density = self.b.layout.size
+        return self.b.shared.view(width * (height or screen) * density**2 * 4)

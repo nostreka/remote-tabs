@@ -11,7 +11,7 @@ from PIL import Image
 
 from remote_tabs.browser import BrowserError, firefox
 from remote_tabs.protocol import command
-from remote_tabs.tab import ROW, Tab, sample
+from remote_tabs.tab import Tab, sample
 
 
 class Interaction(unittest.TestCase):
@@ -206,7 +206,7 @@ class Interaction(unittest.TestCase):
                 link = self.send("hover", x=left + 20, v=360)["hit"]["id"]
                 self.assertEqual(self.target(left + 20, 360, scene), link)
                 self.assertTrue(all(b[1] == left for b in scene["boxes"] if b[0] == link))
-                pixel = (360 * ROW + (left + 20) * 4) * 2
+                pixel = (360 * self.tab.row + (left + 20) * 4) * 2
                 self.assertEqual(bytes(self.tab.raw[pixel : pixel + 3]), b"\x03\x02\x01")
 
     def test_text_focus(self):
@@ -525,7 +525,7 @@ class Interaction(unittest.TestCase):
         ids = [self.first["strip"], second["strip"]]
         base, used = self.tab.reference({"strips": ids}, 799.5)
         self.assertEqual(used, ids)
-        self.assertTrue(base[:ROW] == self.tab.raw[-ROW:])
+        self.assertTrue(base[:self.tab.row] == self.tab.raw[-self.tab.row:])
         self.assertEqual(len(base), len(self.tab.raw))
         self.browser.content("""
             const dot=document.createElement('div')
@@ -540,7 +540,7 @@ class Interaction(unittest.TestCase):
         replacement = self.send("strip", y=800, strip=second["strip"])
         self.assertIsNone(replacement["base"])
         self.assertEqual(sum(p[3] * p[4] for p in replacement["patches"]), 2560 * 1600)
-        short = self.tab.remember(0, self.tab.raw[: ROW * 1400], 700)
+        short = self.tab.remember(0, self.tab.raw[: self.tab.row * 1400], 700)
         self.assertIsNone(self.tab.reference({"strips": [short, replacement["strip"]]}, 250)[0])
 
     def test_strip_uses_current_view(self):
@@ -556,9 +556,9 @@ class Interaction(unittest.TestCase):
         # Both full and partial viewport reads must see the scrolled photo.
         # A later capture reuses the shared memory and must not change the retained frame.
         band = self.tab.gecko.image(self.rev, 180, 16)
-        self.assertEqual(len(band), 32 * ROW)
-        self.assertEqual(self.tab.raw[360 * ROW + 400 : 360 * ROW + 404], b"\x80\x80\x00\xff")
-        self.assertEqual(band[400:404], self.tab.raw[360 * ROW + 400 : 360 * ROW + 404])
+        self.assertEqual(len(band), 32 * self.tab.row)
+        self.assertEqual(self.tab.raw[360 * self.tab.row + 400 : 360 * self.tab.row + 404], b"\x80\x80\x00\xff")
+        self.assertEqual(band[400:404], self.tab.raw[360 * self.tab.row + 400 : 360 * self.tab.row + 404])
         frame = visible["frame"]
         repaired = self.send("strip", y=800, strip=ids[0], copyFrame=frame)
         self.assertEqual(repaired["copyFrame"], frame)

@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from remote_tabs import home, protocol, service
-from remote_tabs.browser import BrowserError
+from remote_tabs.browser import BrowserError, Layout
 from remote_tabs.service import Service, reads
 
 POINT = dict(op="point", rev=1, x=20, v=15, y=0, frame=0, id=1)
@@ -24,6 +24,7 @@ KEY = dict(op="key", key="Enter", rev=1, id=1, frame=0)
 
 class Browser:
     version, platform = "test", "test"
+    layout = Layout()
 
     def __init__(self, scratch):
         self.shared = SimpleNamespace(used=False)
@@ -94,7 +95,7 @@ class Scripted(Service):
         page.handle = f"window-{len(self.calls)}"
         page.tab = Document()
 
-    def perform(self, page, key, q, *, private_input=False, wait=True, focus=True):
+    def perform(self, page, key, q, *, private_input=False, wait=True, focus=True, resizes=False):
         if not page.handle:
             if q["op"] != "go":
                 return {"refused": "expired"}, b""

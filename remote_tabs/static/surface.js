@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 // The native scroller owns motion. A verified viewport, document strips and
 // sticky surfaces all use the same CSS coordinate system, including half pixels.
-import { decode, fastLink, simulatedRTT } from './transport.js'
+import { decode, fastLink, setShape, simulatedRTT } from './transport.js'
 
 export const $ = id => document.getElementById(id)
 export const view = $('view')
-export const W = 1280,
+// The size of the remote page in CSS pixels and its density.
+export let W = 1280,
   H = 800,
   D = 2
 const paper = $('paper'),
@@ -43,6 +44,8 @@ function canReplay(parts, screens) {
 
 export class Surface {
   constructor() {
+    this.shape = undefined
+    this.pinned = false
     this.scale = 1
     this.strips = new Map()
     this.pins = new Map()
@@ -81,9 +84,31 @@ export class Surface {
     this.resize(H, false)
     this.jump(0)
   }
+  // The space this window has for a page, whatever the page's own size is.
+  get room() {
+    const stage = $('stage')
+    const bars = stage.parentElement.offsetHeight - stage.offsetHeight
+    const width = Math.floor(window.innerWidth),
+      height = Math.floor(window.innerHeight - bars)
+    // A view that is still opening or folded away asks for no change.
+    if (width < 120 || height < 120) return { width: W, height: H, density: D }
+    return { width, height, density: window.devicePixelRatio }
+  }
+  reshape({ size, shape, pinned }) {
+    ;[W, H, D] = size
+    this.shape = shape
+    this.pinned = pinned === true
+    setShape(shape)
+    live.width = W * D
+    live.height = H * D
+    for (const [name, value] of [['--w', css(W)], ['--h', css(H)], ['--ratio', W / H]])
+      document.documentElement.style.setProperty(name, value)
+  }
   fit() {
     const y = this.y
-    this.scale = $('stage').getBoundingClientRect().width / W || 1
+    const scale = $('stage').getBoundingClientRect().width / W || 1
+    // Rounding in the layout must not blur a page that fits exactly.
+    this.scale = Math.abs(scale - 1) * W < 1 ? 1 : scale
     paper.style.zoom = this.scale
     this.jump(y)
   }
@@ -343,7 +368,11 @@ export class Surface {
       return true
     }
     if (!r.frame || (r.frame <= this.frame && !r.reset)) return true
-    if (r.reset) this.clear()
+    if (r.reset) {
+      if (r.size && r.shape !== this.shape) this.reshape(r)
+      this.clear()
+      this.fit()
+    }
     if (r.base === 'frame' && this.frame !== (r.on ?? q.frame)) return false
     if (r.under) {
       this.backdrop(r, images)
@@ -440,7 +469,7 @@ export class Surface {
         pin.wrap.remove()
       }
     this.pins = current
-    this.movingClip = clips.length ? 'path(evenodd,"M0 0H1280V800H0Z ' + clips.join(' ') + '")' : 'none'
+    this.movingClip = clips.length ? 'path(evenodd,"M0 0H' + W + 'V' + H + 'H0Z ' + clips.join(' ') + '")' : 'none'
   }
   pinAt(panel, y) {
     const p = this.pins.get(panel[5])

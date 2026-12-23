@@ -55,7 +55,7 @@ STREAM_BYTES = 4_000_000
 STREAM_BURST = 3_000_000
 # These replies bring a new frame, so a view waiting for one can stop.
 FRAMES = {
-    "go", "back", "forward", "reload", "attach", "point", "select", "key", "escape", "wheel", "dialog"
+    "go", "back", "forward", "reload", "attach", "resize", "point", "select", "key", "escape", "wheel", "dialog"
 }
 BACKLOG = 8 * 1024 * 1024
 
@@ -124,6 +124,7 @@ class View(Page):
 
     def __init__(self, scope):
         super().__init__(scope)
+        self.elastic = False
         # What this viewer knows the page asks for: an answer, or files.
         self.asked = {}
         self.eager()
@@ -240,6 +241,7 @@ class Job:
         self.page = fields.get("page")
         self.cancelled = None
         self.private_input = False
+        self.resizes = False
         self.dispatched_generation = None
         self.created = time.monotonic()
         self.started = None
@@ -714,9 +716,10 @@ class Service(Home):
             if inner["step"] not in ("start", "data", "attach", "cancel"):
                 raise ValueError()
             if "drop" in inner:
-                command(dict(inner["drop"], op="hover"))
+                command(dict(inner["drop"], op="hover"), None)
         elif op not in ("inspect", "snapshot"):
-            wait = command(inner).get("wait")
+            # The size can still change before this runs.
+            wait = command(inner, None).get("wait")
         # File contents arrive in many pieces. They never wait for Firefox or
         # hold up a tab, and only their start and end are operations.
         content = op == "upload" and inner["step"] == "data"
@@ -1109,6 +1112,8 @@ class Service(Home):
             record = self.records[job.tab]
             job.private_input = record["private"] and job.q.get("loginEditor") == "codepoints"
             job.dispatched_generation = record["generation"]
+            # Only whoever controls the tab decides its size. Watching never does.
+            job.resizes = job.control or job.who["role"] == "owner" and self.holds(job.who, record)
         self.settle(job.entry, "dispatched")
         self.active = job.tab
 
@@ -1214,7 +1219,10 @@ class Service(Home):
         if q["step"] == "start":
             files = q["files"]
             if "drop" in q:
-                spot = command(dict(q["drop"], op="hover"))
+                spot = command(dict(q["drop"], op="hover"), None)
+                if self.outdated(page, q):
+                    return {"refused": "moved"}
+                spot["shape"] = self.browser.layout.shape
                 target = dict(spot, drop=str(uuid.uuid4()), count=len(files))
                 asked = gecko.run(**dict(target, op="drop"))
                 if "refused" in asked:
@@ -1254,6 +1262,8 @@ class Service(Home):
         if "picker" in transfer.target:
             done = self.browser.pick(transfer.target["picker"], paths)
             result = {} if done else {"refused": "picker"}
+        elif self.outdated(page, transfer.target):
+            result = {"refused": "moved"}
         else:
             result = gecko.run(**dict(transfer.target, op="drop", paths=paths))
         if "refused" in result:
@@ -1288,7 +1298,7 @@ class Service(Home):
                 else:
                     if job.who["role"] == "owner" and page.handle:
                         page = page.viewer(job.who["peer"], self.browser, self.encoder)
-                    focus = not reads(job.q)
+                    focus = not reads(job.q) or job.resizes and job.q["op"] == "attach"
                     if page.handle:
                         self.shown(job.page) if focus else self.visit(job.page)
                     if job.wait is not None:
@@ -1314,6 +1324,7 @@ class Service(Home):
                             private_input=job.private_input,
                             wait=False,
                             focus=focus,
+                            resizes=job.resizes,
                         )
                     if reply is None:
                         job.view = page

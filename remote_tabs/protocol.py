@@ -7,7 +7,10 @@ from urllib.parse import urlsplit
 
 MAX_COMMAND = 128 * 1024
 MAX_REPLY = 32 * 1024 * 1024
+# The size of a tab until its viewer or an agent sets another one.
 WIDTH, HEIGHT, DPR = 1280, 800, 2
+MIN_WIDTH, MIN_HEIGHT, MAX_WIDTH, MAX_HEIGHT = 320, 240, 2560, 2560
+MAX_PIXELS = 1920 * 1080 * 2**2
 NAVIGATION = ("go", "sample", "back", "forward", "reload")
 # Input the page cannot take while it waits for an answer to its question.
 INPUT = (
@@ -41,7 +44,29 @@ def address(url):
     return url
 
 
-def command(d):
+def fitted(width, height, density=2):
+    """The page size for a view. Above the limits it keeps the shape and the viewer scales it."""
+    # A small step above a whole density is somebody's zoom, not another screen.
+    density = 1 if density <= 1.1 else 2 if density <= 2.25 else 3
+    if density == 3 and width * height * 3**2 > MAX_PIXELS:
+        density = 2
+    scale = min(
+        1,
+        MAX_WIDTH / width,
+        MAX_HEIGHT / height,
+        (MAX_PIXELS / (width * height * density**2)) ** 0.5,
+    )
+    # Rounding down keeps the product within the limit.
+    w, h = int(width * scale), int(height * scale)
+    if w < MIN_WIDTH:
+        w, h = MIN_WIDTH, int(h * MIN_WIDTH / max(w, 1))
+    return w, min(max(h, MIN_HEIGHT), MAX_HEIGHT), density
+
+
+def command(d, size=(WIDTH, HEIGHT)):
+    """Check a command. Without a size, coordinates may reach the limits of any tab."""
+    width, height = size[:2] if size else (MAX_WIDTH, MAX_HEIGHT)
+
     def number(key, maximum=2**53 - 1, *, minimum=0, fraction=False, positive=False):
         v = d[key]
         if (type(v) is not int and not (fraction and type(v) is float)) or not minimum <= v <= maximum:
@@ -64,8 +89,22 @@ def command(d):
         if type(credential) is not dict or type(credential["response"]) is not dict:
             raise ValueError()
         return dict(q, credential=credential)
-    if op == "attach":
-        return dict(op=op, jxl=d.get("jxl") is True)
+    if op in ("attach", "resize"):
+        q = dict(op=op, jxl=d.get("jxl") is True)
+        if op == "attach":
+            q["fit"] = d.get("fit") is True
+            if d.get("room") is None:
+                return q
+            d = d["room"]
+        elif d.get("fill") is True:
+            return dict(q, fill=True)
+        density = d.get("density", DPR)
+        if type(density) not in (int, float) or not 0.1 <= density <= 10:
+            raise ValueError()
+        sides = [number(key, 20_000, minimum=1) for key in ("width", "height")]
+        # The standalone viewer checks a command before its host does it again.
+        room = dict(zip(("width", "height", "density"), fitted(*sides, density)))
+        return dict(q, room=room) if op == "attach" else q | room
     if op in ("go", "sample"):
         q = dict(op=op, jxl=d.get("jxl") is True)
         if op == "go":
@@ -95,6 +134,8 @@ def command(d):
     ):
         raise ValueError()
     q = dict(op=op, rev=number("rev", positive=True))
+    if "shape" in d:
+        q["shape"] = number("shape")
     if op in NAVIGATION or op == "leave":
         return q
     if op == "login":
@@ -117,7 +158,7 @@ def command(d):
     if op in ("point", "select", "drag", "range", "wheel", "hover", "sync", "strip"):
         q.update(y=number("y", 34_000_000, fraction=op != "strip"))
     if op == "strip":
-        if q["y"] % HEIGHT:
+        if size and q["y"] % height:
             raise ValueError()
         if "strip" in d:
             q["strip"] = number("strip", positive=True)
@@ -130,7 +171,7 @@ def command(d):
             )
         return q
     if op in ("point", "select", "drag", "range", "wheel", "hover"):
-        q.update(x=number("x", WIDTH - 1), v=number("v", HEIGHT - 1))
+        q.update(x=number("x", width - 1), v=number("v", height - 1))
     if op in ("point", "select", "wheel", "edit", "paste", "insert", "dialog") or (
         op == "hover" and "id" in d
     ):
@@ -140,7 +181,7 @@ def command(d):
     if op == "drag" and d.get("word") is True:
         return dict(q, word=True)
     if op in ("drag", "range"):
-        q.update(endX=number("endX", WIDTH - 1), endY=number("endY", HEIGHT - 1))
+        q.update(endX=number("endX", width - 1), endY=number("endY", height - 1))
     if op == "range" and d.get("describe") is True:
         q.update(describe=True, frame=number("frame", positive=True))
     if op == "wheel":

@@ -28,6 +28,10 @@ export const updates = new EventTarget()
 // Tells an application that can sign in on this device what the page asks for.
 export let signIn = null
 export let picked
+// Every resize of the page gets a new number. The host refuses a position
+// that was read from another shape.
+let shape
+export const setShape = value => (shape = value)
 
 // An embedded document belongs to a single grant. The application replaces
 // the iframe (and closes the old port) when the controller changes.
@@ -152,6 +156,7 @@ export async function exchange(q, lag, valid) {
   const before = interaction
   if (lag) await delay()
   if (q.op === 'go' || q.op === 'sample' || q.op === 'attach') q.jxl = await jxl
+  q.shape ??= shape
   // Both ends must agree on the units used by the masked editor.
   if (embedded) q.loginEditor = 'codepoints'
   const transfer = await request(q, valid, before)

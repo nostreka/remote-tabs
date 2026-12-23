@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 
 from remote_tabs.gateway import public_address
-from remote_tabs.protocol import address, command, packet, read_reply
+from remote_tabs.protocol import MAX_PIXELS, address, command, fitted, packet, read_reply
 from remote_tabs.viewer import Bridge, failure
 
 
@@ -40,6 +40,22 @@ class Boundaries(unittest.TestCase):
             self.assertFalse(public_address((ip, 443)))
         self.assertTrue(public_address(("1.1.1.1", 443)))
         self.assertTrue(public_address(("2606:4700:4700::1111", 443)))
+
+    def test_sizes(self):
+        """No view may make Firefox draw more than one frame can carry, or a page of another shape than the view."""
+        for view, size in {
+            (1512, 860, 2): (1512, 860, 2),
+            (390, 844, 2.625): (390, 844, 3),
+            (1920, 1080, 3): (1920, 1080, 2),
+            (2560, 1440, 2): (1920, 1080, 2),
+            (3840, 2160, 1): (2560, 1440, 1),
+            (200, 400, 1): (320, 640, 1),
+        }.items():
+            self.assertEqual(fitted(*view), size)
+            self.assertLessEqual(size[0] * size[1] * size[2] ** 2, MAX_PIXELS)
+            room = dict(zip(("width", "height", "density"), view))
+            q = command(dict(op="attach", room=room))
+            self.assertEqual(command(q), q)
 
     def test_input(self):
         """Missing identities, unbounded coordinates and out-of-range UTF-16 offsets cannot reach Gecko."""

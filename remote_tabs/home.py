@@ -15,7 +15,7 @@ import threading
 import time
 from pathlib import Path
 
-from .browser import BrowserError, firefox
+from .browser import WIDE, BrowserError, firefox
 from .host import send
 from .pixels import Encoder
 from .protocol import DPR, HEIGHT, MAX_COMMAND, WIDTH, command, json_bytes
@@ -113,6 +113,8 @@ class Page:
         self.client = None
         self.jxl = False
         self.used = 0
+        # Whether its viewer can draw a page of any size.
+        self.elastic = True
 
     def trim(self, now):
         if self.used and now - self.used > IDLE_SECONDS:
@@ -189,6 +191,7 @@ class Home(socketserver.ThreadingUnixStreamServer):
             self.browser.chrome("w.remoteTabDialogs?.close()")
             self.browser.driver("WebDriver:CloseWindow")
             select(self.browser, self.start)
+            self.browser.layouts.pop(page.id, None)
 
     def bind(self, key, client):
         with self.lock:
@@ -269,13 +272,91 @@ class Home(socketserver.ThreadingUnixStreamServer):
             return {"closed": True}, b""
         return self.perform(page, key, q)
 
-    def perform(self, page, key, q, *, private_input=False, wait=True, focus=True):
+    def outdated(self, page, q):
+        """Whether a command was made for another shape of the page."""
+        layout = self.browser.layouts.get(page.id)
+        return bool(layout) and q.get("shape", layout.shape) != layout.shape
+
+    def adapt(self, page, q):
+        """Give the page the size a command asks for. False while it waits for an answer."""
+        layout = self.browser.layout
+        size = q.get("room", q)
+        size = (size["width"], size["height"], size["density"]) if "width" in size else None
+        if q["op"] == "resize" and size:
+            view, pinned = size, True
+        elif q["op"] == "attach":
+            layout.view = size
+            view, pinned = layout.view, layout.pinned and not q["fit"] and bool(layout.view)
+            if pinned:
+                return True
+        else:
+            view, pinned = layout.view, False
+        if (view, pinned) != layout.made_for:
+            # The page stands still until somebody answers it.
+            if self.browser.dialog() or self.browser.picker():
+                return False
+            self.resize(layout, view or (WIDTH, HEIGHT, DPR), whole=not pinned)
+            layout.made_for = view, pinned
+        layout.pinned = pinned
+        return True
+
+    def resize(self, layout, size, *, whole):
+        before = layout.size
+        try:
+            layout.size = self.browser.resize(*size, whole=whole)
+        except BrowserError:
+            # Nobody could see which size it has now. Give up the new one.
+            self.browser.lay_out(*before)
+            raise
+        layout.measured = self.browser.document() if whole else 0
+        if layout.size != before:
+            layout.shape += 1
+        self.encoder.fit(layout.size[0] * layout.size[2], layout.size[1] * layout.size[2])
+
+    def settled(self, page, reply, private=False):
+        """Add the size to a reply. A new page in a narrow view first gets the width it needs."""
+        if reply is None:
+            return None
+        meta, data = reply
+        layout = self.browser.layout
+        if (
+            layout.view
+            and layout.view[0] < WIDE
+            and not layout.pinned
+            and meta.get("loading") is False
+            and meta.get("rev") != layout.measured
+            and not (self.browser.dialog() or self.browser.picker())
+        ):
+            shape = layout.shape
+            self.resize(layout, layout.view, whole=True)
+            if layout.shape != shape:
+                q = dict(op="attach", jxl=page.jxl)
+                q.update({"privateInput": True} if private else {})
+                q.update({} if data else {"metadataOnly": True})
+                result = {k: v for k, v in meta.items() if k in ("focus", "rich", "draft", "tabstop")}
+                meta, data = page.tab.viewport(q, reset=True)
+                meta = result | meta
+        if "refused" not in meta:
+            meta.update(size=layout.size, shape=layout.shape, pinned=layout.pinned)
+        return meta, data
+
+    def perform(
+        self, page, key, q, *, private_input=False, wait=True, focus=True, resizes=False
+    ):
         # One Gecko command for one page. The caller holds the browser lock.
         # Without wait, a navigation returns None and the caller ends it with arrive().
         op = q["op"]
         if op not in ("inspect", "snapshot"):
             metadata_only = q.get("metadataOnly") is True
-            q = command(q)
+            if self.outdated(page, q):
+                # A position is refused, never mapped. Text and keys go to a
+                # field by its ID and only lose their image references.
+                if "x" in q or op == "strip" or op == "sync" and q.get("scroll"):
+                    return {"refused": "moved"}, b""
+                q = {k: v for k, v in q.items() if k not in ("strips", "chain")}
+                q.update({"frame": 0} if "frame" in q else {})
+            layout = self.browser.layouts.get(page.id)
+            q = command(q, layout.size if layout else (WIDTH, HEIGHT))
             if private_input:
                 q["privateInput"] = True
             elif op == "insert" and "length" in q:
@@ -297,6 +378,21 @@ class Home(socketserver.ThreadingUnixStreamServer):
             self.create(page, key)
         else:
             select(self.browser, page.handle, page.id, focus=focus)
+        layout = self.browser.layout
+        self.encoder.fit(layout.size[0] * layout.size[2], layout.size[1] * layout.size[2])
+        if op == "attach":
+            page.elastic = "room" in q
+        waits = False
+        if resizes and op in ("attach", "resize"):
+            waits = not self.adapt(page, q)
+            if op == "resize":
+                if waits:
+                    return {"refused": "dialog"}, b""
+                q = dict(q, op="attach", jxl=page.jxl)
+                op = "attach"
+        if not page.elastic and self.browser.layout.size != (WIDTH, HEIGHT, DPR):
+            # A viewer from before tabs had sizes would draw this page wrong.
+            return {"refused": "render"}, b""
         if op == "go":
             q["thread"] = True
         if op in ("go", "attach"):
@@ -304,8 +400,14 @@ class Home(socketserver.ThreadingUnixStreamServer):
         self.encoder.jxl = page.jxl
         try:
             if op in ("inspect", "snapshot"):
-                return page.inspect(op == "snapshot")
-            return page.tab.request(q) if wait else page.tab.begin(q)
+                reply = page.inspect(op == "snapshot")
+            else:
+                reply = page.tab.request(q) if wait else page.tab.begin(q)
+            reply = self.settled(page, reply, private_input)
+            if waits:
+                # The viewer asks again once the question is gone.
+                reply[0]["unsized"] = True
+            return reply
         finally:
             page.used = time.monotonic()
             if self.browser.shared.used:
@@ -314,8 +416,11 @@ class Home(socketserver.ThreadingUnixStreamServer):
     def arrive(self, page):
         self.browser.show_cards(page.tab.navigation.get("privateInput", False))
         select(self.browser, page.handle, page.id)
+        layout = self.browser.layout
+        self.encoder.fit(layout.size[0] * layout.size[2], layout.size[1] * layout.size[2])
         self.encoder.jxl = page.jxl
-        return page.tab.arrive()
+        private = page.tab.navigation.get("privateInput", False)
+        return self.settled(page, page.tab.arrive(), private)
 
 
 class Client(socketserver.StreamRequestHandler):

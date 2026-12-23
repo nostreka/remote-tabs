@@ -900,7 +900,7 @@ class HomeTest(unittest.TestCase):
                 this.clickAt = (left, top) => {
                     const r = document.getElementById("view").getBoundingClientRect()
                     const x=r.left+left*r.width/1280
-                    const y=r.top+top*r.height/800
+                    const y=r.top+top*r.width/1280
                     for (const type of ["mousemove", "mousedown", "mouseup"]) {
                         window.synthesizeMouseEvent(type,x,y,{
                           button:0,buttons:type==="mousedown"?1:0,clickCount:1,
@@ -967,7 +967,7 @@ class HomeTest(unittest.TestCase):
             owner = {"role": "owner", "peer": "desktop"}
             home.browser.content("""
                 document.body.innerHTML = `<input type="search" name="q">
-                  <form><label>Work email <input type="email" name="login"></label>
+                  <form><label>Work email <input type="email" name="login"></label><p style="height:300px"></p>
                   <input type="password" id="pw" autocomplete="current-password" value="old"><button>Go</button></form>
                   <form><input maxlength="1" autocomplete="one-time-code"><input maxlength="1" autocomplete="one-time-code">
                   <input maxlength="1" autocomplete="one-time-code"></form>`
@@ -997,7 +997,10 @@ class HomeTest(unittest.TestCase):
             self.assertNotIn("old", json.dumps(login))
             name, password = (f["id"] for f in login["fields"])
             values = [dict(id=name, text="ala@example.com"), dict(id=password, text="zażółć 🔑")]
-            sent = act(op="login", rev=rev, values=values, submit=True)
+            # A smaller window hides the password field meanwhile.
+            small = act(op="attach", room=dict(width=320, height=240, density=1))
+            self.assertEqual([f["id"] for f in small["login"]["fields"]], [name])
+            sent = act(op="login", rev=rev, shape=scene["shape"], values=values, submit=True)
             self.assertTrue(sent["filled"])
             self.assertNotIn("zażółć", json.dumps(sent))
             with home.lock:
@@ -1066,6 +1069,9 @@ class HomeTest(unittest.TestCase):
             answer["clientExtensionResults"] = dict(prf=dict(results=dict(first="AwQ")))
             reply = dict(op="passkey", id=asked["id"], credential=answer)
             self.assertEqual(command(who, tab, 1, **reply)["refused"], "controller")
+            # The page goes on waiting for the same answer in a window of another size.
+            scene = command(owner, tab, 2, op="attach", room=dict(width=390, height=844, density=3))
+            self.assertEqual((scene["size"], scene["passkey"]["id"]), ([390, 844, 3], asked["id"]))
             self.assertNotIn("refused", command(owner, tab, 2, **reply))
             self.assertEqual(page("got"), "true|true|Bwg|7,8|9||Bwg|3,4")
             self.assertEqual(command(owner, tab, 2, **reply)["refused"], "passkey")
@@ -1095,6 +1101,37 @@ class HomeTest(unittest.TestCase):
             self.assertNotIn("passkey", command(owner, tab, op="attach"))
             late = command(owner, tab, 2, op="passkey", id=old["id"], credential=answer)
             self.assertEqual(late["refused"], "passkey")
+
+    def test_resize(self):
+        """Only the view in control may resize a page, which keeps its text, and an earlier position must never click."""
+        with self.broker() as (home, call, agent, command):
+            who = agent("host", "a")
+            tab = call("open", url=self.url, **{"as": who})["tab"]
+            owner, watcher = ({"role": "owner", "peer": peer} for peer in ("desktop", "phone"))
+            content = home.browser.content
+            content("document.querySelector('input').value = 'draft'")
+            pinned = command(who, tab, 1, op="resize", width=700, height=500)
+            self.assertEqual((pinned["size"], pinned["pinned"]), ([700, 500, 2], True))
+            call("control", tab=tab, controller="owner", **{"as": owner})
+            room = dict(width=390, height=844, density=3)
+            self.assertEqual(command(watcher, tab, op="attach", room=room)["size"], [700, 500, 2])
+            self.assertEqual(command(owner, tab, 2, op="attach", room=room)["size"], [700, 500, 2])
+            scene = command(owner, tab, 2, op="attach", room=room, fit=True)
+            self.assertEqual((scene["size"], scene["pinned"]), ([390, 844, 3], False))
+            self.assertEqual(content("return [innerWidth, innerHeight, devicePixelRatio]"), [390, 844, 3])
+            self.assertEqual(content("return document.querySelector('input').value"), "draft")
+            self.assertTrue(command(watcher, tab, op="sync", rev=scene["rev"], y=0, frame=1)["reset"])
+            box = next(b for b in scene["boxes"] if b[4] < 60)
+            point = dict(op="point", rev=scene["rev"], id=box[0], x=int(box[1]) + 2, v=int(box[2]) + 2, y=0, frame=0)
+            self.assertEqual(command(owner, tab, 2, **point, shape=1)["refused"], "moved")
+            clicked = command(owner, tab, 2, **point, shape=scene["shape"])
+            self.assertNotIn("refused", clicked)
+            frame = clicked.get("frame", scene["frame"])
+            # Pictures after a resize still build on each other without a loss.
+            content("document.querySelector('p').textContent = 'changed'")
+            delta = command(owner, tab, 2, op="sync", rev=scene["rev"], y=0, frame=frame, force=True)
+            self.assertEqual(delta["base"], "frame")
+            self.assertLess(sum(p[3] * p[4] for p in delta["patches"]), 390 * 844 * 9)
 
     def test_dialog(self):
         """A page question must wait for the controller across a takeover instead of being dismissed, and must not hold the click, other tabs or a close."""
