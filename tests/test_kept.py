@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MPL-2.0
 """A field kept for the person must be the same one when they arrive, or none at all."""
 
+import base64
+import io
 import json
 import os
 import threading
@@ -9,6 +11,8 @@ import unittest
 from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
+
+from PIL import Image, ImageChops
 
 import test_home
 from remote_tabs import browser, gecko, protocol, service
@@ -491,6 +495,25 @@ class KeptFields(unittest.TestCase):
             """)
             name = self.page("return document.elementFromPoint(...arguments).name", left + width / 2, top + height / 2)
             self.assertEqual((name, round(width), round(height)), ("street", 200, 30))
+
+            # Labels often sit two pixels above their field. Nothing out there may change, nor the text inside.
+            def picture(visibility):
+                viewer.content("document.getElementById('kept').style.visibility = arguments[0]", visibility)
+                left, top, right, bottom, density = viewer.content("""
+                    const box = document.getElementById('kept').getBoundingClientRect()
+                    return [box.left - 40, box.top - 40, box.right + 40, box.bottom + 40, devicePixelRatio]""")
+                # Firefox pictures the whole window, also from inside a frame.
+                data = viewer.driver("WebDriver:TakeScreenshot", full=False)["value"]
+                image = Image.open(io.BytesIO(base64.b64decode(data))).convert("RGB")
+                return image.crop([round(n * density) for n in (left, top, right, bottom)]), density
+
+            (plain, density), (outlined, _) = picture("hidden"), picture("visible")
+            change = ImageChops.difference(plain, outlined)
+            near, far = round(38 * density) - 1, round(42 * density) + 1
+            width, height = change.size
+            self.assertIsNone(change.crop((far, far, width - far, height - far)).getbbox())
+            left, top, right, bottom = change.getbbox()
+            self.assertTrue(near <= min(left, top) and max(right - width, bottom - height) <= -near, change.getbbox())
 
             # The outline moves with its field, also when the page grows above it.
             before = viewer.content("return parseFloat(document.getElementById('kept').style.top)")

@@ -279,26 +279,23 @@ svg {
   background: #0d8c7333;
   outline-color: var(--teal);
 }
-/* The rings alternate, so one of them stands out on any page. */
+/* White on both sides keeps the line visible on any page. Half of it lies over
+   the edge of the field, so a label close above stays readable. */
 #kept {
   position: absolute;
   z-index: 4;
   pointer-events: none;
-  border-radius: 5px;
+  border-radius: 4px;
   box-shadow:
-    0 0 0 2px #fff,
-    0 0 0 5px #0a7d66,
-    0 0 0 7px #fff,
-    0 0 0 8px #0a3d33;
+    inset 0 0 0 1px #0a7d66,
+    inset 0 0 0 2px #fff,
+    0 0 0 1px #0a7d66,
+    0 0 0 2px #fff;
   animation: arrive 0.45s ease-out 2;
 }
 @keyframes arrive {
   from {
-    box-shadow:
-      0 0 0 10px #fff0,
-      0 0 0 14px #0a7d66,
-      0 0 0 16px #fff,
-      0 0 0 17px #0a3d33;
+    opacity: 0;
   }
 }
 #edit {
