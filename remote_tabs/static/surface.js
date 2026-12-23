@@ -482,6 +482,7 @@ export class Surface {
           h,
           field: !!flag,
           multi: flag === 2,
+          rich: !!this.scene.editors?.includes(id),
           login: flag === 3 ? 'password' : flag === 4 ? 'otp' : null,
           pinned: !!panel,
           top: flag,

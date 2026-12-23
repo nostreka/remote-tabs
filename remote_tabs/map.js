@@ -141,6 +141,7 @@ function map(q) {
     through = new Set(),
     clips = new Map()
   const controls = screen && q.thread ? new Map() : null
+  const editors = new Set()
   const optionBudget = { remaining: q.options ?? 64000 }
   if (screen) {
     store.frames = new Map()
@@ -287,6 +288,7 @@ function map(q) {
         kind = login === 'password' ? 3 : login === 'otp' ? 4 : multiline(target) ? 2 : 1
       }
       entries.push([id, l, t - delta, right - l, bottom - t, kind, panel])
+      if (target.isContentEditable) editors.add(id)
       if (controls && !controls.has(id) && controls.size < 130) {
         const x = Math.floor((l + right) / 2),
           v = Math.floor((t + bottom) / 2)
@@ -366,6 +368,7 @@ function map(q) {
     if (el !== target) emit(el, target, panel)
   }
   boxes.push(...fallback)
+  state.editors = [...editors]
   if (controls) {
     state.controls = Array.from(controls.values()).sort((a, b) => a.v - b.v || a.x - b.x)
     state.text = viewportText(nodes, q.clip)

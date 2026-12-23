@@ -479,11 +479,15 @@ class Tab:
         if (
             "refused" in result
             or "choices" in result
-            or op in ("hover", "leave", "edit", "paste", "insert", "drag")
+            or op in ("hover", "leave", "edit", "paste", "drag")
+            or "length" in q
             or (result.get("focus") and not (op == "key" and q["key"] == "Tab"))
         ):
             return dict(rev=self.rev, **result), b""
         meta, data = self.viewport(q)
         if not meta.get("reset"):
+            if not q.get("metadataOnly"):
+                # This state was read after the input, so its caret is newer.
+                result.pop("rich", None)
             meta.update(result)
         return meta, data

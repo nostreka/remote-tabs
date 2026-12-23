@@ -512,7 +512,12 @@ class Service(Home):
             if duplicate:
                 return duplicate, None
         reason = self.deny(who, tab, control, generation)
-        if not reason and op == "insert" and not self.records[tab]["private"]:
+        if (
+            not reason
+            and op == "insert"
+            and "length" in inner
+            and not self.records[tab]["private"]
+        ):
             reason = "protected"
         if not reason and len(self.jobs) >= MAX_QUEUE:
             reason = "busy"

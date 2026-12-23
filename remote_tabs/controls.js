@@ -26,7 +26,9 @@ const selector = [
   '[role="checkbox"]',
   '[role="radio"]',
   '[role="combobox"]',
-  '[contenteditable="true"]',
+  '[contenteditable="" i]',
+  '[contenteditable="true" i]',
+  '[contenteditable="plaintext-only" i]',
 ].join(',')
 
 if (!this.state || this.state.doc !== document) {
@@ -154,6 +156,7 @@ function status() {
     paint: utils.paintCount,
     loads: store.loads,
     loading: document.readyState !== 'complete',
+    rich: richState(),
   }
 }
 
@@ -161,6 +164,66 @@ function activeElement() {
   let el = document.activeElement
   while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement
   return el
+}
+
+function editingHost(el) {
+  if (!el?.isContentEditable) return null
+  while (parent(el)?.isContentEditable) el = parent(el)
+  return el
+}
+
+// A rich text editor owns its document, so the viewer never mirrors it. It
+// gets the caret, and the selected text for a local copy.
+function richEditor() {
+  const el = activeElement()
+  return el?.isContentEditable && document.hasFocus() && !protectedField(el) ? el : null
+}
+function richState() {
+  const el = richEditor()
+  if (!el) return undefined
+  const selected = window.getSelection()
+  // The page may keep its selection outside the focused editor.
+  const node = el.contains(selected?.focusNode) ? selected.focusNode : null
+  let box
+  if (node) {
+    const range = document.createRange()
+    range.setStart(node, selected.focusOffset)
+    // An empty line has no caret rectangle, but its line break has one.
+    box = range.getClientRects()[0] || node.childNodes[selected.focusOffset]?.getClientRects?.()[0]
+  }
+  const style = getComputedStyle(node?.nodeType === Node.TEXT_NODE ? node.parentElement : node || el)
+  const line = parseFloat(style.fontSize) * 1.2
+  if (!box?.height) {
+    const outer = (node?.nodeType === Node.ELEMENT_NODE ? node : el).getBoundingClientRect()
+    box = { x: outer.x + parseFloat(style.paddingLeft), y: outer.y + parseFloat(style.paddingTop), height: line }
+  }
+  const text = node && selected.toString()
+  return {
+    id: identity(el),
+    box: [box.x, box.y, 0, Math.min(box.height, 4 * line)].map(round),
+    color: style.color,
+    ...(text ? { selection: text.slice(0, 32000).toWellFormed() } : {}),
+  }
+}
+
+// Give the page its own task after every key, as real typing does. Editors
+// that update later would otherwise lose all but the last character.
+const nextTask = () => new Promise(resolve => Services.tm.dispatchToMainThread(resolve))
+
+async function type(q) {
+  const el = richEditor()
+  if (!el || identity(el) !== q.id) return { refused: 'focus' }
+  let changed = false
+  if (q.paste) pasteText(window.docShell.editor, q.text)
+  else {
+    for (const character of q.text) {
+      // Never type the rest into another control the page moved to.
+      if ((changed = richEditor() !== el || identity(el) !== q.id)) break
+      dispatchKey(character)
+      await nextTask()
+    }
+  }
+  return { inserted: true, changed, rich: richState() }
 }
 
 // Email and number inputs have a native text editor, but no Web selection API.
@@ -266,7 +329,7 @@ function edit(q) {
   return true
 }
 
-function pasteText(el, value) {
+function pasteText(editor, value) {
   const data = Cc['@mozilla.org/widget/transferable;1'].createInstance(Ci.nsITransferable)
   data.init(null)
   data.addDataFlavor('text/plain')
@@ -274,7 +337,7 @@ function pasteText(el, value) {
   text.data = value
   data.setTransferData('text/plain', text)
   // Target this editor directly. The host's system clipboard is never read or changed.
-  el.editor.pasteTransferable(data)
+  editor.pasteTransferable(data)
 }
 
 function paste(q) {
@@ -288,13 +351,14 @@ function paste(q) {
     return { refused: 'focus' }
   const { el } = store.editing
   selectRange(el, q.start, q.end)
-  pasteText(el, q.text)
+  pasteText(el.editor, q.text)
   const result = field(false)
   if (result?.id !== q.id || result.login) return { refused: 'focus' }
   return { pasted: true, value: result.value, start: result.start, end: result.end }
 }
 
 function insert(q) {
+  if (q.length === undefined) return type(q)
   if (!privateInput) return { refused: 'protected' }
   const focus = field(false)
   if (focus?.id !== q.id || !focus.login || focus.length !== q.length) return { refused: 'focus' }
@@ -315,7 +379,7 @@ function insert(q) {
     if (loginKind(after) === 'otp' && after.maxLength === 1 && !after.value) next = after
   }
   selectRange(el, start, end)
-  if (q.paste) pasteText(el, q.text)
+  if (q.paste) pasteText(el.editor, q.text)
   else if (q.text || q.start !== q.end)
     document.execCommand(q.text ? 'insertText' : 'delete', false, q.text)
   // A page may cancel or transform the edit, submit, or move focus. Never
@@ -329,35 +393,44 @@ function insert(q) {
 
 // Use the browser's keyboard path in the same task as the target check. A
 // second driver request could deliver Enter to a newly focused control.
-function dispatchKey(key, shift = false) {
+function dispatchKey(key, { shift = false, ctrl = false } = {}) {
   const tip = Cc['@mozilla.org/text-input-processor;1'].createInstance(Ci.nsITextInputProcessor)
   if (!tip.beginInputTransactionForTests(window)) return false
+  const named = /^[A-Z][A-Za-z]+$/.test(key)
   const event = new window.KeyboardEvent('', {
-    key,
-    code: key === ' ' ? 'Space' : key,
+    key: ctrl && shift && !named ? key.toUpperCase() : key,
     // Firefox derives the code of a named key, but not of a printable one.
-    keyCode: key === ' ' ? 32 : 0,
+    code: named ? key : tip.guessCodeValueOfPrintableKeyInUSEnglishKeyboardLayout(key, 0),
+    keyCode: named ? 0 : tip.guessKeyCodeValueOfPrintableKeyInUSEnglishKeyboardLayout(key, 0),
   })
-  const flags = key === ' ' ? 0 : tip.KEY_NON_PRINTABLE_KEY
+  const flags = named ? tip.KEY_NON_PRINTABLE_KEY : 0
   const modifier = tip.KEY_NON_PRINTABLE_KEY | tip.KEY_DONT_DISPATCH_MODIFIER_KEY_EVENT
-  const left = new window.KeyboardEvent('', { key: 'Shift', code: 'ShiftLeft' })
-  if (shift) tip.keydown(left, modifier)
+  const held = []
+  if (ctrl) held.push(new window.KeyboardEvent('', { key: 'Control', code: 'ControlLeft' }))
+  if (shift) held.push(new window.KeyboardEvent('', { key: 'Shift', code: 'ShiftLeft' }))
+  for (const key of held) tip.keydown(key, modifier)
   try {
-    tip.keydown(event, flags)
+    const consumed = tip.keydown(event, flags)
+    // A plain editor gets these from the browser, unless the page took the key.
+    const format = ctrl && !shift && { b: 'bold', i: 'italic', u: 'underline' }[key]
+    if (format && !consumed && richEditor()) document.execCommand(format)
     tip.keyup(event, flags)
   } finally {
-    if (shift) tip.keyup(left, modifier)
+    for (const key of held) tip.keyup(key, modifier)
   }
   return true
 }
 
 function tabstop() {
   const el = activeElement()
-  if (!el || el.disabled || protectedField(el) || editable(el) || action(el) !== el) return null
+  if (!el || el === document.body || el === root || el.matches(':disabled,iframe')) return null
+  if (protectedField(el) || editable(el) || el.isContentEditable) return null
   return {
     id: identity(el),
     space: !el.matches('a[href],[role="link"]'),
     list: el.matches('select:not([multiple])') && el.size <= 1,
+    // Arrows on a plain link or button scroll the page.
+    keys: !el.matches(':is(a[href],button,summary):not([role])'),
   }
 }
 
@@ -365,27 +438,37 @@ async function key(q) {
   const tab = q.key === 'Tab'
   if (q.id) {
     const current = field(false)
-    if (current) {
+    const rich = richEditor()
+    if (rich) {
+      if (identity(rich) !== q.id) return { refused: 'focus' }
+    } else if (current) {
       if (current.id !== q.id || q.key === ' ') return { refused: 'focus' }
     } else {
       const control = tabstop()
-      if (control?.id !== q.id || !(q.key === 'Enter' || (q.key === ' ' && control.space)))
+      if (control?.id !== q.id || (q.key === ' ' && !control.space))
         return { refused: 'focus' }
     }
   } else if (!tab) return { refused: 'focus' }
-  let sent
-  const list = opened(q, () => (sent = dispatchKey(q.key, q.shift)))
-  if (!sent) return { refused: 'focus' }
-  if (list) return { choices: list }
-  // Autocomplete widgets often update their input in a microtask.
-  if (q.key === 'ArrowDown' || q.key === 'ArrowUp') await settled()
+  const target = activeElement()
+  for (let n = 0; n < (q.count || 1); n++) {
+    // Only a held key repeats. Stop as soon as it moves to another control.
+    if (n) await nextTask()
+    if (n && activeElement() !== target) break
+    let sent
+    const list = opened(q, () => (sent = dispatchKey(q.key, q)))
+    if (!sent) return { refused: 'focus' }
+    if (list) return { choices: list }
+  }
+  // Autocomplete widgets often update their input in a microtask. A rich text
+  // editor reads a new caret or selection only after Firefox reports it.
+  if (q.key === 'ArrowDown' || q.key === 'ArrowUp' || richEditor()) await settled()
   if (tab && !document.hasFocus()) {
     // When the viewer toolbar takes over, start the next forward traversal
     // at the document boundary. Otherwise a caret can skip the first field.
     window.getSelection()?.collapse(document.body || root, 0)
     return { exited: true }
   }
-  return { focus: field(true), tabstop: tabstop() }
+  return { focus: field(true), tabstop: tabstop(), rich: richState() }
 }
 
 function mouse(type, x, y, buttons = 0, count = 1) {
@@ -423,6 +506,7 @@ function hit(x, v) {
     id: identity(owner),
     box: box ? rect(box) : null,
     field: editable(owner),
+    rich: owner.isContentEditable,
     login: loginKind(owner),
     multi: multiline(owner),
     active: !!target,
@@ -540,7 +624,11 @@ async function interact(q) {
   if (Math.abs(scrollY - q.y) > 0.25) return { refused: 'moved' }
   if (q.op === 'select') return selectOption(q)
   const { x, v } = q
-  if (q.op === 'drag' || q.op === 'range') return selection(q)
+  if (q.op === 'drag' || q.op === 'range') {
+    const selected = selection(q)
+    if (selected.rich) await settled()
+    return selected
+  }
   if (q.op === 'wheel') {
     let node = scroller(at(x, v))
     const relative = q.deltaY !== undefined
@@ -577,7 +665,7 @@ async function interact(q) {
     mouse('mouseup', x, v)
   })
   if (list) return { choices: list }
-  return { focus: field(true) }
+  return { focus: field(true), tabstop: tabstop(), rich: richState() }
 }
 
 function run(q) {

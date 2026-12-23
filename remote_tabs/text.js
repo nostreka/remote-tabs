@@ -14,13 +14,16 @@ function readable(node) {
 
 function exposed(el) {
   return (
-    !el.closest('[hidden],[inert],[aria-hidden=true],[contenteditable]') &&
+    !el.closest('[hidden],[inert],[aria-hidden=true]') &&
     el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
   )
 }
 
 function projectedControl(el, id, x, v, budget) {
   if (!exposed(el) || protectedField(at(x, v))) return null
+  const host = editingHost(el)
+  // The page's own controls inside an editor stay part of that editor.
+  if (host ? host !== el : el.closest('[contenteditable]')) return null
   const field = editable(el)
   const link = el.matches('a[href],[role=link]')
   const label = el.labels?.[0]
@@ -31,11 +34,13 @@ function projectedControl(el, id, x, v, budget) {
       return ''
     return node.innerText
   }
-  const name = (
+  let name = (
     el.getAttribute('aria-label') ||
     (label && exposed(label) && caption(label)) ||
     el.getAttribute('placeholder') ||
-    caption(el) ||
+    el.getAttribute('aria-placeholder') ||
+    // The text in an editor belongs to the person, like the value of a field.
+    (!host && caption(el)) ||
     el.getAttribute('title') ||
     el.querySelector('img[alt]')?.alt ||
     ''
@@ -55,8 +60,10 @@ function projectedControl(el, id, x, v, budget) {
     }
     return { id, x, v, name, options }
   }
+  if (!name && host) name = 'Rich text'
   if (!name) return null
   const item = { id, x, v, name, link, field }
+  if (host) item.rich = true
   if (el.getAttribute('aria-selected') === 'true') item.selected = true
   return item
 }
@@ -151,13 +158,18 @@ function wordAt(pos, x, y) {
 }
 
 function selection(q) {
+  // Rich text can be selected, too. Firefox paints that selection itself.
+  const host = editingHost(at(q.x, q.v))
+  const inHost = node => host && !protectedField(host) && host.contains(node)
   const start = caret(q.x, q.v)
   const end = q.word ? start : caret(q.endX, q.endY)
+  const usable = node => readable(node) || (inHost(node) && (!q.word || node.nodeType === Node.TEXT_NODE))
   if (
-    !readable(start?.offsetNode) ||
-    !readable(end?.offsetNode) ||
+    !usable(start?.offsetNode) ||
+    !usable(end?.offsetNode) ||
+    !!inHost(start.offsetNode) !== !!inHost(end.offsetNode) ||
     protectedField(at(q.x, q.v)) ||
-    (q.word ? action(at(q.x, q.v)) : protectedField(at(q.endX, q.endY)))
+    (q.word ? !host && action(at(q.x, q.v)) : protectedField(at(q.endX, q.endY)))
   )
     return { rects: [], selection: '' }
   let range
@@ -181,13 +193,15 @@ function selection(q) {
   if (q.op === 'range') return { rects }
   // A pair of synthesized mouse moves may be coalesced by Gecko. Use its
   // actual caret boundaries instead, without activating a link mid-drag.
+  if (host) host.focus({ preventScroll: true })
   const selected = window.getSelection()
   if (q.word) {
     selected.removeAllRanges()
     selected.addRange(range)
   } else selected.setBaseAndExtent(start.offsetNode, start.offset, end.offsetNode, end.offset)
   return {
-    rects,
+    rects: host ? [] : rects,
+    rich: richState(),
     selection: selected
       .toString()
       .slice(0, 32000)
