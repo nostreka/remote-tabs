@@ -19,10 +19,11 @@ import stat
 import threading
 import time
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .browser import LOAD_POLL, BrowserError
+from .browser import LOAD_POLL, BrowserError, Layout
 from .gecko import Gecko
 from .home import IDLE_SECONDS, SCOPES, Client, Home, Page, locale, open_tab
 from .home import select as select_tab
@@ -49,6 +50,8 @@ SMALL = 64 * 1024
 LOOK_SECONDS = 1
 # Image strips prepared ahead of a scroll give way to input for this long.
 PATIENCE = 0.25
+# Firefox can take a moment to open the link of a middle click.
+BEHIND_SECONDS = 5
 # One request shows the next change, another the one after it.
 VIEW_REQUESTS = 2
 # An endless animation may use two thirds of a core and this many bytes per
@@ -176,6 +179,10 @@ class SharedPage(Page):
         self.layout = None
         # The lost tab whose address this one opened again.
         self.replaces = None
+        # The page opened a tab, or one it opened is gone. The next reply says so.
+        self.news = False
+        # A tab that opens before this moment came from a middle click.
+        self.behind = 0
 
     def note_edits(self, meta):
         # The main document says whether it holds edits after every input. Edits
@@ -269,7 +276,7 @@ class Job:
 
 
 class Nobody:
-    """Receives the result of a close that no device asked for."""
+    """Receives the result of an open or a close that no device asked for."""
 
     @staticmethod
     def send(meta, data=b""):
@@ -301,6 +308,9 @@ class Service(Home):
         # place in the queue. Firefox reports every paint through a pipe.
         self.waiting = []
         self.painted = False
+        # Pages opened or closed tabs that the catalog does not show yet.
+        self.news = False
+        self.closed = collections.deque(maxlen=LOST_TABS)
         self.selected = None
         # Addresses of live and lost tabs. Firefox keeps the same ones in its
         # history beside this file. They never enter the catalog.
@@ -350,6 +360,8 @@ class Service(Home):
             "tabs": [
                 dict(r, idle=round(now - self.pages[tab].touched)) for tab, r in self.records.items()
             ],
+            # Closed on purpose. Any other tab that is missing got lost.
+            "closed": list(self.closed),
         }
 
     def remember(self, tab, url=None):
@@ -697,6 +709,8 @@ class Service(Home):
             origin=None,
             title="",
             edited=False,
+            opener=None,
+            front=False,
         )
         self.records[tab] = self.touch(record | control)
         job = Job(conn, rid, "open", tab, who=who, entry=entry, control=True)
@@ -873,10 +887,16 @@ class Service(Home):
             self.settle(entry, "refused", reason)
             return self.finish(job, {"refused": reason}), None
         job.page = self.pages[tab]
+        self.dismiss(tab)
+        return None, job
+
+    def dismiss(self, tab):
+        # Somebody closed it, or its own page did. Do not offer it again.
+        record = self.records[tab]
+        self.closed.append({k: record[k] for k in ("tab", "peer", "environment", "thread")})
         self.forget(tab)
         if self.addresses.pop(tab, None):
             self.store_addresses()
-        return None, job
 
     def op_settings(self, conn, rid, q):
         changes = {k: q[k] for k in ("scope", "languages", "timeZone") if k in q}
@@ -1088,7 +1108,8 @@ class Service(Home):
                     os.read(self.browser.changes, 65536)
                 with self.guard:
                     self.painted = True
-                    if self.waiting:
+                    self.news = self.browser.news.exists()
+                    if self.waiting or self.news:
                         self.guard.notify_all()
 
     def paints(self, page):
@@ -1208,6 +1229,74 @@ class Service(Home):
         self.settle(job.entry, "dispatched")
         self.active = job.tab
 
+    def adopt(self):
+        """List the tabs that pages opened and drop those they closed. The caller holds the lock."""
+        self.news = False
+        news = self.browser.window("return w.remoteTabWindows.take()")
+        with self.guard:
+            known = {page.id: tab for tab, page in self.pages.items() if page.handle}
+        for gone in news["closed"]:
+            if tab := known.get(gone):
+                self.closed_itself(tab)
+        for item in news["opened"]:
+            opener = self.pages.get(known.get(item["opener"]))
+            front = bool(opener) and time.monotonic() > opener.behind
+            with self.guard:
+                base = self.records.get(known.get(item["opener"]))
+                if base:
+                    # It belongs to the same thread and holder and uses the same storage.
+                    who = {k: base[k] for k in ("peer", "environment", "thread")}
+                    who.update(role="executor", generation=0)
+                    job = self.reserve(
+                        Nobody(), None, who, {}, opener.key, opener.scope, None,
+                        state="opening", opener=base["tab"], front=front,
+                        **{k: base[k] for k in ("controller", "owner", "private")},
+                    )
+                    page = job.page = job.view = self.pages[job.tab]
+                    page.handle, page.id = item["handle"], item["id"]
+            select_tab(self.browser, item["handle"], item["id"])
+            if not base:
+                self.browser.driver("WebDriver:CloseWindow")
+                select_tab(self.browser, self.start)
+                self.shown(None)
+                continue
+            self.shown(page)
+            page.tab = Tab(self.browser, self.encoder)
+            page.tab.thread = True
+            page.tab.navigation = job.q = {"op": "go", "url": "", "metadataOnly": True}
+            layout = replace(self.browser.layouts.get(opener.id, Layout()), shape=0, measured=0)
+            self.browser.layouts[page.id] = layout
+            page.tab.load = self.browser.follow()
+            self.browser.resize(*layout.size)
+            with self.guard:
+                self.loading[job.tab] = job
+            self.tell(opener, base["tab"])
+            if not front:
+                select_tab(self.browser, opener.handle, opener.id)
+                self.shown(opener)
+
+    def closed_itself(self, tab):
+        with self.guard:
+            record, page = self.records.get(tab), self.pages.get(tab)
+            if not record:
+                return
+            self.loading.pop(tab, None)
+            self.dismiss(tab)
+            self.purge()
+        self.browser.layouts.pop(page.id, None)
+        select_tab(self.browser, self.start)
+        self.shown(None)
+        if opener := self.pages.get(record["opener"]):
+            self.tell(opener, record["opener"])
+
+    def tell(self, page, tab):
+        """Let the next reply about this page say that its windows changed."""
+        with self.guard:
+            page.news = True
+            for job in self.waiting:
+                if job.tab == tab:
+                    job.look_at = 0
+
     def arrived(self):
         """The first navigation whose page can be read now."""
         with self.lock:
@@ -1239,6 +1328,9 @@ class Service(Home):
                     idle_at = time.monotonic() + IDLE_SECONDS
                     del job
                 look_at = time.monotonic() + LOAD_POLL
+            if self.news:
+                with self.lock, contextlib.suppress(BrowserError):
+                    self.adopt()
             if time.monotonic() >= rest_at:
                 self.rest()
                 rest_at = time.monotonic() + LOOK_SECONDS
@@ -1259,13 +1351,19 @@ class Service(Home):
                 wake = min(times) if times else idle_at
                 timeout = None if wake is None else wake - time.monotonic()
                 self.guard.wait_for(
-                    lambda: self.upcoming() or self.stopping or self.painted and self.waiting or self.due(),
+                    lambda: (
+                        self.upcoming()
+                        or self.stopping
+                        or self.news
+                        or self.painted and self.waiting
+                        or self.due()
+                    ),
                     timeout,
                 )
                 if self.stopping:
                     return
                 job = self.upcoming()
-                if not job and (times or self.waiting):
+                if not job and (times or self.waiting or self.news):
                     continue
                 if job and job.kind == "reply":
                     self.urgent.popleft()
@@ -1506,6 +1604,9 @@ class Service(Home):
                     focus = not reads(job.q) or job.resizes and job.q["op"] == "attach"
                     if page.handle:
                         self.shown(job.page) if focus else self.visit(job.page)
+                    if job.control:
+                        middle = job.q.get("button") == "middle"
+                        job.page.behind = time.monotonic() + BEHIND_SECONDS if middle else 0
                     if job.wait is not None:
                         seen = self.paints(page)
                     if job.q["op"] == "upload" and page.handle:
@@ -1515,6 +1616,10 @@ class Service(Home):
                             reply = {"refused": "dialog"}, b""
                         else:
                             reply = self.upload(job, page), b""
+                    elif job.q["op"] == "popups" and page.handle:
+                        select_tab(self.browser, page.handle, page.id)
+                        self.browser.chrome("w.remoteTabWindows.allow(tab)")
+                        reply = {}, b""
                     elif job.q["op"] == "passkey" and page.handle:
                         q = command(job.q)
                         select_tab(self.browser, page.handle, page.id, focus=False)
@@ -1550,6 +1655,8 @@ class Service(Home):
                         meta["dialog"] = question
                     if picker := self.browser.picker():
                         meta["picker"] = picker
+                    if blocked := self.browser.blocked():
+                        meta["blocked"] = blocked
                     if passkey := self.browser.passkey():
                         with self.guard:
                             record = self.records.get(job.tab)
@@ -1579,20 +1686,26 @@ class Service(Home):
                 gone = True
                 self.firefox_stopped()
             finally:
+                if not self.failed and self.browser.news.exists():
+                    # In time for this reply.
+                    with contextlib.suppress(BrowserError):
+                        self.adopt()
                 page.used = time.monotonic()
                 if self.browser.shared.used:
                     self.scratch_at = page.used
         if isinstance(page, View):
-            known, page.asked = page.asked, {k: meta[k] for k in ("dialog", "picker", "passkey") if k in meta}
+            known, page.asked = page.asked, {k: meta[k] for k in ("dialog", "picker", "passkey", "blocked") if k in meta}
             if job.wait is None:
                 for view in job.page.viewers.values():
                     view.eager()
             elif not meta.get("unchanged"):
                 page.paced(began, len(data))
-            elif known == page.asked and self.park(job, page, seen):
+            elif known == page.asked and not job.page.news and self.park(job, page, seen):
                 job.page.touched = time.monotonic()
                 job.page.recheck = None
                 return None
+        if job.page.news:
+            meta["opened"], job.page.news = True, False
         with self.guard:
             self.active = None
             job.page.touched = time.monotonic()

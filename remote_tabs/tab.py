@@ -124,7 +124,7 @@ class Tab:
                 time.sleep(0.025 * (attempt + 1))
         if state["url"].startswith("data:") and state["url"].split("#", 1)[0] == sample():
             state["url"] = ""
-        else:
+        elif state["url"] != "about:blank":  # A window starts without an address.
             address(state["url"])
         if not self.b.layout.size[1] <= state["height"] <= 34_000_000:
             raise BrowserError("dimensions")

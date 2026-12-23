@@ -173,6 +173,8 @@ class Browser:
         self.layouts = {}
         self.picking = scratch / "picking"
         self.signing = scratch / "signing"
+        self.news = scratch / "news"
+        self.refusing = scratch / "refusing"
         self.uploads = False
         if self.receive().get("applicationType") != "gecko":
             raise BrowserError("unexpected driver")
@@ -345,6 +347,10 @@ class Browser:
     def sign(self, request, answer):
         return self.chrome("return w.remoteTabPasskeys.answer(tab, ...arguments)", request, answer)
 
+    def blocked(self):
+        """How many windows of the page Firefox has not opened, because nobody clicked."""
+        return self.chrome("return w.remoteTabWindows.blocked(tab)") if self.refusing.exists() else 0
+
     def answer(self, question, accept, text=None):
         self.chrome("w.remoteTabDialogs.answer(...arguments)", question["id"], accept, text)
 
@@ -390,6 +396,10 @@ def firefox(binary="firefox", *, state=None, downloads=False):
                 "browser.download.always_ask_before_handling_new_types": False,
                 "browser.download.useDownloadDir": True,
                 "browser.download.alwaysOpenPanel": False,
+                # Open links and windows as tabs. The service decides which one
+                # to show. Without it nobody would see them.
+                "browser.link.open_newwindow": 3,
+                "browser.tabs.loadDivertedInBackground": True,
             })
         if state is not None:
             # One dedicated, locked home. Never use a user's desktop profile.
@@ -474,6 +484,9 @@ def firefox(binary="firefox", *, state=None, downloads=False):
                             browser.chrome((HERE / "dialogs.js").read_text(), str(browser.asking))
                             browser.chrome((HERE / "picker.js").read_text(), str(browser.picking))
                             browser.chrome((HERE / "passkeys.js").read_text(), str(browser.signing))
+                            browser.chrome(
+                                (HERE / "windows.js").read_text(), str(browser.news), str(browser.refusing)
+                            )
                             browser.uploads = True
                             browser.window((HERE / "signins.js").read_text())
                         yield browser
