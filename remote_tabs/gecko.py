@@ -162,7 +162,10 @@ class Gecko:
                         continue
                     # Check the real document URI before installing the sandbox.
                     # An internal Firefox error page can retain the requested URL.
-                    url, rev = self.b.content(DOCUMENT)
+                    document = self.b.content(DOCUMENT)
+                    if not document:
+                        continue  # The frame is still loading. Its paint brings it back.
+                    url, rev = document
                     try:
                         address(url)
                     except ValueError:
