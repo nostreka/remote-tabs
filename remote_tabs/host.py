@@ -34,10 +34,10 @@ def send(sink, meta, pixels):
 
 
 def prefetch(tab, incoming):
-    # The first response already contains two screens. Prepare the next
-    # one while those pixels travel to the viewer. Only the very next
-    # command can consume it, and only if it requests exactly this strip.
-    q = dict(op="strip", rev=tab.rev, y=2 * HEIGHT)
+    # Prepare the second screen while the first one travels to the viewer.
+    # Only the very next command can consume it, and only if it requests
+    # exactly this strip.
+    q = dict(op="strip", rev=tab.rev, y=HEIGHT)
     start = time.monotonic()
     try:
         reply = tab.request(q)
@@ -54,12 +54,12 @@ def serve(tab, source, sink):
     # preceding reply is going over the wire, without queuing large images.
     with ThreadPoolExecutor(max_workers=2) as io:
         writing = None
-        ahead = False
+        opened = False
         while True:
             # Wait on the buffered reader itself. Polling its file descriptor
             # can miss the second command already in the read-ahead buffer.
             incoming = io.submit(source.readline, MAX_COMMAND + 1)
-            prepared = prefetch(tab, incoming) if ahead and not incoming.done() else None
+            prepared = prefetch(tab, incoming) if opened and not incoming.done() else None
             # A reader can stay on the same screen for minutes while the
             # viewer continues polling for changes. Drop scratch space between
             # gestures, but only suspend Firefox when polling has also stopped.
@@ -75,7 +75,7 @@ def serve(tab, source, sink):
             if inactive:
                 tab.active(True)
             reply = render(tab, line, prepared)
-            ahead = "ahead" in reply[0] and reply[0]["height"] > 2 * HEIGHT
+            opened = reply[0].get("reset") and reply[0]["height"] > HEIGHT
             if writing:
                 writing.result()
             writing = io.submit(send, sink, *reply)

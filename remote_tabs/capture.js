@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 // Executed in the parent process, never in the inspected page.
-const [revision, path, width, height, top, scale, viewport, capacity, room] = arguments
+const [revision, path, width, height, top, scale, viewport, room] = arguments
 const browser = tab
 const global = browser.browsingContext.currentWindowGlobal
 const session = this
@@ -59,8 +59,6 @@ const capture = async () => {
     if (plane.offset !== 0 || plane.stride !== width * scale * 4) return 'format'
     if (session.turn !== turn) return 'capture'
     share.call(session, data)
-    // Only the first capture can be taller than a viewport.
-    if (size > capacity) this.bytes = new w.Uint8Array(data.buffer.transfer(capacity))
     return browser.browsingContext.currentWindowGlobal === global ? 'ok' : 'changed'
   } finally {
     frame?.close()

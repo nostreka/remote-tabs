@@ -314,7 +314,6 @@ class Gecko:
             top,
             DPR,
             viewport,
-            WIDTH * HEIGHT * DPR**2 * 4,
             shared.size,
         )
 

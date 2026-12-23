@@ -508,15 +508,13 @@ class Interaction(unittest.TestCase):
         self.assertEqual(self.browser.content("return window.getSelection().toString()"), "")
 
     def test_first_scroll(self):
-        """A scroll on the very first frame must have a complete second screen and valid hit boxes."""
-        ahead = self.first["ahead"]
-        self.assertTrue(ahead["boxes"])
+        """The first frame must be exactly one screen and join the next strip on the first scroll."""
         row = 0
         for x, y, _, w, h in self.first["patches"]:
             self.assertEqual((x, y, w), (0, row, 2560))
             row += h
-        self.assertEqual(row, 3200)
-        ids = [self.first["strip"], ahead["id"]]
+        self.assertEqual(row, 1600)
+        ids = [self.first["strip"], self.send("strip", y=800)["strip"]]
         reply = self.send("sync", y=345.5, scroll=True, strips=ids)
         self.assertEqual(reply["base"], ids)
         self.assertEqual(reply["y"], 345.5)

@@ -218,10 +218,7 @@ class HomeTest(unittest.TestCase):
             self.assertIn("Count 1", delta["text"])
             self.assertEqual(delta["base"], "frame")
             current = connect("a", "1")
-            # Watchers cannot scroll locally, so only a controller should receive a second screen.
-            scene = current("attach", viewportOnly=True)
-            self.assertNotIn("ahead", scene)
-            self.assertIn("ahead", current("attach"))
+            scene = current("attach")
             self.assertTrue(scene["reset"])
             self.assertEqual(scene["rev"], original["rev"])
             self.assertIn("Count 1", scene["text"])
@@ -1096,7 +1093,7 @@ class HomeTest(unittest.TestCase):
             opened = call("open", url=self.url, **{"as": agent("host", "a")})
             tab, owner = opened["tab"], dict(role="owner", peer="desktop")
             call("control", tab=tab, controller="owner", **{"as": owner})
-            view = command(owner, tab, op="attach", viewportOnly=True)
+            view = command(owner, tab, op="attach")
             self.assertTrue(view["push"])
             sync = dict(op="sync", rev=view["rev"], y=0, chain=True, wait=8000)
             while not (r := command(owner, tab, **dict(sync, frame=view["frame"], wait=0))).get("unchanged"):
@@ -1169,7 +1166,7 @@ class HomeTest(unittest.TestCase):
                 2,
             )
             self.assertEqual(command(first, tab, 1, **click)["refused"], "controller")
-            view = command(owner, tab, op="attach", viewportOnly=True)
+            view = command(owner, tab, op="attach")
             self.assertTrue(view["reset"])
             self.assertIn("Count 1", view["text"])
             self.assertTrue(self.data)

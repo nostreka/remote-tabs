@@ -131,7 +131,7 @@ function remoteFrame(frame, points, enter, crop, paint) {
 // Geometry is a prediction for local cursor feedback. Only interact() authorizes clicks.
 function map(q) {
   const state = status()
-  if (!q.ahead || !store.targets) store.targets = []
+  store.targets = []
   const origin = q.top ?? state.y
   const screen = q.top == null
   const delta = origin - state.y
