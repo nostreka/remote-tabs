@@ -632,7 +632,12 @@ class HomeTest(unittest.TestCase):
             call("control", tab=tab, controller="executor", **{"as": owner})
             public = command(who, tab, op="inspect")
             self.assertNotIn("1234", public["text"])
-            self.assertFalse(any(c.get("field") for c in public["controls"]))
+            public_names = [c["name"] for c in public["controls"]]
+            self.assertNotIn("Frame password", public_names)
+            self.assertNotIn("Frame code", public_names)
+            self.assertNotIn("Frame card", public_names)
+            self.assertEqual(public_names.count("Text field"), 3)
+            self.assertNotIn("abcd", str(public["controls"]))
 
     def test_private_cards(self):
         """Handback must mask checkout fields in the page and frame without clearing the form."""
@@ -1431,6 +1436,56 @@ class HomeTest(unittest.TestCase):
             self.assertTrue(wait(lambda: command(owner, tab, op="inspect")["title"] == title))
             call("close", tab=tab, generation=2, **{"as": owner})
             self.assertTrue(wait(lambda: not (home.uploads.root / tab).exists()))
+
+    def test_upload_unlabelled_file_input(self):
+        """An agent must see and use an unlabelled file input and submit button."""
+        with self.broker() as (home, call, agent, command):
+            who = agent("host", "a")
+            tab = call("open", url=self.url, **{"as": who})["tab"]
+            home.browser.content("""
+                document.body.innerHTML = `<form id="f">
+                    <input id="file-upload" type="file" name="file"><br>
+                    <input id="file-submit" type="submit" value="Upload">
+                </form>`
+                document.getElementById('f').onsubmit = async e => {
+                    e.preventDefault()
+                    const file = document.getElementById('file-upload').files[0]
+                    document.title = file ? file.name + ':' + await file.text() : 'empty'
+                }
+            """)
+            scene = command(who, tab, op="inspect")
+            names = [c["name"] for c in scene["controls"]]
+            self.assertEqual(names, ["Browse\u2026", "Upload"])
+            browse, submit = scene["controls"]
+
+            def click(target, rev=scene["rev"], y=scene["y"]):
+                return command(
+                    who, tab, 1, op="point", rev=rev, y=y, frame=0, metadataOnly=True,
+                    **{k: target[k] for k in ("x", "v", "id")},
+                )
+
+            click(browse)
+            deadline = time.monotonic() + 5
+            while not (picker := command(who, tab, op="inspect").get("picker")) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(picker)
+            payload = b"hello upload"
+            started = command(
+                who, tab, 1, op="upload", step="start", picker=picker["id"],
+                files=[dict(name="note.txt", size=len(payload))],
+            )
+            command(
+                who, tab, 1, op="upload", step="data", upload=started["upload"],
+                file=0, offset=0, data=base64.b64encode(payload).decode(),
+            )
+            self.assertEqual(
+                command(who, tab, 1, op="upload", step="attach", upload=started["upload"])["attached"], 1
+            )
+            click(submit)
+            deadline = time.monotonic() + 5
+            while command(who, tab, op="inspect")["title"] != "note.txt:hello upload" and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(command(who, tab, op="inspect")["title"], "note.txt:hello upload")
 
     def test_slow_page(self):
         """A site that does not answer must not hold other tabs or its own takeover, and a response without a page must keep the current one."""
