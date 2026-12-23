@@ -29,6 +29,8 @@ from .tab import Tab
 PROTOCOL = 1
 MAX_QUEUE = 32
 LEDGER = 16384
+# A page nobody used for this long closes by itself.
+UNUSED_SECONDS = 4 * 60 * 60
 # Control replies never wait for pixels. Large frames wait while this many
 # bytes are still on their way to the broker.
 SMALL = 64 * 1024
@@ -90,6 +92,7 @@ class SharedPage(Page):
         self.viewers = {}
         self.download_since = 0
         self.downloads = {}
+        self.touched = time.monotonic()
 
     def list_downloads(self, browser, generation):
         items = browser.chrome("return w.remoteTabDownloads(arguments[0])", self.download_since)
@@ -157,6 +160,14 @@ class Job:
         self.dispatched_generation = None
 
 
+class Nobody:
+    """Receives the result of a close that no device asked for."""
+
+    @staticmethod
+    def send(meta, data=b""):
+        pass
+
+
 class Service(Home):
     def __init__(self, state, browser):
         # Guards the catalog, ledger and queues. Never held during Gecko work
@@ -174,8 +185,10 @@ class Service(Home):
         self.urgent = collections.deque()
         self.broker = None
         self.draining = False
+        self.active = None
         super().__init__(state, browser, Broker)
         threading.Thread(target=self.gecko_loop, daemon=True).start()
+        threading.Thread(target=self.close_unused, daemon=True).start()
 
     # Gecko adapters, replaced by tests that run without Firefox.
 
@@ -637,6 +650,27 @@ class Service(Home):
             except (ConnectionError, TimeoutError):
                 self.firefox_stopped()
 
+    def close_unused(self):
+        # A forgotten page would hold back every update and keep its memory.
+        # A watched page counts as used, because its viewer keeps asking for it.
+        while True:
+            with self.guard:
+                if self.guard.wait_for(lambda: self.stopping, UNUSED_SECONDS / 60):
+                    return
+                now = time.monotonic()
+                busy = {job.tab for job in self.jobs}
+                for tab, record in list(self.records.items()):
+                    page = self.pages[tab]
+                    if (
+                        record["state"] == "live"
+                        and tab not in busy
+                        and tab != self.active
+                        and now - page.touched > UNUSED_SECONDS
+                    ):
+                        self.forget(tab)
+                        self.urgent.append(Job(Nobody, None, "close", tab, page=page))
+                        self.guard.notify_all()
+
     def gecko_loop(self):
         idle_at = None
         sleeping = False
@@ -670,6 +704,7 @@ class Service(Home):
                         )
                         job.dispatched_generation = record["generation"]
                     self.settle(job.entry, "dispatched")
+                    self.active = job.tab
             if job is None:
                 sleeping = not sleeping
                 self.set_active(not sleeping)
@@ -738,6 +773,8 @@ class Service(Home):
                 if (self.browser.scratch / "frame.bgra").exists():
                     self.scratch_at = page.used
         with self.guard:
+            self.active = None
+            job.page.touched = time.monotonic()
             record = self.records.get(job.tab)
             if record and (gone or job.kind == "open" and not page.handle):
                 self.forget(job.tab)

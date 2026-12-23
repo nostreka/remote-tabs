@@ -6,12 +6,13 @@ import json
 import socket
 import tempfile
 import threading
+import time
 import unittest
 import uuid
 from pathlib import Path
 from unittest.mock import patch
 
-from remote_tabs import home, protocol
+from remote_tabs import home, protocol, service
 from remote_tabs.browser import BrowserError
 from remote_tabs.service import Service, reads
 
@@ -473,6 +474,23 @@ class ServiceTest(unittest.TestCase):
         self.assertFalse(self.service.terminated.is_set())
         self.assertEqual(self.maintain("shutdown")["liveTabs"], 2)
         self.assertTrue(self.service.terminated.wait(5))
+
+    def test_unused_tabs_close(self):
+        """A forgotten page must not hold back updates forever, and a page still in use must survive."""
+        self.stop(self.service)
+        with patch.object(service, "UNUSED_SECONDS", 0.6):
+            self.start()
+            peer = self.peer()
+            peer.hello()
+            agent = self.agent(peer)
+            forgotten, used = self.open(peer, agent), self.open(peer, agent)
+            inspect = {"op": "inspect"}
+            for _ in range(12):
+                peer.wait(self.act(peer, agent, used, None, inspect))
+                time.sleep(0.1)
+            self.assertEqual([t["tab"] for t in peer.call("catalog")["catalog"]["tabs"]], [used])
+            self.assertEqual(self.service.calls.count("closed"), 1)
+            self.assertEqual(peer.wait(self.act(peer, agent, forgotten, 1))["refused"], "expired")
 
     def test_settings(self):
         """A stale profile edit must not overwrite a newer choice, and open tabs keep their storage partition."""
