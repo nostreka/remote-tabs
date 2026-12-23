@@ -1,29 +1,68 @@
 // SPDX-License-Identifier: MPL-2.0
 // Previews and searches are geometry only. Thread mode separately projects
 // a bounded reading sample and native choices, never typed text.
-function readable(node) {
+const EMPTY = []
+
+function shadowRoots(node) {
+  let r = node?.getRootNode()
+  if (r === document) return EMPTY
+  const roots = []
+  for (let depth = 0; r && r !== document && depth < 16; depth++) {
+    if (!r.host || shadowRoot(r.host) !== r) return null
+    roots.push(r)
+    r = r.host.getRootNode()
+  }
+  return r === document ? roots : null
+}
+
+function readable(node, shadow = false) {
   const el = node?.parentElement
-  return (
-    node?.nodeType === Node.TEXT_NODE &&
-    el &&
-    node.getRootNode() === document &&
-    !el.closest('input,textarea,select,button,[contenteditable]') &&
-    getComputedStyle(el).userSelect !== 'none'
-  )
+  if (node?.nodeType !== Node.TEXT_NODE || !el) return false
+  const root = node.getRootNode()
+  if (root === document) {
+    return (
+      !el.closest('input,textarea,select,button,[contenteditable]') &&
+      getComputedStyle(el).userSelect !== 'none'
+    )
+  }
+  if (!shadow || !shadowRoots(node)) return false
+  for (let n = el; n; n = n.getRootNode()?.host) {
+    if (n.closest('input,textarea,select,button,[contenteditable]')) return false
+  }
+  return getComputedStyle(el).userSelect !== 'none'
 }
 
 function exposed(el) {
-  return (
-    !el.closest('[hidden],[inert],[aria-hidden=true]') &&
-    el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
-  )
+  if (el.getRootNode() === document) {
+    return (
+      !el.closest('[hidden],[inert],[aria-hidden=true]') &&
+      el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
+    )
+  }
+  for (let n = el; n; n = n.getRootNode()?.host) {
+    if (n.closest('[hidden],[inert],[aria-hidden=true]')) return false
+  }
+  return el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
+}
+
+function cardNumberInputs(root = document, depth = 0, out = []) {
+  if (depth > 16) return out
+  for (const el of root.querySelectorAll(':is(input,textarea,select)[autocomplete*="cc-number" i]'))
+    out.push(el)
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT)
+  for (let el; (el = walker.nextNode());) {
+    const sr = shadowRoot(el)
+    if (sr) cardNumberInputs(sr, depth + 1, out)
+  }
+  return out
 }
 
 // Only mask copies in read-only text from this document. The viewer writes
 // focus values back to the page and must receive them verbatim.
 function maskCardNumbers(text) {
   if (privateInput || !/\d(?:[\s-]*\d){11}/.test(text)) return text
-  for (const el of document.querySelectorAll(':is(input,textarea,select)[autocomplete*="cc-number" i]')) {
+  cardFields ??= cardNumberInputs()
+  for (const el of cardFields) {
     const digits = el.value.replace(/[\s-]/g, '')
     if (digits.length > text.length || !/^\d{12,}$/.test(digits)) continue
     const pattern = new RegExp(digits.split('').join('[\\s-]*'), 'g')
@@ -80,15 +119,18 @@ function projectedControl(el, id, x, v, budget) {
   // the wrapper's own visible text, never the contents of fields inside it.
   const caption = node => {
     if (!node || node.matches('input,textarea,select')) return ''
-    if (!node.querySelector('input,textarea,select,[contenteditable]')) return node.innerText.trim()
-    const nodes = document.createNodeIterator(node, NodeFilter.SHOW_TEXT)
+    const sr = shadowRoot(node)
+    if (!sr && !node.querySelector('input,textarea,select,[contenteditable]')) return node.innerText.trim()
     let text = ''
-    for (let n; (n = nodes.nextNode());) {
-      const owner = n.parentElement
-      if (!owner || owner.closest('input,textarea,select,[contenteditable],script,style') || !exposed(owner))
-        continue
-      text += n.data
-      if (text.length > 400) break
+    for (const tree of sr ? [node, sr] : [node]) {
+      const nodes = document.createNodeIterator(tree, NodeFilter.SHOW_TEXT)
+      for (let n; (n = nodes.nextNode());) {
+        const owner = n.parentElement
+        if (!owner || owner.closest('input,textarea,select,[contenteditable],script,style') || !exposed(owner))
+          continue
+        text += n.data
+        if (text.length > 400) break
+      }
     }
     return text.trim()
   }
@@ -145,7 +187,9 @@ function viewportText(nodes, clip) {
     seen.add(el)
     for (const child of el.childNodes) {
       if (remaining <= 0) break
-      if (!readable(child) || !child.data.trim() || !exposed(el)) continue
+      if (!readable(child, true) || !child.data.trim() || !exposed(el)) continue
+      const roots = shadowRoots(child)
+      const opts = roots.length ? { shadowRoots: roots } : undefined
       range.selectNodeContents(child)
       const rects = range.getClientRects()
       for (const r of rects) {
@@ -158,8 +202,8 @@ function viewportText(nodes, clip) {
         if (right <= l || bottom <= t || at((l + right) / 2, y) !== el) continue
         let part = child.data
         if (rects.length > 1 || l !== r.left || right !== r.right) {
-          const a = document.caretPositionFromPoint(l + 0.1, y)
-          const b = document.caretPositionFromPoint(right - 0.1, y)
+          const a = document.caretPositionFromPoint(l + 0.1, y, opts)
+          const b = document.caretPositionFromPoint(right - 0.1, y, opts)
           if (a?.offsetNode !== child || b?.offsetNode !== child) continue
           part = part.substring(a.offset, b.offset)
         }

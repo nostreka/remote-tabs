@@ -73,6 +73,7 @@ function hasEdits() {
 // Scoped to a single worker dispatch. The same document can be handed back
 // while the editor is still focused, or viewed from a different device.
 let privateInput = false
+let cardFields = null
 // Whether somebody can answer a file picker here.
 let uploads = false
 const loginFields = new WeakMap()
@@ -155,11 +156,16 @@ function action(el) {
   return null
 }
 
+function shadowRoot(el) {
+  const sr = el?.openOrClosedShadowRoot
+  return sr && !sr.isUAWidget() ? sr : null
+}
+
 function at(x, y, outside = false) {
   let el = outside ? utils.elementFromPoint(x, y, true, false) : document.elementFromPoint(x, y)
-  // Traverse exposed shadow roots, keeping native form controls as single targets.
-  for (let depth = 0; el?.shadowRoot && depth < 16; depth++) {
-    const inner = el.shadowRoot.elementFromPoint(x, y)
+  // Traverse author shadow roots, keeping native form controls as single targets.
+  for (let depth = 0, sr; (sr = shadowRoot(el)) && depth < 16; depth++) {
+    const inner = sr.elementFromPoint(x, y)
     if (!inner || inner === el) break
     el = inner
   }
@@ -198,7 +204,8 @@ function status() {
 
 function activeElement() {
   let el = document.activeElement
-  while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement
+  for (let depth = 0, sr; (sr = shadowRoot(el))?.activeElement && depth < 16; depth++)
+    el = sr.activeElement
   return el
 }
 
@@ -780,14 +787,25 @@ function run(q) {
   if (q.clip && (q.rev !== revision() || q.context !== window.browsingContext.id)) return null
   privateInput = q.privateInput === true
   uploads = q.uploads === true
+  cardFields = null
   // A new document can be observed before its parser creates the root.
   root = document.scrollingElement || document.documentElement
   if (!root || (!document.body && document.readyState === 'loading')) return null
-  if (q.op === 'state') return status()
-  if (q.op === 'verify') return { ...status(), moved: movedTargets() }
-  if (q.op === 'map') return map(q)
-  if (q.op === 'edits') return { rev: revision(), draft: hasEdits() }
-  return interact(q).then(result => ({ ...result, draft: hasEdits() }))
+  if (q.op === 'state' || q.op === 'verify' || q.op === 'map' || q.op === 'edits') {
+    try {
+      if (q.op === 'state') return status()
+      if (q.op === 'verify') return { ...status(), moved: movedTargets() }
+      if (q.op === 'map') return map(q)
+      return { rev: revision(), draft: hasEdits() }
+    } finally {
+      cardFields = null
+    }
+  }
+  return interact(q)
+    .then(result => ({ ...result, draft: hasEdits() }))
+    .finally(() => {
+      cardFields = null
+    })
 }
 this.remoteTabs = run
 this.remoteFrame = remoteFrame
