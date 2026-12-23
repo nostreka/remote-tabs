@@ -27,6 +27,7 @@ from remote_tabs.viewer import LocalServer
 class Site(BaseHTTPRequestHandler):
     asked, answer = threading.Event(), threading.Event()
     accept_languages = {}
+    photos = []
 
     def log_message(self, *_):
         pass
@@ -39,6 +40,15 @@ class Site(BaseHTTPRequestHandler):
         elif self.path == "/empty":
             self.send_response(204)
             return self.end_headers()
+        elif self.path == "/photo.php":
+            # Every request gets another picture, and nobody may keep one.
+            self.photos.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/webp")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            color = "teal" if len(self.photos) == 1 else "red"
+            return Image.new("RGB", (40, 30), color).save(self.wfile, "WEBP", lossless=True)
         elif self.path == "/locale-worker.js":
             self.send_response(200)
             self.send_header("Content-Type", "application/javascript")
@@ -1065,6 +1075,69 @@ class HomeTest(unittest.TestCase):
             self.assertEqual([tabs()[t]["private"] for t in new], [True, True])
             with home.guard:
                 self.assertNotIn("about:blank", [item["url"] for item in home.addresses.values()])
+
+    def test_context_menu(self):
+        """The holder must get the link and the original image under the pointer, and a page with its own menu must keep it."""
+        with self.broker() as (home, call, agent, command):
+            who = agent("host", "a")
+            tab = call("open", url=self.url, **{"as": who})["tab"]
+            owner = {"role": "owner", "peer": "desktop"}
+            call("control", tab=tab, controller="owner", **{"as": owner})
+            source = io.BytesIO()
+            Image.new("RGB", (40, 30), "teal").save(source, "GIF")
+            home.browser.content(
+                """
+                document.body.innerHTML = `<style>* { margin: 0 } img, a, p { position: absolute; left: 0; width: 200px; height: 100px }</style>
+                  <a href="https://example.com/page?x=1" style="top:0">Link</a><a href="https://example.com/photo" style="top:100px"><img></a>
+                  <p style="top:200px">Own menu</p>`
+                window.wrappedJSObject.eval(`document.querySelector('p').oncontextmenu = e => {
+                    e.preventDefault(); document.title = 'own ' + e.isTrusted + e.button }`)
+                const image = document.querySelector('img')
+                image.onload = () => arguments[1](true)
+                image.src = arguments[0]
+            """,
+                "data:image/gif;base64," + base64.b64encode(source.getvalue()).decode(),
+                async_=True,
+            )
+            scene = command(owner, tab, op="attach")
+            self.assertTrue(scene["menus"])
+
+            def act(op, v, **q):
+                rev = command(owner, tab, op="inspect")["rev"]
+                return command(owner, tab, 2, op=op, rev=rev, x=20, v=v, y=0, **q)
+
+            link = act("menu", 50)["menu"]
+            self.assertEqual((link["link"], "image" in link), ("https://example.com/page?x=1", False))
+            photo = act("menu", 150)["menu"]
+            self.assertEqual(photo["link"], "https://example.com/photo")
+            saved = act("image", 150, image=photo["image"]["id"])
+            self.assertEqual(saved["image"], dict(name="image.gif", type="image/gif", size=len(source.getvalue())))
+            self.assertEqual(self.data, source.getvalue())
+
+            # The page shows another picture in the same place while the menu is open.
+            with home.lock:
+                home.browser.content(
+                    """
+                    const image = document.querySelector('img')
+                    image.onload = () => arguments[1](true)
+                    image.src = arguments[0]
+                """,
+                    self.url + "photo.php",
+                    async_=True,
+                )
+            self.assertEqual(act("image", 150, image=photo["image"]["id"])["refused"], "moved")
+            photo = act("menu", 150)["menu"]
+            for name in ("photo.webp", "photo.png"):
+                saved = act("image", 150, image=photo["image"]["id"])["image"]
+                self.assertEqual((saved["name"], saved["type"]), (name, "image/" + name[6:]))
+                self.assertEqual(Image.open(io.BytesIO(self.data)).convert("RGB").getpixel((5, 5)), (0, 128, 128))
+                # Without the original, the shown picture has to do.
+                with home.lock:
+                    home.browser.window("Services.cache2.clear()")
+            self.assertEqual(len(Site.photos), 1)
+            self.assertTrue(act("menu", 250)["handled"])
+            self.assertEqual(command(owner, tab, op="inspect")["title"], "own true2")
+            self.assertEqual(command(who, tab, 1, op="menu", rev=1, x=20, v=50, y=0)["refused"], "controller")
 
     def test_sign_in_fields(self):
         """Only the private holder may read and fill the sign-in fields, and the page must get real input and one submission."""
