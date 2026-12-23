@@ -230,6 +230,12 @@ class Gecko:
                 for key in ("focus", "hit"):
                     if (item := result.get(key)) and item.get("box"):
                         item["box"] = translate(frame, item["box"])
+                if choices := result.get("choices"):
+                    # select comes back with the coordinates of the whole tab.
+                    choices["box"] = translate(frame, choices["box"])
+                    choices["x"] = round(frame["x"] + choices["x"] * frame["sx"])
+                    choices["v"] = round(frame["v"] + choices["v"] * frame["sy"])
+                    choices["y"] = frame["y"]
                 if "rects" in result:
                     result["rects"] = [translate(frame, box) for box in result["rects"]]
                 return result

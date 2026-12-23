@@ -478,6 +478,7 @@ class Tab:
             self.b.chrome("w.gBrowser.selectedBrowser.focus()")
         if (
             "refused" in result
+            or "choices" in result
             or op in ("hover", "leave", "edit", "paste", "insert", "drag")
             or (result.get("focus") and not (op == "key" and q["key"] == "Tab"))
         ):

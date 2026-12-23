@@ -290,6 +290,62 @@ svg {
 #edit::selection {
   background: #b4e2d5;
 }
+#choices {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+}
+#choices [role='listbox'] {
+  position: absolute;
+  max-width: calc(100vw - 16px);
+  padding: 4px;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  outline: 0;
+  border-radius: 9px;
+  background: var(--surface);
+  color-scheme: light dark;
+  box-shadow:
+    0 0 0 1px var(--line),
+    0 8px 28px #0004;
+  user-select: none;
+}
+#choices [role='option'],
+#choices .heading {
+  min-height: 28px;
+  padding: 5px 12px 5px 28px;
+  border-radius: 6px;
+  font-size: 13.5px;
+  overflow-wrap: anywhere;
+  scroll-margin: 4px;
+}
+#choices .heading {
+  padding-left: 10px;
+  color: var(--muted);
+  font-weight: 600;
+}
+#choices [role='option'] {
+  position: relative;
+  cursor: default;
+}
+#choices .active {
+  background: color-mix(in srgb, var(--teal) 20%, var(--surface));
+}
+#choices [aria-selected='true']::before {
+  content: '✓';
+  position: absolute;
+  left: 9px;
+  color: var(--teal);
+  font-weight: 700;
+}
+#choices [aria-disabled] {
+  opacity: 0.45;
+}
+#choices.touch :is([role='option'], .heading) {
+  min-height: 44px;
+  padding-block: 11px;
+  font-size: 16px;
+}
 #marks,
 #range {
   position: absolute;
@@ -403,12 +459,12 @@ svg {
   outline: 2px solid var(--teal);
   outline-offset: 1px;
 }
-#choices {
+#replies {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
 }
-#choices button {
+#replies button {
   min-height: 40px;
   padding: 8px 16px;
 }

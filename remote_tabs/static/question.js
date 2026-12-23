@@ -30,7 +30,7 @@ export function showQuestion(question, reply) {
   $('decline').textContent = leaving ? 'Zostań' : 'Anuluj'
   $('decline').hidden = type === 'alert'
   $('accept').textContent = leaving ? 'Opuść stronę' : 'OK'
-  $('choices').hidden = !interactive
+  $('replies').hidden = !interactive
   $('waits').hidden = interactive
   if (interactive && document.hasFocus()) {
     const target = type === 'prompt' ? text : $('accept')

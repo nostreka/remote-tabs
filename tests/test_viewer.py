@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MPL-2.0
 """Exercise the actual clipboard shortcuts in two disposable Linux browsers."""
 
+import base64
+import json
 import os
 import sys
 import threading
@@ -42,8 +44,11 @@ class Viewer(unittest.TestCase):
               Cc['@mozilla.org/gfx/info;1'].getService(Ci.nsIGfxInfo).isHeadless
         """)
         )
-        viewer.navigate("go", f"http://127.0.0.1:{server.server_port}/#sample")
+        self.visit()
 
+    def visit(self):
+        viewer = self.viewer
+        viewer.navigate("go", f"http://127.0.0.1:{self.server.server_port}/#sample")
         viewer.content("""
             this.el = id => document.getElementById(id)
             this.mouse = (type,x,y,buttons,clickCount=1) => window.synthesizeMouseEvent(type,x,y,{
@@ -190,6 +195,60 @@ class Viewer(unittest.TestCase):
             self.assertTrue(clicked.wait(3))
             self.assertEqual(len(points), 1)
             self.assertAlmostEqual(points[0]["y"], 6400, delta=10)
+
+    def show(self, page):
+        """Restart the host with another bundled document. Its network policy stays the same."""
+        url = "data:text/html;base64," + base64.b64encode(page.encode()).decode()
+        run = (
+            "import sys, remote_tabs.host as host, remote_tabs.tab as tab\n"
+            "url = sys.argv.pop()\ntab.sample = lambda: url\nhost.main()"
+        )
+        binary = os.environ.get("FIREFOX", "firefox")
+        self.bridge.release(self.bridge.owner)
+        self.bridge.pair = lambda: child([sys.executable, "-c", run, "--firefox", binary, url])
+        self.viewer.navigate("go", "about:blank")
+        self.visit()
+
+    def press(self, *keys):
+        actions = [dict(type=t, value=k) for k in keys for t in ("keyDown", "keyUp")]
+        self.viewer.driver(
+            "WebDriver:PerformActions", actions=[dict(type="key", id="kb", actions=actions)]
+        )
+
+    def test_choose_option(self):
+        """A person must be able to choose from a native list, but never from one that has changed."""
+        exchange = self.bridge.exchange
+        selects = []
+
+        def record(owner, q):
+            body = exchange(owner, q)
+            if q["op"] == "select":
+                selects.append(json.loads(body[4 : 4 + int.from_bytes(body[:4], "big")]))
+            return body
+
+        # The first choice arms the page to rebuild its list right after it opens.
+        self.show("""<!doctype html><title>-</title><body style="margin:0;height:800px">
+            <select style="position:absolute;left:100px;top:100px;width:200px;height:40px">
+            <option>One<optgroup label=More><option disabled>Two<option>Three</optgroup></select>
+            <script>
+            const list = document.querySelector('select')
+            list.onchange = () => {
+              document.title = 'Chose ' + list.value
+              list.onmousedown = () => setTimeout(() => { list.innerHTML = list.innerHTML })
+            }</script>""")
+        options = "document.querySelectorAll('#choices [role=option]')"
+        with patch.object(self.bridge, "exchange", record):
+            self.viewer.content("this.clickAt(.15, .15)")
+            self.wait(options + ".length === 3")
+            self.press("\ue015", "\ue007")  # Arrow down skips the disabled option, Enter chooses.
+            self.wait("!this.el('choices') && document.activeElement === this.el('view')")
+            self.viewer.content("this.clickAt(.15, .15)")
+            self.wait(options + ".length === 3")
+            self.viewer.content(options + "[0].click()")
+            self.wait("this.el('status').textContent.includes('Lista się zmieniła')")
+        self.assertEqual(selects[0]["selected"], ["Three"])
+        self.assertEqual(selects[0]["title"], "Chose Three")
+        self.assertEqual(selects[1]["refused"], "option")
 
     def test_release(self):
         """Leaving the viewer must release the host before the idle timeout."""

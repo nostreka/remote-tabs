@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import { $, view, place, Surface, H } from './surface.js'
+import { Choices } from './choices.js'
 import { Editor } from './editor.js'
 import { Finder, PageSelection, paintSelection, previewSelection } from './text.js'
 import { showQuestion } from './question.js'
@@ -15,6 +16,7 @@ const errors = {
   render: 'Firefox nie mógł pokazać tej strony.',
   protected: 'To pole jest niedostępne.',
   moved: 'Cel się zmienił. Sprawdź go przed ponownym kliknięciem.',
+  option: 'Lista się zmieniła. Otwórz ją ponownie.',
   focus: 'Pole straciło fokus. Kliknij je ponownie.',
   dialog: 'Najpierw odpowiedz na pytanie strony.',
   connection: 'Przerwano połączenie z przeglądarką.',
@@ -23,6 +25,11 @@ const errors = {
 const surface = new Surface()
 const editor = new Editor(surface, enqueue, report)
 const selection = new PageSelection(editor, report)
+const choices = new Choices(surface, enqueue, list => {
+  // Firefox kept the focus on the control, so its keys work again at once.
+  keyboard = { id: list.id, space: true, list: true }
+  highlight()
+})
 const finder = new Finder(surface, enqueue, report, activity)
 const id = $('url'),
   hint = $('hint')
@@ -153,6 +160,7 @@ function stop(message) {
   queue.length = 0
   surface.clear()
   editor.close()
+  choices.close()
   finder.reset()
   selection.reset()
   $('lookup').disabled = true
@@ -173,6 +181,7 @@ function navigate(q) {
   project()
   epoch++
   editor.close()
+  choices.close()
   queue.length = 0
   keyboard = pointer = exact = down = null
   move++
@@ -370,7 +379,10 @@ async function refresh() {
 }
 
 function ask(question) {
-  if (question) editor.close()
+  if (question) {
+    editor.close()
+    choices.close()
+  }
   // Leaving loads another page. Anything else continues on this one.
   showQuestion(question, (reply, leaving) => (leaving ? navigate(reply) : enqueue(reply)))
 }
@@ -411,6 +423,7 @@ async function perform(q, foreground, draft) {
       needFrame = 0
       idle = 0
       editor.close()
+      choices.close()
       finder.reset()
       selection.reset()
       $('lookup').disabled = !interactive
@@ -482,6 +495,7 @@ async function perform(q, foreground, draft) {
         exact = r.pointer?.x === pointer.x && r.pointer?.v === pointer.v ? r.pointer : null
       }
       editor.position()
+      choices.position()
       frameErrors = 0
       if (!scrolling) {
         project(r)
@@ -493,6 +507,7 @@ async function perform(q, foreground, draft) {
       !editor.el &&
       document.activeElement === view &&
       !queue.some(a => a.op === 'point' || a.key === 'Tab')
+    if (r.choices && canFocus) choices.open(r.choices)
     if (q.op === 'point') {
       if (draft) {
         if (
@@ -817,6 +832,10 @@ view.addEventListener('keydown', e => {
     hint.hidden = true
     selection.clear()
     enqueue({ op: 'key', key: 'Tab', shift: e.shiftKey })
+  } else if (keyboard?.list && ['Enter', ' ', 'ArrowDown', 'ArrowUp'].includes(e.key)) {
+    // Space is the key that opens a list in Firefox on Linux.
+    e.preventDefault()
+    if (!e.repeat) enqueue({ op: 'key', key: ' ', id: keyboard.id })
   } else if (keyboard && (e.key === 'Enter' || (e.key === ' ' && keyboard.space))) {
     e.preventDefault()
     if (!e.repeat) enqueue({ op: 'key', key: e.key, id: keyboard.id })
