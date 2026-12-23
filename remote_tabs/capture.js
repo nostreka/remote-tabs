@@ -66,4 +66,4 @@ const capture = async () => {
   }
 }
 this.capturing = capture().catch(() => 'capture')
-return true
+return w.remoteTabFrames(tab)

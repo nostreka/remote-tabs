@@ -204,6 +204,9 @@ function status() {
     y: scrollY,
     locked: !!locked,
     paint: utils.paintCount,
+    // Also counts what a page draws on a canvas. The one above does not.
+    drawn: utils.lastTransactionId,
+    framed: window.browsingContext.children.length > 0,
     loads: store.loads,
     photos: store.photos,
     loading: document.readyState !== 'complete',
