@@ -242,20 +242,23 @@ class Site(BaseHTTPRequestHandler):
               <input autocomplete=cc-number aria-label="Frame card">
               <div><p>Heading</p><p style="height:300px">Scroll</p></div>""")
         if self.path.startswith("/drawing"):
-            # Draws only when told to: by a message, a click, or all the time.
+            # Changes only when told to: by a message, a click, or all the time.
             return self.wfile.write(b"""<!doctype html><title>Drawing</title>
-              <style>body{margin:0} canvas,iframe{display:block;border:0;width:300px;height:200px}</style>
-              <canvas role=button tabindex=0 width=600 height=400></canvas>
+              <style>body{margin:0} canvas,iframe{display:block;border:0;width:300px;height:200px}
+              b{position:fixed;right:0;bottom:0;width:30px;height:30px}</style>
+              <canvas role=button tabindex=0 width=600 height=400></canvas><b></b>
               <script>
                 const canvas = document.querySelector('canvas'), g = canvas.getContext('2d')
                 var n = 0
                 var draw = () => {
-                  g.fillStyle = ['#c33', '#3c3', '#33c'][n++ % 3]
+                  g.fillStyle = `hsl(${n++ * 37 % 360}, 70%, 50%)`
                   g.fillRect(0, 0, 600, 400)
                 }
                 draw()
-                onmessage = () => draw()
-                var tell = () => frames[0].postMessage('draw', '*')
+                // An ordinary change, without the canvas.
+                var write = () => { document.querySelector('b').style.background = `hsl(${n++ * 37 % 360}, 70%, 50%)` }
+                onmessage = ({ data }) => window[data]()
+                var tell = what => frames[0].postMessage(what, '*')
                 canvas.onclick = () => setTimeout(draw, 400)
                 const inner = new URLSearchParams(location.search).get('frame')
                 if (inner) {
@@ -264,6 +267,20 @@ class Site(BaseHTTPRequestHandler):
                   document.body.append(frame)
                 }
                 if (location.search === '?run') setInterval(draw, 16)
+                if (location.search === '?tall' || inner) document.body.style.height = '3000px'
+                if (location.search === '?noise') {
+                  // Pictures of about 3 MB reach the limit of an endless animation.
+                  canvas.height = 1600
+                  canvas.style.height = '800px'
+                  const noise = g.createImageData(600, 1600), bytes = noise.data
+                  for (let i = 0; i < bytes.length; i += 65536) crypto.getRandomValues(bytes.subarray(i, i + 65536))
+                  for (let i = 3; i < bytes.length; i += 4) bytes[i] = 255
+                  setInterval(() => {
+                    const y = n++ * 7 % 1600
+                    g.putImageData(noise, 0, y)
+                    g.putImageData(noise, 0, y - 1600)
+                  }, 50)
+                }
               </script>""")
         self.wfile.write(b"""<!doctype html><title>Fixture</title>
           <p id="result"></p><input aria-label="Draft"><button>Increment</button>
@@ -2017,7 +2034,7 @@ class HomeTest(unittest.TestCase):
                         time.sleep(0.2 * i)
                         with home.lock:
                             select(home.browser, page.handle, page.id, focus=False)
-                            home.browser.content(f"window.wrappedJSObject.{'draw' if place == 'page' else 'tell'}()")
+                            home.browser.content(f"window.wrappedJSObject.{'draw()' if place == 'page' else 'tell(`draw`)'}")
                         start = time.monotonic()
                         reply = self.receive(waiting)
                         delays.append(time.monotonic() - start)
@@ -2043,6 +2060,97 @@ class HomeTest(unittest.TestCase):
                         shown = self.receive(ask())
                     self.assertTrue(shown.get("patches"))
                     self.assertLess(time.monotonic() - start, 0.75)
+
+    @contextmanager
+    def watching(self, url):
+        """A person's view of one page, with functions to run a script in it, to settle, and to time the next picture."""
+        self.enterContext(patch.object(gecko, "address", self.only_fixture))
+        owner = {"as": dict(role="owner", peer="desktop")}
+        with self.broker() as (home, call, agent, command):
+            tab = call("open", url=url, **{"as": agent("host", "a")})["tab"]
+            generation = call("control", tab=tab, controller="owner", **owner)["record"]["generation"]
+            page = home.pages[tab]
+            view = command(owner["as"], tab, op="attach")
+
+            def run(script):
+                with home.lock:
+                    select(home.browser, page.handle, page.id, focus=False)
+                    home.browser.content(script)
+
+            def act(op, **params):
+                reply = command(owner["as"], tab, generation, op=op, rev=view["rev"], **params)
+                self.assertNotIn("refused", reply)
+                return reply
+
+            def ask(wait):
+                q = dict(op="sync", rev=view["rev"], y=0, frame=view["frame"], chain=True, wait=wait)
+                return self.send("command", tab=tab, command=q, **owner)
+
+            def settle():
+                time.sleep(0.5)
+                while not (reply := self.receive(ask(0))).get("unchanged"):
+                    view.update(reply)
+
+            def shows(script):
+                """The seconds until a view that waits gets the change."""
+                settle()
+                waiting = ask(4000)
+                time.sleep(0.4)
+                run(script)
+                start = time.monotonic()
+                reply = self.receive(waiting)
+                self.assertTrue(reply.get("patches"), script)
+                view.update(reply)
+                return time.monotonic() - start
+
+            yield view, run, act, ask, settle, shows
+
+    def test_changes_after_navigation(self):
+        """Canvas and ordinary changes must keep showing at once after a reload, a link and Back, at the top and in a frame from another site."""
+        url = self.site("app.one.test") + "drawing?frame=" + self.site("www.two.test") + "drawing"
+        scripts = [f"window.wrappedJSObject.{s}" for s in ("draw()", "write()", "tell('draw')", "tell('write')")]
+        again = "const f = document.querySelector('iframe'); f.src = f.src"
+        with self.watching(url) as (view, run, act, _, _, shows):
+            for step in ("reload", "go", "back", "frame"):
+                if step == "frame":
+                    run(again)
+                else:
+                    view.update(act(step, **({"url": url + "?2"} if step == "go" else {})))
+                delays = {s: shows(s) for s in scripts}
+                self.assertLess(max(delays.values()), 0.5, (step, delays))
+
+    def test_strip_keeps_change(self):
+        """A strip fetched ahead must not make a view miss what changed meanwhile in a visible frame from another site."""
+        url = self.site("app.one.test") + "drawing?frame=" + self.site("www.two.test") + "drawing"
+        with self.watching(url) as (view, run, act, ask, settle, _):
+            for _ in range(3):
+                settle()
+                run("window.wrappedJSObject.tell('draw')")
+                time.sleep(0.4)
+                self.assertTrue(act("strip", y=800, frame=view["frame"])["strip"])
+                reply = self.receive(ask(0))
+                self.assertTrue(reply.get("patches"))
+                view.update(reply)
+
+    def test_endless_canvas(self):
+        """A canvas that never stops must keep showing, no slower than the stream limit asks, however many requests its viewer keeps open."""
+        for requests in (1, 2):
+            with self.subTest(requests), self.watching(self.site("app.one.test") + "drawing?noise") as (view, _, _, ask, _, _):
+                waiting = [ask(8000) for _ in range(requests)]
+                end = time.monotonic() + 8
+                last, gaps, size = time.monotonic(), [], 0
+                while time.monotonic() < end:
+                    reply = self.receive(waiting.pop(0))
+                    if reply.get("patches"):
+                        view.update(reply)
+                        size = max(size, len(self.data))
+                        gaps.append(time.monotonic() - last)
+                        last = time.monotonic()
+                    time.sleep(0.04)
+                    waiting.append(ask(8000))
+                self.assertGreater(size, 2_000_000)
+                # One picture can follow another at once. Then both have to be paid for.
+                self.assertLess(max(gaps), 2 * size / service.STREAM_BYTES + 0.7, gaps)
 
     def test_service(self):
         """One broker must drive real tabs: containers per host and thread, agent input, owner takeover with pixels and close."""

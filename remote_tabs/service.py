@@ -1561,6 +1561,8 @@ class Service(Home):
                         or self.news
                         or self.painted and self.waiting
                         or self.due()
+                        # A new request can be due before the ones this wait began with.
+                        or any(wake is None or j.look_at < wake for j in self.waiting if j.tab not in self.loading)
                     ),
                     timeout,
                 )

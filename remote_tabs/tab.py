@@ -91,6 +91,8 @@ class Tab:
         self.band = None
         self.full_at = 0.0
         self.partial = False
+        # What frames from other sites had painted in the last delivered picture.
+        self.framed = 0
 
     @property
     def row(self):
@@ -267,6 +269,7 @@ class Tab:
                 if exc.args[0] in ("changed", "capture") and not attempt:
                     continue
                 raise
+            framed = self.gecko.framed
             after = self.inspect("verify")
             if after["rev"] != rev or after["y"] != y:
                 continue
@@ -306,14 +309,14 @@ class Tab:
                 # Firefox painted the same picture again. Keep waiting.
                 quiet = ("paint", "loads", "photos", "drawn")
                 if all(self.state.get(k) == v for k, v in meta.items() if k not in quiet):
-                    self.state = meta
+                    self.state, self.framed = meta, framed
                     return dict(unchanged=True, rev=rev), b""
             on = self.frame
             self.serial += 1
             self.rev, self.frame = rev, self.serial
             self.keep(raw, patches, base)
             route_changed = self.state.get("url") != meta["url"]
-            self.state = meta
+            self.state, self.framed = meta, framed
             answer = dict(meta, frame=self.frame, patches=patches, base=source, shift=shift)
             if source == "frame":
                 answer["on"] = on
@@ -474,7 +477,7 @@ class Tab:
                     self.state[k] == s[k]
                     for k in ("paint", "loads", "drawn", "height", "locked", "y", "url", "title", "loading")
                 )
-                and not (s["framed"] and self.gecko.frames_changed())
+                and not (s["framed"] and self.gecko.frames() != self.framed)
             ):
                 return dict(unchanged=True, rev=self.rev), b""
             return self.viewport(q)

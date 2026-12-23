@@ -21,13 +21,18 @@ function hook() {
   // Milliseconds between two looks at a page that just did something, how long
   // that lasts, and between two looks at a quiet one.
   const SOON = 50, LIVELY = 2000, QUIET = 250
+  // The current window of each tab, or frame from another site, that lives
+  // here, and the last difference between its counters.
   const roots = new Map()
-  const handlers = new WeakSet()
+  const known = new WeakSet()
   const timer = Cc['@mozilla.org/timer;1'].createInstance(Ci.nsITimer)
   let pace = 0
   let lively = 0
-  const tell = win =>
+  const embedded = win => win.browsingContext.parentWindowContext?.isInProcess
+  function tell(win) {
+    while (embedded(win)) win = win.parent
     Services.cpmm.sendAsyncMessage('RemoteTabs:Painted', { context: win.browsingContext.id })
+  }
   function wait(ms) {
     pace = ms
     timer.initWithCallback(look, ms, Ci.nsITimer.TYPE_ONE_SHOT)
@@ -39,39 +44,48 @@ function hook() {
 
   // Firefox reports no paint when only a canvas changes. It still sends the
   // new picture on, in a transaction without a paint.
-  function look() {
-    let active = false
-    for (const [win, seen] of roots) {
-      if (Cu.isDeadWrapper(win) || !win.docShell) {
-        roots.delete(win)
-        continue
-      }
-      if (!win.browsingContext.isActive) continue
-      active = true
-      const { lastTransactionId, paintCount } = win.windowUtils
-      if (lastTransactionId - paintCount === seen) continue
-      roots.set(win, lastTransactionId - paintCount)
+  function check(root, { win, seen }) {
+    if (!win.docShell) return roots.delete(root), false
+    if (!win.browsingContext.isActive) return false
+    const { lastTransactionId, paintCount } = win.windowUtils
+    if (lastTransactionId - paintCount !== seen) {
+      roots.set(root, { win, seen: lastTransactionId - paintCount })
       lively = Date.now() + LIVELY
       tell(win)
+    }
+    return true
+  }
+  function look() {
+    let active = false
+    for (const [root, state] of roots) {
+      try {
+        active = check(root, state) || active
+      } catch {
+        // A document that is just going away must not end this for the others.
+      }
     }
     // Nobody looks at a hidden tab until it is shown again.
     if (active) wait(Date.now() < lively ? SOON : QUIET)
     else pace = 0
   }
-  Services.obs.addObserver(win => {
-    if (!win.docShell || win.browsingContext.parentWindowContext?.isInProcess) return
-    roots.set(win, null)
+  function appear(win) {
+    const root = win.docShell?.chromeEventHandler
+    if (!root || embedded(win)) return
+    roots.set(root, { win, seen: null })
     stir()
-    const handler = win.docShell.chromeEventHandler
-    if (!handler || handlers.has(handler)) return
-    handlers.add(handler)
-    handler.addEventListener('MozAfterPaint', () => {
-      if (win.docShell) tell(win)
+    if (known.has(root)) return
+    known.add(root)
+    // The root outlives its documents. Ask each event for the current one.
+    root.addEventListener('MozAfterPaint', ({ target }) => {
+      tell(target)
       stir()
     }, true)
+    // Back and Forward can bring a document from memory.
+    root.addEventListener('pageshow', ({ target }) => appear(target.defaultView), true)
     for (const name of ['visibilitychange', 'mousemove', 'mouseup', 'keydown', 'wheel'])
-      handler.addEventListener(name, stir, { capture: true, passive: true })
-  }, 'content-document-global-created')
+      root.addEventListener(name, stir, { capture: true, passive: true })
+  }
+  Services.obs.addObserver(appear, 'content-document-global-created')
 }
 Services.ppmm.addMessageListener('RemoteTabs:Painted', ({ data, target }) => {
   const context = BrowsingContext.get(data.context)

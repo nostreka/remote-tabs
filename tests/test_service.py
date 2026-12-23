@@ -448,6 +448,37 @@ class ServiceTest(unittest.TestCase):
         peer.call("disconnect", peer="desktop")
         self.assertEqual([peer.wait(rid)["refused"] for rid in waiting], ["revoked"] * 2)
 
+    def test_wake_for_a_later_look(self):
+        """A request whose first look is due soon must get it on time, although nothing waited when the loop fell asleep, and an idle service must stay asleep."""
+        peer = self.peer()
+        peer.hello()
+        tab = self.open(peer, self.agent(peer))
+        owner = {"role": "owner", "peer": "desktop"}
+        self.assertEqual(peer.wait(self.act(peer, owner, tab, None, dict(op="attach")))["rev"], 1)
+        wakes = []
+        wait_for = self.service.guard.wait_for
+
+        def counted(*args):
+            wakes.append(time.monotonic())
+            return wait_for(*args)
+
+        with patch.object(self.service.guard, "wait_for", counted):
+            time.sleep(0.2)
+            wakes.clear()
+            time.sleep(1.5)
+            self.assertLess(len(wakes), 3)
+            (view,) = self.service.pages[tab].viewers.values()
+            view.next = time.monotonic() + 0.3
+            self.service.calls.clear()
+            self.act(peer, owner, tab, None, dict(op="sync", rev=1, y=0, frame=1, chain=True, wait=9000))
+            time.sleep(0.2)
+            self.assertNotIn("sync", self.service.calls)
+            time.sleep(0.4)
+            self.assertIn("sync", self.service.calls)
+            wakes.clear()
+            time.sleep(2)
+            self.assertLess(len(wakes), 9)
+
     def test_views_of_one_device(self):
         """Two windows of one device on the same tab must not take each other's frames or end each other's requests."""
         peer = self.peer()
