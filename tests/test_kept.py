@@ -63,13 +63,18 @@ PARENT = """<!doctype html><style>html,body{margin:0;height:100%}iframe{border:0
 
 class Site(test_home.Site):
     pages = {}
+    moved = {}
     relay = None
     # The end of a page that has not arrived yet, and when it may.
     rest, released = b"", threading.Event()
 
     def do_GET(self):
         file = STATIC / self.path[1:]
-        if self.path in self.pages:
+        if self.path in self.moved:
+            self.send_response(302)
+            self.send_header("Location", self.moved[self.path])
+            self.end_headers()
+        elif self.path in self.pages:
             self.reply(self.pages[self.path].encode(), "text/html", self.rest)
         elif self.path != "/" and file.is_file():
             self.reply(file.read_bytes(), KINDS[file.suffix])
@@ -199,9 +204,6 @@ class KeptFields(unittest.TestCase):
             under = "return document.elementFromPoint(...arguments).id"
             self.assertEqual(self.page(under, *self.middle(found)), "original")
             self.assert_untouched()
-            self.page("document.querySelector('#original').remove()")
-            self.assert_missing(kept)  # The twin still fits the description.
-
             self.load("reload")
             self.assertEqual(self.under(self.reveal(kept)), "street")
             self.assertEqual(self.under(self.reveal(city)), "city")
@@ -225,8 +227,9 @@ class KeptFields(unittest.TestCase):
                 self.load("reload")
                 self.assert_missing(kept)
             # The second one of two is still on its way.
+            second = f"<form name=ship action='/post'>{STREET}<button>Send</button></form>"
             Site.pages["/form"] = once
-            with patch.object(Site, "rest", STREET.replace("<label", "<form name=ship action='/post'><label").encode()):
+            with patch.object(Site, "rest", second.encode()):
                 self.page("window.wrappedJSObject.old = true; location.reload()")
                 self.settle("!window.wrappedJSObject.old && !!document.querySelector('[name=street]')")
                 self.assertEqual(self.page("return document.readyState"), "loading")
@@ -239,6 +242,87 @@ class KeptFields(unittest.TestCase):
             self.assert_untouched()
             self.load("go", self.url + "form")
             self.assertEqual(self.under(self.reveal(kept)), "street")
+
+    def test_replaced_field(self):
+        """A field that the site rendered again must be found if it is the only one, never one that is hidden, doubled or in another form."""
+        with self.broker() as parts:
+            self.start(*parts, "form")
+            self.page("""
+                const form = document.querySelector('form')
+                form.scrollIntoView({ behavior: 'instant', block: 'center' })
+                form.removeAttribute('name')
+                form.removeAttribute('action')
+            """)
+            kept = self.keep("Street")["kept"]
+            self.control()
+            render = "const form = document.querySelector('form'); const old = form.innerHTML; form.innerHTML = old;"
+            self.page(render)
+            self.assertEqual(self.under(self.reveal(kept)), "street")
+            self.page(render + "form.innerHTML += old")
+            self.assert_missing(kept)
+            self.page(render + "form.querySelectorAll('label, button').forEach((el, i) => i > 2 && el.remove())")
+            self.assertEqual(self.under(self.reveal(kept)), "street")
+
+            # This one is only hidden, so the visible copy is another field.
+            self.page("""
+                const label = document.querySelector('label')
+                label.after(label.cloneNode(true))
+                label.style.display = 'none'
+            """)
+            self.assert_missing(kept)
+            self.page("""
+                const [label, copy] = document.querySelectorAll('label')
+                label.remove()
+                const form = document.querySelector('form').cloneNode()
+                form.append(copy)
+                form.insertAdjacentHTML('beforeend', '<button>Subscribe</button>')
+                document.querySelector('form').after(form)
+            """)
+            self.assertEqual(self.page("return document.querySelectorAll('[name=street]').length"), 1)
+            self.assert_missing(kept)
+
+            # Nobody can say which of two was meant, even when one is left.
+            self.load("reload")
+            self.control("executor")
+            self.page("""
+                const label = document.querySelector('label')
+                label.after(label.cloneNode(true))
+                label.scrollIntoView({ behavior: 'instant', block: 'center' })
+            """)
+            twin = self.keep("Street")["kept"]
+            self.control()
+            self.assertEqual(self.under(self.reveal(twin)), "street")
+            self.page("document.querySelector('label').remove()")
+            self.assert_missing(twin)
+            self.page("document.querySelector('label').remove()")
+            self.assert_missing(twin)
+            self.assert_untouched()
+
+    def test_open_again(self):
+        """A tab lost in a restart must bring its kept field back, but not on the site that its address leads to now."""
+        with self.broker() as parts:
+            self.start(*parts, "form")
+            self.page("document.querySelector('form').scrollIntoView({ behavior: 'instant', block: 'center' })")
+            kept = [self.keep("Street")["kept"], self.act("keep", kind="password")["kept"]]
+
+        def again():
+            reply = self.call("reopen", tab=self.tab, **{"as": self.owner})
+            self.assertNotEqual(reply["tab"], self.tab)
+            self.tab = reply["tab"]
+            self.control()
+            self.settle("document.readyState === 'complete'")
+
+        with self.broker() as (self.home, self.call, _, self.command):
+            again()
+            self.assertEqual(self.under(self.reveal(kept[0])), "street")
+            self.assert_missing(kept[1])
+            self.assert_untouched()
+        moved = {"/form": self.site("app.one.test") + "sign-in"}
+        with patch.object(Site, "moved", moved), self.broker() as (self.home, self.call, _, self.command):
+            again()
+            self.assertEqual(self.page("return document.querySelectorAll('[type=password]').length"), 1)
+            for one in kept:
+                self.assert_missing(one)
 
     def test_private_fields(self):
         """An agent must not learn whether a page has a password, code or card, and the owner must get the only one."""
@@ -325,6 +409,12 @@ class KeptFields(unittest.TestCase):
             self.settle("!!window.wrappedJSObject.again")
             check()
             self.load("reload")
+            check()
+            self.page(f"""
+                const frame = {frame}, next = frame.cloneNode()
+                next.onload = () => window.wrappedJSObject.swapped = true
+                frame.replaceWith(next)""")
+            self.settle("!!window.wrappedJSObject.swapped")
             check()
             self.page(f"const f = {frame}; f.after(f.cloneNode())")
             self.load("reload")

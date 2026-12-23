@@ -129,6 +129,12 @@ def sight(q, rev=1):
     return {"frame": 0, **known, "op": "sync", "rev": rev, "y": 0, "force": True}
 
 
+def keeps(item):
+    """Check the kept fields of a saved tab. Older files have none."""
+    for field in item.setdefault("fields", {}).values():
+        field["origin"], field["field"]
+
+
 def load_addresses(path):
     # Every tab listed here belonged to an earlier worker, so its page is gone.
     try:
@@ -140,7 +146,8 @@ def load_addresses(path):
     kept = {}
     for tab, item in entries:
         # One unusable entry must not cost the others.
-        with contextlib.suppress(ValueError, TypeError, KeyError):
+        with contextlib.suppress(ValueError, TypeError, KeyError, AttributeError):
+            keeps(item)
             if item["at"] > since and address(item["url"]):
                 kept[tab] = item
     return kept
@@ -160,8 +167,7 @@ def load_kept(path):
                 address(item["url"])
             binding(item), item["partition"], item["origin"], item["title"], item["generation"]
             item["opener"]
-            for field in item.setdefault("fields", {}).values():
-                field["origin"], field["field"]
+            keeps(item)
             if item["size"]:
                 item["size"] = Layout(tuple(item["size"]), pinned=item["pinned"])
         return str(uuid.UUID(kept["worker"])), int(kept["revision"]), kept["tabs"], kept["closed"]
@@ -460,7 +466,7 @@ class Service(Home):
         if not url or url == "about:blank":
             return
         item = {k: record[k] for k in ("peer", "environment", "thread", "partition", "private")}
-        item.update(url=url, held=record["controller"] == "owner")
+        item.update(url=url, held=record["controller"] == "owner", fields=dict(self.pages[tab].fields))
         if item.items() <= self.addresses.get(tab, {}).items():
             return
         self.addresses[tab] = dict(item, at=time.time())
@@ -937,6 +943,7 @@ class Service(Home):
             **(held if saved["held"] else {}),
         )
         self.pages[job.tab].replaces = lost
+        self.pages[job.tab].fields = dict(saved["fields"])
         return None, None
 
     def op_command(self, conn, rid, q):

@@ -915,6 +915,57 @@ class ServiceTest(unittest.TestCase):
         peer.call("control", tab=other, controller="owner", **{"as": owner})
         self.assertFalse(act(owner, other, 2, dict(op="reveal", kept=newer[0]))["found"])
 
+    def test_open_again_keeps_fields(self):
+        """Kept fields must follow an expired or lost tab to the one that opens its address again, and go with a tab that somebody closes."""
+        owner = {"role": "owner", "peer": "phone"}
+        path = self.state / "tabs"
+
+        def again(peer, tab):
+            opened = peer.call("reopen", tab=tab, **{"as": owner})["record"]
+            peer.call("control", tab=opened["tab"], controller="owner", **{"as": owner})
+            look = lambda kept: self.act(peer, owner, opened["tab"], opened["generation"] + 1, dict(op="reveal", kept=kept))
+            return opened["tab"], lambda kept: peer.wait(look(kept))["found"]
+
+        def restart():
+            self.stop(self.service)
+            self.service.shutdown()
+            self.service.server_close()
+            self.start()
+            peer = self.peer()
+            peer.hello()
+            return peer
+
+        self.stop(self.service)
+        with patch.object(service, "UNUSED_SECONDS", 0.6):
+            self.start()
+            peer = self.peer()
+            peer.hello()
+            agent = self.agent(peer)
+            expired, closed = self.open(peer, agent), self.open(peer, agent)
+            keep = lambda tab: peer.wait(self.act(peer, agent, tab, 1, dict(op="keep", id=1, rev=1, y=0)))["kept"]
+            kept, gone = keep(expired), keep(closed)
+            self.assertIn(gone, path.read_text())
+            peer.call("close", tab=closed, **{"as": owner})
+            self.assertNotIn(gone, path.read_text())
+            time.sleep(1.5)
+            self.assertEqual(peer.call("catalog")["catalog"]["tabs"], [])
+            tab, found = again(peer, expired)
+            self.assertEqual((found(kept), found(gone)), (True, False))
+            self.assertNotIn("Street", str(peer.call("catalog")))
+        peer = restart()
+        tab, found = again(peer, tab)
+        self.assertTrue(found(kept))
+
+        # An earlier worker saved no fields, and a damaged entry costs only itself.
+        self.stop(self.service)
+        saved = json.loads(path.read_text())
+        old = {k: v for k, v in saved[tab].items() if k != "fields"}
+        path.write_text(json.dumps({tab: old, "bad": dict(old, fields=[1])}))
+        peer = restart()
+        self.assertEqual(peer.call("reopen", tab="bad", **{"as": owner})["refused"], "expired")
+        _, found = again(peer, tab)
+        self.assertFalse(found(kept))
+
     def test_unused_tabs_close(self):
         """A forgotten page must not hold back updates forever, and a page still in use must survive."""
         self.stop(self.service)

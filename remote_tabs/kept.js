@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 // Remember a field an agent points at, and find it again for the person who
-// arrives later. The same document still has the node itself. After a reload
-// only a description is left, never with a value, and exactly one field may fit
-// it. Nothing here clicks, focuses, types or submits.
+// arrives later. The same document usually has the node itself. After a reload,
+// or once the site has replaced the node, only a description is left, never with
+// a value, and exactly one field may fit it. Nothing here clicks, focuses, types or submits.
 function keptField(q) {
   // An agent works in a person's own tab there, and nobody arrives later.
   if (desktop) return { refused: 'request' }
@@ -49,11 +49,20 @@ function fieldLabel(el) {
   return text.replace(/\d(?:[\s-]*\d){11,}/g, '•').trim().replace(/\s+/g, ' ').slice(0, 200).toWellFormed()
 }
 
+// Many forms have neither a name nor an address of their own. What their button
+// says tells a sign-in from a newsletter. A number in an ID is often random.
 const formOf = ({ form }) => {
   if (!form) return ''
+  const id = form.getAttribute('id') || ''
+  const button = Array.from(form.elements).find(el => el.type === 'submit')
   // An address can carry a secret after its path.
   const url = URL.parse(form.action, document.baseURI)
-  return [form.getAttribute('name') || '', url ? url.origin + url.pathname : ''].join('\n')
+  return [
+    form.getAttribute('name') || '',
+    /\d/.test(id) ? '' : id,
+    url ? url.origin + url.pathname : '',
+    button ? fieldLabel(button) : '',
+  ].join('\n')
 }
 
 // The label is read last, because it costs the most.
@@ -86,7 +95,7 @@ function keepControl(q) {
   store.kept.set(q.kept, el)
   if (!q.frame) {
     details = Object.fromEntries(Object.entries(traits).map(([key, read]) => [key, read(el)]))
-    // Two of a kind stay two of a kind, even if one is gone after a reload.
+    // Two of a kind stay two of a kind, even if one is gone later.
     let same = 0
     for (const node of elements()) if (fits(node, details) && ++same > 1) break
     if (same !== 1) details = null
@@ -120,7 +129,8 @@ function seekField(q) {
   let inner = []
   store.sought = []
   const known = store.kept.get(q.kept)
-  if (known) {
+  // Many sites render a form again and drop the old nodes. A hidden one stays.
+  if (known && (known.isConnected || !details)) {
     if (known.isConnected && shown(known)) {
       if (known.localName === 'iframe') inner = [known]
       else store.sought = [[known]]
