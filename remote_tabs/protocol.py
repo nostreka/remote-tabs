@@ -125,6 +125,7 @@ def command(d, size=(WIDTH, HEIGHT)):
         "select",
         "drag",
         "mouseDrag",
+        "scheme",
         "range",
         "find",
         "escape",
@@ -194,8 +195,19 @@ def command(d, size=(WIDTH, HEIGHT)):
                 q["ctrl"] = True
             if d.get("shift") is True:
                 q["shift"] = True
-    if op == "select":
+    if op == "select" and "options" in d:
+        options = d["options"]
+        if type(options) is not list or len(options) > 1000:
+            raise ValueError()
+        if any(type(n) is not int or not 0 < n < 2**53 for n in options):
+            raise ValueError()
+        q["options"] = options
+    elif op == "select":
         q["option"] = None if d["option"] is None else number("option", positive=True)
+    if op == "scheme":
+        if d["scheme"] not in ("dark", "light", "none"):
+            raise ValueError()
+        return dict(q, scheme=d["scheme"])
     if op == "drag" and d.get("word") is True:
         return dict(q, word=True)
     if op in ("drag", "mouseDrag", "range"):

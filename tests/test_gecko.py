@@ -97,6 +97,70 @@ class Interaction(unittest.TestCase):
         self.assertEqual(choose(second)["refused"], "moved")
         self.assertEqual(self.browser.content("return this.events"), ["input", "change"] * 2)
 
+    def test_desktop_tab(self):
+        """An agent must be able to work in a tab without keyboard focus, and nothing may take it from the person."""
+        self.browser.content("""
+            document.body.innerHTML = '<div id="note" contenteditable style="height:40px">Note</div>' +
+              '<label>Count <input type="number" id="count"></label>' +
+              '<label>Colors <select multiple id="colors"><option>Red</option><option>Green</option>' +
+              '<option>Blue</option></select></label><input autocomplete="cc-number" value="4111 1111 1111 1111">' +
+              '<div contenteditable autocomplete="cc-number">4111 1111</div>' +
+              '<div hidden><div id="host"></div></div>' +
+              '<p style="margin-top:3000px">Far <b>below</b></p><p>Card 4111111111111111</p>'
+            document.querySelector('#host').attachShadow({mode: 'open'}).textContent = 'Tucked away'
+        """)
+        self.browser.chrome("w.gURLBar.focus()")
+        self.assertFalse(self.browser.content("return document.hasFocus()"))
+        scene = self.tab.inspect("map", thread=True, desktop=True, wanted="Far below")
+        self.assertTrue(scene["found"])
+        self.assertNotIn("Far below", scene["text"])
+        # Waiting for a text must not turn into guessing what a snapshot hides.
+        for hidden in ("Missing", "Note", "4111", "1111 1111", "Tucked away"):
+            self.assertFalse(self.tab.inspect("map", thread=True, wanted=hidden)["found"], hidden)
+        self.assertEqual(len(scene["covered"]), 2)
+
+        def run(op, name, **q):
+            target = next(c for c in scene["controls"] if c["name"] == name)
+            place = {k: target[k] for k in ("id", "x", "v")}
+            return self.tab.gecko.run(op, rev=scene["rev"], y=0, **place, **{"desktop": True, **q})
+
+        self.assertNotIn("rich", run("point", "Rich text", desktop=False))
+        self.assertIn("rich", run("point", "Rich text"))
+        note = next(c for c in scene["controls"] if c.get("rich"))
+        self.tab.gecko.run("insert", rev=scene["rev"], id=note["id"], text="!", desktop=True)
+        self.assertIn("!", self.browser.content("return document.querySelector('#note').textContent"))
+
+        # A person's viewer has no editor for numbers, so only an agent gets one.
+        self.assertIsNone(run("point", "Count", desktop=False)["focus"])
+        focus = run("point", "Count", desktop=False, metadataOnly=True)["focus"]
+        edit = dict(rev=scene["rev"], id=focus["id"], value="42", start=2, end=2)
+        self.assertTrue(self.tab.gecko.run("edit", **edit, metadataOnly=True)["edited"])
+
+        colors = next(c for c in scene["controls"] if c.get("multiple"))
+        ids = [option["id"] for option in colors["options"]]
+        self.assertEqual(run("select", "Colors", options=[ids[0], ids[2]])["selected"], ["Red", "Blue"])
+        self.assertEqual(run("select", "Colors", options=[])["selected"], [])
+        self.assertEqual(run("select", "Colors", option=ids[0])["refused"], "moved")
+        self.assertEqual(self.browser.chrome("return w.document.activeElement.id"), "urlbar-input")
+
+        # A crowded page has more controls and frames than an agent gets. Its picture still hides the card.
+        self.browser.content("""
+            document.body.innerHTML = '<style>a,iframe{float:left;width:9px;height:9px;border:0}</style>' +
+              '<a href="#">.</a>'.repeat(1600) + '<iframe></iframe>'.repeat(14) +
+              '<input autocomplete="cc-number" value="4111 1111 1111 1111">'
+        """)
+        scene = self.tab.inspect("map", thread=True, desktop=True)
+        self.assertEqual(len(scene["covered"]), 3)
+
+    def test_color_scheme(self):
+        """An agent checks both looks of a page, and the page notices the change without a reload."""
+        dark = "return matchMedia('(prefers-color-scheme: dark)').matches"
+        for scheme, expected in (("dark", True), ("light", False), ("none", False)):
+            self.assertNotIn("refused", self.send("scheme", scheme=scheme, metadataOnly=True))
+            self.assertEqual(self.browser.content(dark), expected)
+        with self.assertRaises(ValueError):
+            self.send("scheme", scheme="sepia")
+
     def test_unnamed_controls(self):
         """Usable controls without a label must appear for agents without leaking typed values or adding container noise."""
         self.browser.content("""

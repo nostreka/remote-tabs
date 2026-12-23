@@ -162,7 +162,7 @@ function map(q) {
     state.frames = []
     store.thread = !!q.thread
     // Resolve a remounted search field before assigning any hit points.
-    if (store.editing && (!q.clip || document.hasFocus())) {
+    if (store.editing && (!q.clip || focused())) {
       const prev = store.editing.id
       const f = field(false)
       if (f && f.id === prev) state.field = { id: f.id, box: f.box, font: f.font, pad: f.pad }
@@ -395,6 +395,21 @@ function map(q) {
     }
     if (el !== target) emit(el, target, panel)
   }
+  // A picture of the page would show them, unlike the text. The limits above don't apply here.
+  if (desktop) {
+    const frames = new Set(store.frames?.values())
+    const filled = el => (el.isContentEditable ? el.textContent.trim() : el.value)
+    state.covered = Array.from(nodes)
+      .filter(el =>
+        el.localName === 'iframe'
+          ? !frames.has(el) && exposed(el)
+          : el.nodeType === 1 &&
+            el.matches('input,textarea,select,[contenteditable]') &&
+            protectedField(el) &&
+            filled(el),
+      )
+      .map(el => rect(el.getBoundingClientRect()))
+  }
   boxes.push(...fallback)
   state.editors = [...editors]
   if (inputs.size) state.login = signInFields([...inputs])
@@ -407,8 +422,11 @@ function map(q) {
     state.controls = [...primary, ...extra].sort((a, b) => a.v - b.v || a.x - b.x)
     state.text = viewportText(nodes, q.clip)
     state.optionsLeft = optionBudget.remaining
+    // The text a waiting agent looks for may lie outside the view.
+    if (q.wanted) state.found = pageHas(q.wanted)
     state.clickModifiers = true
     state.canvasInput = true
+    state.colorScheme = true
   }
   // Only the frame currently under the pointer contributes a fresh hit.
   if (screen && q.pointer && (q.clip || q.pointer.rev === state.rev)) {
@@ -454,7 +472,7 @@ function map(q) {
     if (late) store.loads++
     if (store.strips.size > 20) store.strips.delete(store.strips.keys().next().value)
   }
-  if (origin === 0 && (!screen || q.previous !== state.rev || state.stale.includes(0))) {
+  if (!desktop && origin === 0 && (!screen || q.previous !== state.rev || state.stale.includes(0))) {
     state.under = state.locked ? [] : underlay(store.fixed || [])
   }
   return { ...state, boxes, panels: screen ? panels : [], scrolls: screen ? scrolls : [] }

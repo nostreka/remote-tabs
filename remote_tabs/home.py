@@ -129,16 +129,19 @@ class Page:
             self.tab.rev = rev
         self.used = 0
 
-    def inspect(self, snapshot):
+    def inspect(self, snapshot, wanted=None):
         tab = self.tab
-        state = tab.inspect("map", previous=tab.rev, thread=True)
+        search = {"wanted": wanted[:1000]} if isinstance(wanted, str) and wanted else {}
+        state = tab.inspect("map", previous=tab.rev, thread=True, **search)
         if state["rev"] != tab.rev:
             tab.clear()
             tab.rev = state["rev"]
         info = {
             k: state[k]
-            for k in ("rev", "url", "title", "height", "y", "loading", "controls", "text", "clickModifiers", "canvasInput")
+            for k in ("rev", "url", "title", "height", "y", "loading", "controls", "text", "clickModifiers", "canvasInput", "colorScheme")
         }
+        if search:
+            info["found"] = state["found"]
         if not snapshot:
             return info, b""
         raw = tab.gecko.image(tab.rev)
@@ -400,7 +403,7 @@ class Home(socketserver.ThreadingUnixStreamServer):
         self.encoder.jxl = page.jxl
         try:
             if op in ("inspect", "snapshot"):
-                reply = page.inspect(op == "snapshot")
+                reply = page.inspect(op == "snapshot", q.get("wanted"))
             else:
                 reply = page.tab.request(q) if wait else page.tab.begin(q)
             reply = self.settled(page, reply, private_input)
