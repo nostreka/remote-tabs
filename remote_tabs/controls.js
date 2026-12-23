@@ -697,6 +697,46 @@ async function drop(q) {
   return { dropped: files.length }
 }
 
+async function mouseDrag(q) {
+  let { x, v } = q
+  if (q.endId && hit(q.endX, q.endY).id !== q.endId) return { refused: 'moved' }
+  if (x === q.endX && v === q.endY) return { refused: 'distance' }
+  store.pointer = null
+  let pressed = true
+  const release = () => {
+    if (!pressed) return
+    pressed = false
+    mouse('mouseup', x, v, 0, 0)
+  }
+  // Cancel the native session before it takes over the pointer in headless Firefox.
+  let native = false
+  const cancel = event => {
+    if (event.defaultPrevented) return
+    native = true
+    event.preventDefault()
+  }
+  const options = { capture: true, mozSystemGroup: true }
+  window.addEventListener('dragstart', cancel, options)
+  window.addEventListener('pagehide', release, options)
+  try {
+    // Firefox generates a click on release unless the press also has count zero.
+    mouse('mousedown', x, v, 1, 0)
+    for (let i = 1; i <= 10; i++) {
+      await settled()
+      if (!pressed || q.rev !== revision()) return { refused: 'changed' }
+      x = q.x + (q.endX - q.x) * i / 10
+      v = q.v + (q.endY - q.v) * i / 10
+      mouse('mousemove', x, v, 1)
+      if (native) return { refused: 'htmlDrag' }
+    }
+    return {}
+  } finally {
+    window.removeEventListener('dragstart', cancel, options)
+    window.removeEventListener('pagehide', release, options)
+    release()
+  }
+}
+
 async function interact(q) {
   if (q.rev !== revision()) return { refused: 'changed' }
   if (q.embedded && ['edit', 'paste', 'insert', 'key'].includes(q.op) && !document.hasFocus())
@@ -770,7 +810,8 @@ async function interact(q) {
   const current = hit(x, v)
   if (current.blocked) return { refused: current.card ? 'privateCard' : 'protected' }
   if (q.embedded && !exposed(at(x, v))) return { refused: 'moved' }
-  if (q.op === 'point' && (!q.id || current.id !== q.id)) return { refused: 'moved' }
+  if (!q.id || current.id !== q.id) return { refused: 'moved' }
+  if (q.op === 'mouseDrag') return mouseDrag(q)
   if (q.button === 'middle') {
     // Firefox opens a link in a background tab. A page can handle it itself.
     mouse('mousedown', x, v, 4, 1, 1)
@@ -778,10 +819,18 @@ async function interact(q) {
     return {}
   }
   const modifiers = (q.ctrl ? utils.MODIFIER_CONTROL : 0) | (q.shift ? utils.MODIFIER_SHIFT : 0)
+  let moved = false
   const list = opened(q, () => {
-    mouse('mousedown', x, v, 1, 1, 0, modifiers)
-    mouse('mouseup', x, v, 0, 1, 0, modifiers)
+    for (let count = 1; count <= (q.clickCount || 1); count++) {
+      if (count > 1 && (hit(x, v).id !== q.id || Math.abs(scrollY - q.y) > 0.25)) {
+        moved = true
+        return
+      }
+      mouse('mousedown', x, v, 1, count, 0, modifiers)
+      mouse('mouseup', x, v, 0, count, 0, modifiers)
+    }
   })
+  if (moved) return { refused: 'moved' }
   if (list) return { choices: list }
   return { focus: field(true), tabstop: tabstop(), rich: richState() }
 }

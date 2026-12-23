@@ -408,6 +408,7 @@ function map(q) {
     state.text = viewportText(nodes, q.clip)
     state.optionsLeft = optionBudget.remaining
     state.clickModifiers = true
+    state.canvasInput = true
   }
   // Only the frame currently under the pointer contributes a fresh hit.
   if (screen && q.pointer && (q.clip || q.pointer.rev === state.rev)) {

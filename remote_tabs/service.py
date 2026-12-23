@@ -669,6 +669,7 @@ class Service(Home):
             lastId=self.last_id,
             uploads=True,
             clickModifiers=True,
+            canvasInput=True,
             signIn=True,
             views=True,
             browser={"version": self.browser.version, "platform": self.browser.platform},
