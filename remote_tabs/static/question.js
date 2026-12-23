@@ -56,3 +56,20 @@ card.onkeydown = e => {
   else return
   e.preventDefault()
 }
+
+// The page wanted to open a window by itself. It stays closed unless the
+// person asks for it. Hiding the note lasts until the page tries again.
+const note = $('blocked')
+let refused = 0
+export function showBlocked(count = 0, allow) {
+  if (count === refused) return
+  note.hidden = !interactive || count <= refused
+  refused = count
+  $('allow').onclick = () => {
+    note.hidden = true
+    allow()
+  }
+}
+$('ignore').onclick = () => {
+  note.hidden = true
+}

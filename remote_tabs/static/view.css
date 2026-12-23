@@ -472,7 +472,8 @@ svg {
   background: var(--surface);
   font-size: 14px;
 }
-#upload {
+#upload,
+#blocked {
   position: absolute;
   z-index: 5;
   bottom: 12px;
@@ -492,7 +493,8 @@ svg {
   background: var(--surface);
   font-size: 14px;
 }
-#uploading {
+#uploading,
+#blocked p {
   grid-column: 1 / -1;
   margin: 0;
 }
@@ -507,17 +509,20 @@ svg {
   font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
-#forget {
+#forget,
+#ignore {
   grid-column: 2;
   min-height: 36px;
 }
-#choose {
+#choose,
+#allow {
   grid-column: 3;
   min-height: 36px;
   background: #15584c;
   color: #fff;
 }
-#choose:hover:not(:disabled) {
+#choose:hover:not(:disabled),
+#allow:hover:not(:disabled) {
   background: #0c4138;
 }
 #question p {

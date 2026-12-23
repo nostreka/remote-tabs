@@ -4,7 +4,7 @@ import { picker } from './point.js'
 import { Choices } from './choices.js'
 import { Editor } from './editor.js'
 import { Finder, PageSelection, paintSelection, previewSelection } from './text.js'
-import { showQuestion } from './question.js'
+import { showBlocked, showQuestion } from './question.js'
 import { pageKey } from './rich.js'
 import { acceptFiles, pageChanged, showPicker } from './uploads.js'
 import { embedded, exchange, fastLink, interactive, signIn, simulatedRTT, updates } from './transport.js'
@@ -76,6 +76,7 @@ let lastWheel = null,
   clearNotice
 // A host that reports changes itself needs no polling.
 let push = false,
+  windows = false,
   listening = 0,
   hovered = null
 
@@ -496,6 +497,7 @@ async function perform(q, foreground, draft) {
     if (q.op !== 'strip') {
       ask(r.dialog)
       showPicker(r.picker)
+      showBlocked(r.blocked, () => enqueue({ op: 'popups' }))
       if (signIn) tellSignIn(r)
     }
     if (r.empty || r.unsized) asked = undefined
@@ -533,6 +535,7 @@ async function perform(q, foreground, draft) {
       queue.length = 0
       loading = scrolling = false
       push = r.push === true
+      windows = r.windows === true
       needFrame = 0
       idle = 0
       editor.close()
@@ -858,7 +861,21 @@ view.addEventListener('pointerleave', () => {
       .catch(() => {})
   }
 })
+// A middle click, or a click with the shortcut key of this computer, opens a
+// link in another tab. An older worker cannot do that and would follow the link
+// in this one.
+const mac = /Mac/.test(navigator.platform)
+const elsewhere = e => e.button === 1 || (e.button === 0 && (mac ? e.metaKey : e.ctrlKey))
 view.addEventListener('pointerdown', e => {
+  if (elsewhere(e) && canPoint() && e.pointerType !== 'touch' && e.target !== editor.el) {
+    activity()
+    e.preventDefault()
+    track(e)
+    const id = aim()?.id || exact?.id
+    if (!windows) report('Ta przeglądarka nie otwiera jeszcze linków w nowych kartach.', true)
+    else if (id) enqueue({ op: 'point', button: 'middle', x: pointer.x, v: pointer.v, y: surface.y, id })
+    return
+  }
   if (e.button !== 0 || !canPoint() || e.target === editor.el || e.pointerType === 'touch') return
   activity()
   e.preventDefault()

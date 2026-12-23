@@ -78,6 +78,8 @@ def command(d, size=(WIDTH, HEIGHT)):
     if type(d) is not dict:
         raise ValueError()
     op = d["op"]
+    if op == "popups":
+        return dict(op=op)
     if op == "passkey":
         # The request names one document. A newer page never gets this answer.
         q = dict(op=op, id=number("id", positive=True))
@@ -176,6 +178,8 @@ def command(d, size=(WIDTH, HEIGHT)):
         op == "hover" and "id" in d
     ):
         q.update(id=number("id", positive=True))
+    if op == "point" and d.get("button") == "middle":
+        q["button"] = "middle"
     if op == "select":
         q["option"] = None if d["option"] is None else number("option", positive=True)
     if op == "drag" and d.get("word") is True:

@@ -507,14 +507,14 @@ async function key(q) {
   return { focus: field(true), tabstop: tabstop(), rich: richState() }
 }
 
-function mouse(type, x, y, buttons = 0, count = 1) {
+function mouse(type, x, y, buttons = 0, count = 1, button = 0) {
   window.synthesizeMouseEvent(
     type,
     x,
     y,
     {
       identifier: utils.DEFAULT_MOUSE_POINTER_ID,
-      button: 0,
+      button,
       buttons,
       clickCount: count,
       inputSource: window.MouseEvent.MOZ_SOURCE_MOUSE,
@@ -760,6 +760,12 @@ async function interact(q) {
   if (current.blocked) return { refused: current.card ? 'privateCard' : 'protected' }
   if (q.embedded && !exposed(at(x, v))) return { refused: 'moved' }
   if (q.op === 'point' && (!q.id || current.id !== q.id)) return { refused: 'moved' }
+  if (q.button === 'middle') {
+    // Firefox opens a link in a background tab. A page can handle it itself.
+    mouse('mousedown', x, v, 4, 1, 1)
+    mouse('mouseup', x, v, 0, 1, 1)
+    return {}
+  }
   const list = opened(q, () => {
     mouse('mousedown', x, v, 1)
     mouse('mouseup', x, v)

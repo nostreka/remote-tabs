@@ -984,6 +984,88 @@ class HomeTest(unittest.TestCase):
             viewer.content("document.execCommand('insertText', false, 'Travel')")
             wait("document.querySelector('#projection p').textContent.includes('Travel')")
 
+    def test_page_windows(self):
+        """A window a page opens must join its thread and holder, keep its opener, and leave the list when it closes itself."""
+        with self.broker() as (home, call, agent, command):
+            who = agent("host", "a")
+            tab = call("open", url=self.url, **{"as": who})["tab"]
+            owner = {"role": "owner", "peer": "desktop"}
+            call("control", tab=tab, controller="owner", private=True, **{"as": owner})
+            first = home.pages[tab]
+
+            def page(code, on=first):
+                with home.lock:
+                    select(home.browser, on.handle, on.id)
+                    return home.browser.content("return window.wrappedJSObject.eval(arguments[0])", code)
+
+            def tabs():
+                return {r["tab"]: r for r in call("catalog")["catalog"]["tabs"]}
+
+            def press(name, **q):
+                scene = command(owner, tab, op="inspect")
+                target = next(x for x in scene["controls"] if x["name"] == name)
+                q.update({k: target[k] for k in ("x", "v", "id")})
+                return command(owner, tab, 2, op="point", rev=scene["rev"], y=scene["y"], frame=0, metadataOnly=True, **q)
+
+            page("""document.body.innerHTML = '<a href="/frame" target="_blank">New tab</a> <a href="/frame">Same tab</a> <button>Sign in</button>'
+                document.querySelector('button').onclick = () => window.open('/frame', 'login', 'width=400,height=300')
+                onmessage = e => { document.title = e.data }; 0""")
+            def appears(reply, known):
+                # Firefox can open it a moment after the click. A later reply says so then.
+                until = time.monotonic() + 5
+                while not (new := tabs().keys() - known) and time.monotonic() < until:
+                    time.sleep(0.05)
+                self.assertTrue(reply.get("opened") or command(owner, tab, op="inspect")["opened"])
+                (one,) = new
+                return one
+
+            popup = appears(press("Sign in"), {tab})
+            record = tabs()[popup]
+            shared = ("thread", "partition", "controller", "owner", "private")
+            self.assertEqual([record[k] for k in shared], [tabs()[tab][k] for k in shared])
+            self.assertEqual((record["opener"], record["front"]), (tab, True))
+            self.assertEqual(command(who, popup, op="inspect")["refused"], "private")
+            deadline = time.monotonic() + 10
+            while tabs()[popup]["state"] == "opening" and time.monotonic() < deadline:
+                time.sleep(0.05)
+            view = command(owner, popup, op="attach")
+            self.assertEqual((view["url"], view["reset"]), (self.url + "frame", True))
+            page("opener.postMessage('signed in', '*'); setTimeout(close, 300); 0", home.pages[popup])
+            while popup in tabs() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual([t["tab"] for t in call("catalog")["catalog"]["closed"]], [popup])
+            self.assertEqual(command(owner, popup, op="attach")["refused"], "expired")
+            self.assertEqual(command(owner, tab, op="inspect")["title"], "signed in")
+
+            behind = appears(press("Same tab", button="middle"), {tab})
+            self.assertFalse(tabs()[behind]["front"])
+            deadline = time.monotonic() + 10
+            # A click allows windows for some seconds. Here it must be over.
+            with home.lock:
+                home.browser.window("Services.prefs.setIntPref('dom.user_activation.transient.timeout', 200)")
+            page("setTimeout(() => window.open('/frame'), 1500); 0")
+            while not (blocked := command(owner, tab, op="attach").get("blocked")) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual((blocked, len(tabs())), (1, 2))
+            allowed = appears(command(owner, tab, 2, op="popups"), {tab, behind})
+
+            # The page opens two windows, one from the other, and is handed back at once.
+            known = {tab, behind, allowed}
+            with home.lock:
+                home.browser.window("Services.prefs.setBoolPref('dom.disable_open_during_load', false)")
+                select(home.browser, first.handle, first.id)
+                home.browser.content(
+                    "window.wrappedJSObject.eval('window.open(`about:blank`).eval(`window.open(\"about:blank\")`)')"
+                )
+                back = self.send("control", tab=tab, controller="executor", generation=2, **{"as": owner})
+                time.sleep(0.2)
+            self.assertFalse(self.receive(back)["record"]["private"])
+            while len(new := tabs().keys() - known) < 2 and time.monotonic() < deadline + 10:
+                time.sleep(0.05)
+            self.assertEqual([tabs()[t]["private"] for t in new], [True, True])
+            with home.guard:
+                self.assertNotIn("about:blank", [item["url"] for item in home.addresses.values()])
+
     def test_sign_in_fields(self):
         """Only the private holder may read and fill the sign-in fields, and the page must get real input and one submission."""
         with self.broker() as (home, call, agent, command):

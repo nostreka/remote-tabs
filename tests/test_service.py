@@ -28,6 +28,7 @@ class Browser:
 
     def __init__(self, scratch):
         self.shared = SimpleNamespace(used=False)
+        self.news = Path(scratch) / "news"
         self.changes, self.paint = os.pipe()
         self.paints = {}
         self.target = 0
@@ -49,6 +50,9 @@ class Browser:
 
     def passkey(self):
         return None
+
+    def blocked(self):
+        return 0
 
     def switch(self, name):
         pass

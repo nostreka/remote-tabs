@@ -19,6 +19,10 @@ EventDispatcher.on("page-load", (_, e) => {
   }
 })
 
+w.gBrowser.tabContainer.addEventListener("TabClose", ({ target }) => {
+  for (const [id, load] of loads) if (load.browser === target.linkedBrowser) loads.delete(id)
+})
+
 w.remoteTabLoads = {
   start() {
     const browser = w.gBrowser.selectedBrowser
