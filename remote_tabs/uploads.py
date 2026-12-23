@@ -149,9 +149,9 @@ class Uploads:
         if transfer := self.open.pop(tab, None):
             discard(transfer.folder)
 
-    def clear(self, peer=None):
+    def clear(self, gone=lambda who: True):
         for tab, transfer in list(self.open.items()):
-            if peer in (None, transfer.who["peer"]):
+            if gone(transfer.who):
                 self.drop(tab)
 
     def close(self):
