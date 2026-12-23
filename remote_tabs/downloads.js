@@ -49,5 +49,9 @@ Downloads.getList(Downloads.ALL).then(async list => {
       }]
     })
   }
+  // Files still on their way, or ready for remoteTabDownloads to list.
+  w.remoteTabTransfers = (browser, since) => (tabs.get(browser.permanentKey) || [])
+    .filter(({ download: d }) => !d.stopped || d.succeeded && d.target.exists && d.startTime.getTime() > since)
+    .map(({ id }) => id)
   done(true)
 }).catch(() => done(false))

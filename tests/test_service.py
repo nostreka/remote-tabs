@@ -24,6 +24,7 @@ KEY = dict(op="key", key="Enter", rev=1, id=1, frame=0)
 
 class Browser:
     version, platform = "test", "test"
+    layouts = {}
     layout = Layout()
 
     def __init__(self, scratch):
@@ -88,6 +89,7 @@ class Scripted(Service):
         self.containers = []
         self.hold = {}
         self.slow = None
+        self.address = "https://example.org/moved"
         self.fail = {}
         self.running = threading.Event()
         self.terminated = threading.Event()
@@ -135,6 +137,10 @@ class Scripted(Service):
         if error := self.fail.pop(page.handle, None):
             raise error
         return {"rev": 1, "draft": False}
+
+    def leave(self, page):
+        self.calls.append("leave")
+        return self.address
 
     def terminate(self):
         self.terminated.set()
@@ -625,6 +631,75 @@ class ServiceTest(unittest.TestCase):
         self.assertFalse(self.service.terminated.is_set())
         self.assertEqual(self.maintain("shutdown")["liveTabs"], 2)
         self.assertTrue(self.service.terminated.wait(5))
+
+    def test_update_keeps_unused_tabs(self):
+        """An update must wait for a tab in use, and must return unused tabs under the same IDs even if its first start fails."""
+        self.enterContext(patch.object(service, "QUIET_SECONDS", 0.3))
+        peer = self.peer()
+        hello = peer.hello()
+        owner = {"role": "owner", "peer": "phone"}
+        agent = self.agent(peer)
+        tab = self.open(peer, agent)
+        blank = peer.call("open", **{"as": agent})["tab"]
+        finish = dict(peer="host", environment="env", thread="t1", run=None)
+        hold = lambda: self.maintain("drain", unused=True)["draining"]
+        self.assertFalse(hold())
+        time.sleep(0.4)
+        self.assertFalse(hold())  # The run is still active.
+        peer.call("run", **finish)
+        peer.call("control", tab=tab, controller="owner", **{"as": owner})
+        self.assertFalse(hold())
+        peer.call("control", tab=tab, controller="executor", **{"as": owner})
+        peer.wait(self.act(peer, self.agent(peer), tab, 3, KEY))
+        peer.call("run", **finish)
+        time.sleep(0.4)
+        self.assertFalse(hold())  # It holds edits.
+        with self.service.guard:
+            self.service.pages[tab].draft = self.service.records[tab]["edited"] = False
+        self.assertNotIn("leave", self.service.calls)
+        self.service.address, address = None, self.service.address
+        self.assertFalse(hold())  # Firefox objects.
+        self.service.address = address
+        self.assertTrue(self.maintain("status")["unused"])
+        self.assertFalse(self.maintain("drain")["draining"])
+        self.assertTrue(hold())
+        agent = self.agent(peer)
+        self.assertEqual(peer.wait(self.act(peer, agent, tab, 3))["refused"], "updating")
+        self.assertFalse(self.maintain("status")["unused"])  # The host sees it and gives up.
+        self.assertFalse(self.maintain("release")["draining"])
+        self.assertEqual(peer.wait(self.act(peer, agent, tab, 3))["outcome"], "done")
+        peer.call("run", **finish)
+        time.sleep(0.4)
+        gone = dict(tab="gone", peer="host", environment="env", thread="t1")
+        with self.service.guard:
+            self.service.records[blank]["opener"] = tab
+            self.service.closed.append(gone)
+        self.assertTrue(hold())
+
+        for _ in range(2):  # The first new runtime fails its trial.
+            self.stop(self.service)
+            self.service.shutdown()
+            self.service.server_close()
+            self.start()
+            status = self.maintain("drain", unused=True)
+            self.assertEqual((status["liveTabs"], status["draining"]), (2, True))
+            peer = self.peer()
+            again = peer.hello()
+            self.assertEqual(again["worker"], hello["worker"])
+            tabs = {t["tab"]: t for t in again["catalog"]["tabs"]}
+            self.assertEqual((tabs[tab]["title"], tabs[tab]["thread"]), ("Fixture", "t1"))
+            self.assertEqual((tabs[blank]["opener"], again["catalog"]["closed"]), (tab, [gone]))
+            self.assertEqual(self.service.calls, [])
+        agent = self.agent(peer)
+        self.maintain("release")
+        self.assertFalse((self.state / "kept").exists())
+        generation = tabs[tab]["generation"]
+        self.assertGreater(generation, 3)
+        self.assertEqual(peer.wait(self.act(peer, agent, tab, 3))["refused"], "controller")
+        self.assertEqual(peer.wait(self.act(peer, agent, tab, generation))["outcome"], "done")
+        self.assertEqual(self.service.calls, ["go", "point"])
+        self.assertEqual(self.service.containers, [("host", "env", "t1")])
+        self.assertEqual(peer.wait(self.act(peer, agent, blank, tabs[blank]["generation"]))["refused"], "empty")
 
     def test_unused_tabs_close(self):
         """A forgotten page must not hold back updates forever, and a page still in use must survive."""
