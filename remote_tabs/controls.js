@@ -69,6 +69,8 @@ function hasEdits() {
 // Scoped to a single worker dispatch. The same document can be handed back
 // while the editor is still focused, or viewed from a different device.
 let privateInput = false
+// Whether somebody can answer a file picker here.
+let uploads = false
 const loginFields = new WeakMap()
 function identity(el) {
   if (!el) return 0
@@ -113,11 +115,12 @@ function loginKind(el) {
   if (kind) loginFields.set(el, kind)
   return kind
 }
+const fileInput = el => el?.localName === 'input' && el.type === 'file'
 function protectedField(element) {
   const el = control(element)
   if (!el) return false
   const hint = el.getAttribute('autocomplete') || ''
-  if (el.matches('input[type="file" i],iframe,embed,object')) return true
+  if (el.matches('iframe,embed,object') || (fileInput(el) && !uploads)) return true
   if (/cc-/i.test(hint)) return !privateInput || !cardField(el)
   if (el.localName !== 'input') return /password|one-time-code|webauthn/i.test(hint)
   return !privateInput && (loginKind(el) || /webauthn/i.test(hint))
@@ -627,11 +630,66 @@ function selectOption(q) {
   return { selected: selected ? [selected.value] : [] }
 }
 
+// Files dropped by a person. Without paths this only asks whether the page
+// takes files there, before any of them travels. The page may scroll in the
+// meantime, so remember the element rather than the point.
+async function drop(q) {
+  let el = store.drop?.id === q.drop ? store.drop.el : null
+  if (!el) {
+    if (Math.abs(scrollY - q.y) > 0.25) return { refused: 'moved' }
+    el = at(q.x, q.v)
+  }
+  if (!el?.isConnected || protectedField(el)) return { refused: 'moved' }
+  const files = await Promise.all((q.paths || []).map(path => window.File.createFromFileName(path)))
+  const input = control(action(el))
+  if (fileInput(input)) {
+    if (input.matches(':disabled') || input.webkitdirectory) return { refused: 'drop' }
+    if (q.count > 1 && !input.multiple) return { refused: 'multiple' }
+    if (files.length) {
+      input.mozSetFileArray(files)
+      input.dispatchEvent(new window.Event('input', { bubbles: true, composed: true }))
+      input.dispatchEvent(new window.Event('change', { bubbles: true }))
+    }
+  } else {
+    // Only files added with the page's own rights are readable by the page.
+    const page = new Cu.Sandbox(window, { sandboxPrototype: window })
+    const content = files.length ? files : [new window.File([], 'file')]
+    page.files = Cu.cloneInto(content, page, { wrapReflectors: true })
+    const dataTransfer = Cu.evalInSandbox(
+      'const data = new DataTransfer(); for (const file of files) data.items.add(file); data', page)
+    const box = el.getBoundingClientRect()
+    const inside = files.length ? [box.x + box.width / 2, box.y + box.height / 2] : [q.x, q.v]
+    const [clientX, clientY] = inside
+    // Firefox itself would open a file that the page ignores. Only the page's
+    // own answer counts, and nothing is ever loaded in its place.
+    const ignore = event => event.preventDefault()
+    const send = type => {
+      const event = new window.DragEvent(type, {
+        bubbles: true, composed: true, cancelable: true, clientX, clientY, dataTransfer, view: window,
+      })
+      window.addEventListener(type, ignore, { mozSystemGroup: true, once: true })
+      el.dispatchEvent(event)
+      window.removeEventListener(type, ignore, { mozSystemGroup: true })
+      return event.defaultPreventedByContent
+    }
+    send('dragenter')
+    const taken = send('dragover')
+    if (taken && files.length) {
+      send('drop')
+      markEdited(el)
+    } else send('dragleave')
+    if (!taken) return { refused: 'drop' }
+  }
+  store.drop = files.length ? null : { id: q.drop, el }
+  return { dropped: files.length }
+}
+
 async function interact(q) {
   if (q.rev !== revision()) return { refused: 'changed' }
   if (q.embedded && ['edit', 'paste', 'insert', 'key'].includes(q.op) && !document.hasFocus())
     return { refused: 'focus' }
   if (q.op === 'find') return find(q.text)
+  if (q.op === 'drop') return drop(q)
   if (q.op === 'escape') {
     window.getSelection()?.removeAllRanges()
     return { cleared: dispatchKey('Escape') }
@@ -706,6 +764,7 @@ async function interact(q) {
 function run(q) {
   if (q.clip && (q.rev !== revision() || q.context !== window.browsingContext.id)) return null
   privateInput = q.privateInput === true
+  uploads = q.uploads === true
   // A new document can be observed before its parser creates the root.
   root = document.scrollingElement || document.documentElement
   if (!root || (!document.body && document.readyState === 'loading')) return null

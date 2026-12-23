@@ -28,6 +28,7 @@ from .home import IDLE_SECONDS, SCOPES, Client, Home, Page, locale, open_tab
 from .home import select as select_tab
 from .protocol import address, command, packet
 from .tab import Tab
+from .uploads import Uploads
 
 PROTOCOL = 1
 MAX_QUEUE = 32
@@ -123,8 +124,8 @@ class View(Page):
 
     def __init__(self, scope):
         super().__init__(scope)
-        # The question this viewer knows the page asks.
-        self.question = None
+        # What this viewer knows the page asks for: an answer, or files.
+        self.asked = {}
         self.eager()
 
     def eager(self):
@@ -290,6 +291,7 @@ class Service(Home):
         # history beside this file. They never enter the catalog.
         self.address_file = state / "tabs"
         self.addresses = load_addresses(self.address_file)
+        self.uploads = Uploads(state)
         super().__init__(state, browser, Broker)
         threading.Thread(target=self.listen, daemon=True).start()
         threading.Thread(target=self.gecko_loop, daemon=True).start()
@@ -318,6 +320,7 @@ class Service(Home):
     def forget(self, tab):
         if self.records.pop(tab, None):
             self.pages.pop(tab, None)
+            self.uploads.forget(tab)
             self.revision += 1
 
     def catalog(self):
@@ -444,6 +447,10 @@ class Service(Home):
             if reason := self.check(job):
                 self.waiting.remove(job)
                 self.refuse(job, reason)
+        # A takeover, a finished run or a lost peer also ends its transfer.
+        for tab, transfer in list(self.uploads.open.items()):
+            if self.deny(transfer.who, tab, True, transfer.generation):
+                self.uploads.drop(tab)
         self.guard.notify_all()
 
     def release(self, tab, peer):
@@ -458,8 +465,8 @@ class Service(Home):
                 newTabScope=self.scope,
                 ms=round((time.monotonic() - job.created) * 1000, 1),
             )
-            if view and view.question:
-                reply["dialog"] = view.question
+            if view:
+                reply.update(view.asked)
             job.conn.send(self.finish(job, reply))
 
     def watching(self, tab, peer):
@@ -492,6 +499,7 @@ class Service(Home):
                 raise ConnectionError("stopping")
             previous, self.broker = self.broker, conn
             self.runs.clear()
+            self.uploads.clear()
             self.purge()
             self.urgent.append(Job(conn, rid, "reply", reply=self.hello))
         if previous:
@@ -502,6 +510,7 @@ class Service(Home):
             protocol=PROTOCOL,
             worker=self.worker,
             lastId=self.last_id,
+            uploads=True,
             browser={"version": self.browser.version, "platform": self.browser.platform},
             settings=self.settings(),
             admission="held" if self.draining else "open",
@@ -513,6 +522,7 @@ class Service(Home):
             if self.broker is conn:
                 self.broker = None
                 self.runs.clear()
+                self.uploads.clear()
                 self.purge()
         conn.close()
 
@@ -591,6 +601,7 @@ class Service(Home):
         for job in [*self.jobs, *self.waiting]:
             if job.who and job.who["peer"] == peer:
                 job.cancelled = "revoked"
+        self.uploads.clear(peer)
         self.settle(entry, "done")
         return None, Job(conn, rid, "reply", entry=entry, reply={})
 
@@ -697,12 +708,20 @@ class Service(Home):
             name(inner["download"], 64)
             if type(inner["offset"]) is not int or inner["offset"] < 0:
                 raise ValueError()
+        elif op == "upload":
+            if inner["step"] not in ("start", "data", "attach", "cancel"):
+                raise ValueError()
+            if "drop" in inner:
+                command(dict(inner["drop"], op="hover"))
         elif op not in ("inspect", "snapshot"):
             wait = command(inner).get("wait")
+        # File contents arrive in many pieces. They never wait for Firefox or
+        # hold up a tab, and only their start and end are operations.
+        content = op == "upload" and inner["step"] == "data"
         control = files or not reads(inner)
         generation = q.get("generation")
         entry = None
-        if control and not files:
+        if control and not files and not content:
             entry, duplicate = self.enter(rid, q, op, tab)
             if duplicate:
                 return duplicate, None
@@ -714,6 +733,9 @@ class Service(Home):
             and not self.records[tab]["private"]
         ):
             reason = "protected"
+        if not reason and content:
+            job = Job(conn, rid, "reply", tab, who=who)
+            return self.finish(job, self.uploads.write(tab, who, inner)), None
         if not reason and len(self.jobs) >= MAX_QUEUE:
             reason = "busy"
         if reason:
@@ -1176,6 +1198,61 @@ class Service(Home):
             # keystroke or image in the idle Gecko thread.
             del job, meta, reply
 
+    def upload(self, job, page):
+        """Prepare, attach or cancel a transfer. Its contents came past the queue."""
+        q, tab, who = job.q, job.tab, job.who
+        gecko = page.tab.gecko
+        if q["step"] == "start":
+            files = q["files"]
+            if "drop" in q:
+                spot = command(dict(q["drop"], op="hover"))
+                target = dict(spot, drop=str(uuid.uuid4()), count=len(files))
+                asked = gecko.run(**dict(target, op="drop"))
+                if "refused" in asked:
+                    return asked
+            else:
+                target = {"picker": q["picker"]}
+                picker = self.browser.picker()
+                if not picker or picker["id"] != q["picker"]:
+                    return {"refused": "picker"}
+                if len(files) > 1 and not picker["multiple"]:
+                    return {"refused": "multiple"}
+            with self.guard:
+                if reason := self.check(job):
+                    return {"refused": reason}
+                return self.uploads.start(tab, who, job.generation, target, files)
+        if q["step"] == "cancel":
+            with self.guard:
+                if "upload" in q and self.uploads.get(tab, who, q["upload"]):
+                    self.uploads.drop(tab)
+            if "picker" in q:
+                self.browser.pick(q["picker"], [])
+            return {"cancelled": True}
+        with self.guard:
+            transfer = self.uploads.get(tab, who, q["upload"])
+        if not transfer:
+            return {"refused": "upload"}
+        try:
+            paths = transfer.finish()
+        except OSError:
+            return {"refused": "upload"}
+        if paths is None:
+            return {"refused": "offset"}
+        # From here on the page may hold the files. A takeover must not delete them.
+        with self.guard:
+            if not self.uploads.take(tab, transfer):
+                return {"refused": "upload"}
+        if "picker" in transfer.target:
+            done = self.browser.pick(transfer.target["picker"], paths)
+            result = {} if done else {"refused": "picker"}
+        else:
+            result = gecko.run(**dict(transfer.target, op="drop", paths=paths))
+        if "refused" in result:
+            with self.guard:
+                self.uploads.give_back(tab, transfer, keep=not self.check(job))
+            return result
+        return {"attached": len(paths)}
+
     def execute(self, job):
         """Run one job, or end a navigation whose page arrived. None means its page is loading."""
         job.started = job.started or time.monotonic()
@@ -1207,14 +1284,22 @@ class Service(Home):
                         self.shown(job.page) if focus else self.visit(job.page)
                     if job.wait is not None:
                         seen = self.paints(page)
-                    reply = self.perform(
-                        page,
-                        page.key,
-                        job.q,
-                        private_input=job.private_input,
-                        wait=False,
-                        focus=focus,
-                    )
+                    if job.q["op"] == "upload" and page.handle:
+                        page.tab.acted = False
+                        select_tab(self.browser, page.handle, page.id)
+                        if self.browser.dialog():
+                            reply = {"refused": "dialog"}, b""
+                        else:
+                            reply = self.upload(job, page), b""
+                    else:
+                        reply = self.perform(
+                            page,
+                            page.key,
+                            job.q,
+                            private_input=job.private_input,
+                            wait=False,
+                            focus=focus,
+                        )
                     if reply is None:
                         job.view = page
                         with self.guard:
@@ -1232,6 +1317,8 @@ class Service(Home):
                 if job.kind != "close" and job.q["op"] != "download" and page.handle:
                     if question := self.browser.dialog():
                         meta["dialog"] = question
+                    if picker := self.browser.picker():
+                        meta["picker"] = picker
             except BrowserError as exc:
                 # The input may have reached the document. Report, never retry.
                 reason = exc.args[0]
@@ -1256,13 +1343,13 @@ class Service(Home):
                 if self.browser.shared.used:
                     self.scratch_at = page.used
         if isinstance(page, View):
-            known, page.question = page.question, meta.get("dialog")
+            known, page.asked = page.asked, {k: meta[k] for k in ("dialog", "picker") if k in meta}
             if job.wait is None:
                 for view in job.page.viewers.values():
                     view.eager()
             elif not meta.get("unchanged"):
                 page.paced(began, len(data))
-            elif known == page.question and self.park(job, page, seen):
+            elif known == page.asked and self.park(job, page, seen):
                 job.page.touched = time.monotonic()
                 job.page.recheck = None
                 return None
@@ -1321,6 +1408,7 @@ class Service(Home):
         with self.guard:
             self.guard.notify_all()
             broker = self.broker
+            self.uploads.close()
         if broker:
             broker.close()
 

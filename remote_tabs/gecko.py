@@ -78,7 +78,7 @@ class Gecko:
         elif op == "map" and self.pointer and "top" not in params:
             args["pointer"] = self.pointer
         if params.get("id", 0) >= FRAME_BASE or (
-            self.routes and op in ("hover", "drag", "range") and "id" not in params
+            self.routes and op in ("hover", "drag", "range", "drop") and "id" not in params
         ):
             return self.frame_action(args)
         state = self.content(args)
@@ -102,6 +102,8 @@ class Gecko:
         return state
 
     def content(self, args):
+        if self.b.uploads:
+            args["uploads"] = True
         reply = self.b.content(CALL, args)
         if reply is False:
             if args.get("embedded"):

@@ -140,6 +140,8 @@ class Browser:
         self.asking = scratch / "asking"
         self.shared = Shared(scratch / "frame.bgra")
         self.target = 0
+        self.picking = scratch / "picking"
+        self.uploads = False
         if self.receive().get("applicationType") != "gecko":
             raise BrowserError("unexpected driver")
         res = self.driver(
@@ -270,6 +272,13 @@ class Browser:
         """What the page asks, if it waits for an answer."""
         return self.chrome("return w.remoteTabDialogs.current(tab)") if self.asking.exists() else None
 
+    def picker(self):
+        """The files the page asks for, if it waits for them."""
+        return self.chrome("return w.remoteTabPicker.current(tab)") if self.picking.exists() else None
+
+    def pick(self, picker, paths):
+        return self.chrome("return w.remoteTabPicker.answer(tab, ...arguments)", picker, paths)
+
     def answer(self, question, accept, text=None):
         self.chrome("w.remoteTabDialogs.answer(...arguments)", question["id"], accept, text)
 
@@ -392,6 +401,8 @@ def firefox(binary="firefox", *, state=None, downloads=False):
                             ):
                                 raise BrowserError("downloads")
                             browser.chrome((HERE / "dialogs.js").read_text(), str(browser.asking))
+                            browser.chrome((HERE / "picker.js").read_text(), str(browser.picking))
+                            browser.uploads = True
                         yield browser
                     finally:
                         if state is not None and process.poll() is None:
