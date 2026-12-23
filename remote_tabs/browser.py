@@ -105,8 +105,7 @@ class Shared:
 
     def __init__(self, path):
         self.path = path
-        # The first capture of a page can cover two screens.
-        self.size = 2 * WIDTH * HEIGHT * DPR**2 * 4
+        self.size = WIDTH * HEIGHT * DPR**2 * 4
         self.used = False
         with path.open("w+b") as f:
             f.truncate(self.size)

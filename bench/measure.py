@@ -25,7 +25,7 @@ def measure(tab):
         results[label].append((elapsed, size))
         return response
 
-    scene = request("First two screens", "sample")
+    scene = request("First screen", "sample")
     print(f"Firefox {scene['version']}  ·  2560 × 1600  ·  local fixture")
     # Locate the actual button in the current font environment.
     x, v = tab.b.content("""
@@ -35,8 +35,8 @@ def measure(tab):
     target = request("Hover", "hover", x=x, v=v, y=0)["hit"]["id"]
     for _ in range(6):
         request("Click and update", "point", x=x, v=v, y=0, id=target)
-    strips = {0: scene["strip"], 800: scene["ahead"]["id"]}
-    for y in range(1600, 4801, 800):
+    strips = {0: scene["strip"]}
+    for y in range(800, 4801, 800):
         strips[y] = request("Prefetch", "strip", y=y)["strip"]
     for y in (330, 1550, 2370, 3005, 1940, 45):
         first = y // 800 * 800

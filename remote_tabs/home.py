@@ -275,14 +275,11 @@ class Home(socketserver.ThreadingUnixStreamServer):
         op = q["op"]
         if op not in ("inspect", "snapshot"):
             metadata_only = q.get("metadataOnly") is True
-            viewport_only = q.get("viewportOnly") is True
             q = command(q)
             if private_input:
                 q["privateInput"] = True
             elif op == "insert" and "length" in q:
                 return {"refused": "protected"}, b""
-            if viewport_only and op in ("attach", "sync"):
-                q["viewportOnly"] = True
             if metadata_only and op not in ("attach", "strip"):
                 q["metadataOnly"] = True
         if op == "sample":

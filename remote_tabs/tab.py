@@ -223,21 +223,15 @@ class Tab:
                 meta["reset"] = True
             self.partial = True
             return meta, b""
-        # A watch-only viewer follows Firefox and cannot use a second screen.
-        allow_extra = not q.get("viewportOnly")
         refresh_top = False
         for attempt in range(2):
             # Firefox rasterizes the page while the page itself maps its
             # targets. Only a narrow band has to wait for the map.
             before = self.inspect()
             fresh = reset or before["rev"] != self.rev
-            two = allow_extra and fresh and not before["y"] and not before["locked"]
-            two = two and before["height"] > HEIGHT
-            early = min(before["height"], 2 * HEIGHT) if two else HEIGHT
-            if self.band and not (attempt or fresh) and self.narrow(q):
-                early = None
-            else:
-                self.gecko.capture(before["rev"], 0, early, viewport=not two)
+            early = not self.band or attempt or fresh or not self.narrow(q)
+            if early:
+                self.gecko.capture(before["rev"])
             meta = self.inspect(
                 "map",
                 previous=0 if reset or refresh_top else self.rev,
@@ -246,8 +240,8 @@ class Tab:
                 privateInput=q.get("privateInput", False),
             )
             rev, y = meta["rev"], meta["y"]
-            painted = early is not None and meta["paint"] != before["paint"]
-            if early is not None:
+            painted = early and meta["paint"] != before["paint"]
+            if early:
                 # The picture is as old as this state. A target that moved since
                 # causes a paint, and the next look brings both together again.
                 meta.update({k: before[k] for k in ("paint", "loads")})
@@ -255,29 +249,13 @@ class Tab:
             refresh_top = not y and (reset or refresh_top or 0 in meta["stale"])
             band = self.animation_band(q, meta) if not (attempt or reset) else None
             top, h = band or (0, HEIGHT)
-            extra = None
-            # At the origin one document snapshot can also cover the next screen.
-            # Share its capture cost and avoid a round trip on the first scroll.
-            if allow_extra and reset and not y and not meta["locked"] and meta["height"] > HEIGHT:
-                extra = self.inspect(
-                    "map",
-                    top=HEIGHT,
-                    ahead=True,
-                    since=before["photos"],
-                    privateInput=q.get("privateInput", False),
-                )
-                if extra["rev"] != rev or extra["height"] <= HEIGHT:
-                    extra = None
-                else:
-                    h = min(meta["height"], extra["height"], 2 * HEIGHT)
             try:
-                if (early, two, before["rev"], before["y"]) == (h, bool(extra), rev, y):
-                    raw = self.gecko.captured(h)
+                if early and not band and (before["rev"], before["y"]) == (rev, y):
+                    raw = self.gecko.captured()
                 else:
-                    raw = self.gecko.image(rev, top, h, viewport=not extra)
+                    raw = self.gecko.image(rev, top, h)
             except BrowserError as exc:
                 if exc.args[0] in ("changed", "capture") and not attempt:
-                    allow_extra = False
                     continue
                 raise
             after = self.inspect("verify")
@@ -290,9 +268,6 @@ class Tab:
                 continue
             if reset:
                 self.clear()
-            if extra:
-                split = HEIGHT * DPR * ROW
-                raw, ahead = raw[:split], raw[split:]
             base, source = self.reference(q, y)
             shift = 0
             self.partial = bool(band) or moved or painted
@@ -345,17 +320,6 @@ class Tab:
                 )
             if refresh_top:
                 answer.update(strip=self.remember(0, raw, meta["height"]))
-            if extra:
-                ahead_patches, payload = self.encode.patches(ahead, offset=HEIGHT * DPR)
-                answer["ahead"] = {
-                    "id": self.remember(HEIGHT, ahead, meta["height"]),
-                    "boxes": extra["boxes"],
-                }
-                patches.extend(ahead_patches)
-                data += payload
-                # A document snapshot can differ from the actual viewport even
-                # at y=0. Always reconcile it once, including on static pages.
-                self.partial = True
             return with_underlay(answer, data, meta)
         return {"refused": "moved"}, b""
 

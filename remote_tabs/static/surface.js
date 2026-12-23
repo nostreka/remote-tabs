@@ -349,15 +349,6 @@ export class Surface {
       this.backdrop(r, images)
       images = images.slice(0, r.patches.length)
     }
-    // A cold start carries two independent strips. Rebase the second
-    // one's patches so it can also be decoded from the archive later.
-    if (r.ahead) {
-      const i = parts.findIndex(p => p.y >= H * D)
-      const next = parts.slice(i).map(p => ({ ...p, y: p.y - H * D }))
-      this.remember(H, r.ahead.id, images.slice(i), r.ahead.boxes, next)
-      parts = parts.slice(0, i)
-      images = images.slice(0, i)
-    }
     if (Array.isArray(r.base)) {
       const tiles = r.base.map(id => [...this.strips].find(([, tile]) => tile.id === id))
       if (tiles.some(tile => !tile)) return false
