@@ -119,7 +119,31 @@ class Browser:
         self.chrome((HERE / "loads.js").read_text())
         # The viewer draws native lists. Never leave an invisible popup open here.
         self.chrome("ChromeUtils.unregisterWindowActor('Select')")
+        self.cards_visible = None
+        self.show_cards(False)
         self.fit()
+
+    def show_cards(self, visible):
+        # A browser-wide user sheet reaches new documents and cross-process
+        # frames before their first paint. Gecko serves one request at a time.
+        if visible == self.cards_visible:
+            return
+        self.chrome(
+            """
+            const sheets = Cc['@mozilla.org/content/style-sheet-service;1']
+                .getService(Ci.nsIStyleSheetService)
+            const css = `
+                :is(input,textarea,select)[autocomplete*="cc-" i] {
+                    -webkit-text-security: disc !important;
+                }
+            `
+            const uri = Services.io.newURI('data:text/css,' + encodeURIComponent(css))
+            if (arguments[0]) sheets.unregisterSheet(uri, sheets.USER_SHEET)
+            else sheets.loadAndRegisterSheet(uri, sheets.USER_SHEET)
+            """,
+            visible,
+        )
+        self.cards_visible = visible
 
     def fit(self):
         # Bound the actual content area. Window decoration can add half a CSS pixel.

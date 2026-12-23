@@ -19,6 +19,19 @@ function exposed(el) {
   )
 }
 
+// Only mask copies in read-only text from this document. The viewer writes
+// focus values back to the page and must receive them verbatim.
+function maskCardNumbers(text) {
+  if (privateInput || !/\d(?:[\s-]*\d){11}/.test(text)) return text
+  for (const el of document.querySelectorAll(':is(input,textarea,select)[autocomplete*="cc-number" i]')) {
+    const digits = el.value.replace(/[\s-]/g, '')
+    if (digits.length > text.length || !/^\d{12,}$/.test(digits)) continue
+    const pattern = new RegExp(digits.split('').join('[\\s-]*'), 'g')
+    text = text.replace(pattern, match => match.replace(/\d/g, '•'))
+  }
+  return text
+}
+
 function projectedControl(el, id, x, v, budget) {
   if (!exposed(el) || protectedField(at(x, v))) return null
   const host = editingHost(el)
@@ -34,7 +47,7 @@ function projectedControl(el, id, x, v, budget) {
       return ''
     return node.innerText
   }
-  let name = (
+  let name = maskCardNumbers(
     el.getAttribute('aria-label') ||
     (label && exposed(label) && caption(label)) ||
     el.getAttribute('placeholder') ||
@@ -107,7 +120,18 @@ function viewportText(nodes, clip) {
     }
   }
   lines.sort((a, b) => a.v - b.v || a.x - b.x)
-  return clip ? lines : lines.map(line => line.text).join(' ')
+  const text = lines.map(line => line.text).join(' ')
+  const masked = maskCardNumbers(text)
+  if (!clip) return masked
+  // Keep the frame coordinates even if a number spans multiple lines.
+  if (masked !== text) {
+    let offset = 0
+    for (const line of lines) {
+      line.text = masked.slice(offset, offset + line.text.length)
+      offset += line.text.length + 1
+    }
+  }
+  return lines
 }
 
 function caret(x, y) {

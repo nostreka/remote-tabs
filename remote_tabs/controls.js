@@ -67,11 +67,19 @@ function identity(el) {
 function control(el) {
   return el?.localName === 'label' && el.control ? el.control : el
 }
+function cardField(el) {
+  return el?.matches(':is(input,textarea,select)[autocomplete*="cc-" i]')
+}
 function loginKind(el) {
   if (el?.localName !== 'input') return null
   const known = loginFields.get(el)
   if (known) return known
   const hint = el.getAttribute('autocomplete') || ''
+  if (cardField(el)) {
+    const masked =
+      el.type === 'password' || (privateInput && getComputedStyle(el).webkitTextSecurity !== 'none')
+    return masked ? (/cc-csc/i.test(hint) ? 'otp' : 'password') : null
+  }
   const kind = /one-time-code/i.test(hint)
     ? 'otp'
     : el.type === 'password' || /password/i.test(hint)
@@ -85,21 +93,17 @@ function protectedField(element) {
   const el = control(element)
   if (!el) return false
   const hint = el.getAttribute('autocomplete') || ''
-  if (el.matches('input[type="file" i],iframe,embed,object') || /cc-/i.test(hint)) return true
+  if (el.matches('input[type="file" i],iframe,embed,object')) return true
+  if (/cc-/i.test(hint)) return !privateInput || !cardField(el)
   if (el.localName !== 'input') return /password|one-time-code|webauthn/i.test(hint)
   return !privateInput && (loginKind(el) || /webauthn/i.test(hint))
 }
 function editable(el) {
-  return (
-    el &&
-    !el.disabled &&
-    !el.readOnly &&
-    !protectedField(el) &&
-    (el.localName === 'textarea' ||
-      (el.localName === 'input' &&
-        (['search', 'text', 'url', 'tel', 'email'].includes(el.type) ||
-          (privateInput && (el.type === 'password' || (el.type === 'number' && loginKind(el)))))))
-  )
+  if (!el || el.disabled || el.readOnly || protectedField(el)) return false
+  if (el.localName === 'textarea') return true
+  if (el.localName !== 'input') return false
+  if (['search', 'text', 'url', 'tel', 'email'].includes(el.type)) return true
+  return privateInput && (el.type === 'password' || (el.type === 'number' && !!(loginKind(el) || cardField(el))))
 }
 function multiline(el) {
   // A single-row search widget can use a textarea for autosizing. Its
@@ -149,7 +153,7 @@ function status() {
   return {
     rev: revision(),
     url: location.href,
-    title: document.title.slice(0, 512),
+    title: maskCardNumbers(document.title).slice(0, 512),
     height,
     y: scrollY,
     locked: !!locked,
@@ -492,8 +496,10 @@ function hit(x, v) {
   const target = action(el)
   const owner = target || el
   if (!owner || control(owner)?.disabled) return { blocked: true }
-  if (protectedField(el) || protectedField(owner))
+  if (protectedField(el) || protectedField(owner)) {
+    if (cardField(control(owner))) return { blocked: true, card: true }
     return { blocked: true, login: loginKind(control(owner)) }
+  }
   const box = Array.from(owner.getClientRects()).find(
     r => x >= r.left && x < r.right && v >= r.top && v < r.bottom
   )
@@ -574,6 +580,7 @@ function selectOption(q) {
   const el = action(node)
   if (!(el instanceof window.HTMLSelectElement) || el.multiple || identity(el) !== q.id)
     return { refused: 'moved' }
+  if (!privateInput && cardField(el)) return { refused: 'privateCard' }
   const visible = exposed(el) || el === store.opened
   if (!visible || protectedField(node) || protectedField(el) || el.matches(':disabled'))
     return { refused: 'protected' }
@@ -604,6 +611,10 @@ async function interact(q) {
   if (q.op === 'escape') {
     window.getSelection()?.removeAllRanges()
     return { cleared: dispatchKey('Escape') }
+  }
+  if (!privateInput && q.id && ['edit', 'paste', 'key'].includes(q.op)) {
+    const active = activeElement()
+    if (cardField(active) && identity(active) === q.id) return { refused: 'privateCard' }
   }
   if (q.op === 'paste') return paste(q)
   if (q.op === 'insert') return insert(q)
@@ -657,7 +668,7 @@ async function interact(q) {
   // The target check and the button events must run in the same JS task.
   if (q.rev !== revision() || Math.abs(scrollY - q.y) > 0.25) return { refused: 'moved' }
   const current = hit(x, v)
-  if (current.blocked) return { refused: 'protected' }
+  if (current.blocked) return { refused: current.card ? 'privateCard' : 'protected' }
   if (q.embedded && !exposed(at(x, v))) return { refused: 'moved' }
   if (q.op === 'point' && (!q.id || current.id !== q.id)) return { refused: 'moved' }
   const list = opened(q, () => {

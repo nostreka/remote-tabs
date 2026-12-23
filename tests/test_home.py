@@ -367,7 +367,7 @@ class HomeTest(unittest.TestCase):
             earlier = command(owner, tab, 2, op="attach", loginEditor=True)
             self.assertEqual([x["name"] for x in earlier["controls"]], ["Email"])
             view = command(owner, tab, 2, op="attach", loginEditor="codepoints")
-            self.assertEqual([x["name"] for x in view["controls"]], ["Email", "Password", "Code"])
+            self.assertEqual([x["name"] for x in view["controls"]], ["Email", "Password", "Code", "Card"])
 
             def act(op, **q):
                 return command(
@@ -499,7 +499,7 @@ class HomeTest(unittest.TestCase):
             names = [c["name"] for c in view["controls"]]
             self.assertEqual(names.count("Frame password"), 3)
             self.assertEqual(names.count("Frame code"), 3)
-            self.assertNotIn("Frame card", names)
+            self.assertEqual(names.count("Frame card"), 3)
 
             def act(op, **q):
                 return command(
@@ -549,7 +549,7 @@ class HomeTest(unittest.TestCase):
                         )
                         self.assertFalse(reply["changed"])
                         self.assertEqual(click(offset)["focus"]["length"], 4)
-                    self.assertTrue(act("hover", x=x, v=y + 130)["hit"]["blocked"])
+                    self.assertTrue(act("hover", x=x, v=y + 130)["hit"]["field"])
                     view = act("wheel", id=at(x, y + 180, "scrolls"), x=x, v=y + 180, top=50)
                     self.assertEqual(view["inner"], 50)
             view = act("wheel", id=at(840, 30, "scrolls"), x=840, v=30, top=10)
@@ -569,6 +569,129 @@ class HomeTest(unittest.TestCase):
             public = command(who, tab, op="inspect")
             self.assertNotIn("1234", public["text"])
             self.assertFalse(any(c.get("field") for c in public["controls"]))
+
+    def test_private_cards(self):
+        """Handback must mask checkout fields in the page and frame without clearing the form."""
+        with (
+            patch.object(gecko, "address", self.only_fixture),
+            self.broker() as (home, call, agent, command),
+        ):
+            who = agent("host", "checkout")
+            tab = call("open", url=self.url, **{"as": who})["tab"]
+            owner = {"role": "owner", "peer": "desktop"}
+            other = {"role": "owner", "peer": "phone"}
+            content = home.browser.content
+            content("""
+                const form = `<style>body{margin:0} input,select{display:block;width:250px;
+                    height:30px;box-sizing:border-box;font:16px monospace}</style>
+                  <input aria-label=Number autocomplete="billing cc-number" type=tel>
+                  <input aria-label=Holder autocomplete=cc-name>
+                  <input aria-label=Code autocomplete=cc-csc type=password>
+                  <select aria-label=Month autocomplete=cc-exp-month>
+                    <option value="">Month<option>07<option>11</select>
+                  <select aria-label=Year autocomplete=cc-exp-year>
+                    <option value="">Year<option>2031<option>2039</select>`
+                document.body.innerHTML = form + '<button>Pay</button>'
+                const f = document.createElement('iframe')
+                f.style.cssText = 'position:absolute;left:300px;top:0;width:280px;height:180px;border:0'
+                f.onload = () => {
+                    f.contentDocument.body.innerHTML = form
+                    this.docs = [document, f.contentDocument]
+                    arguments[0](true)
+                }
+                f.src = '/'
+                document.body.append(f)
+            """, async_=True)
+            public = command(who, tab, op="snapshot")
+            self.assertTrue(self.data)
+            self.assertEqual([c["name"] for c in public["controls"]], ["Pay"])
+            call("control", tab=tab, controller="owner", **{"as": owner})
+            command(owner, tab, 2, op="attach", loginEditor="codepoints")
+            for x in (20, 320):
+                hit = command(owner, tab, 2, op="hover", x=x, v=10, y=0, rev=public["rev"])
+                self.assertEqual(hit["hit"], {"blocked": True, "card": True})
+            call("control", tab=tab, controller="owner", private=True, **{"as": owner})
+            view = command(owner, tab, 3, op="attach", loginEditor="codepoints")
+
+            def act(op, **q):
+                return command(
+                    owner, tab, 3, op=op, rev=view["rev"], frame=view["frame"],
+                    loginEditor="codepoints", y=0, **q,
+                )
+
+            def click(name, side):
+                c = [c for c in view["controls"] if c["name"] == name][side]
+                return act("point", id=c["id"], x=c["x"], v=c["v"])
+
+            for side in (0, 1):
+                number = "8888 7777 6666" if side else "5555 2222 3333"
+                for name, value in (("Number", number), ("Holder", "Test Holder")):
+                    field = click(name, side)["focus"]
+                    self.assertTrue(act("edit", id=field["id"], value=value, start=0, end=0)["edited"])
+                code = click("Code", side)["focus"]
+                self.assertEqual(code["login"], "otp")
+                self.assertNotIn("value", code)
+                self.assertTrue(act("insert", id=code["id"], length=0, text="456", start=0, end=0)["inserted"])
+                for name in ("Month", "Year"):
+                    choices = click(name, side)["choices"]
+                    option = choices["groups"][0]["options"][1]["id"]
+                    view = act("select", id=choices["id"], x=choices["x"], v=choices["v"], option=option)
+                    self.assertIn("selected", view)
+            self.assertEqual(command(who, tab, op="snapshot")["refused"], "private")
+            self.assertEqual(command(other, tab, op="attach")["refused"], "private")
+            call("control", tab=tab, controller="executor", **{"as": owner})
+
+            def shared(peer):
+                reply = command(peer, tab, op="snapshot", loginEditor="codepoints")
+                self.assertEqual([c["name"] for c in reply["controls"]], ["Pay"])
+                with Image.open(io.BytesIO(self.data)) as image:
+                    return image.crop((0, 0, 1160, 300)).tobytes()
+
+            blocked = command(who, tab, 4, op="point", rev=view["rev"], y=0, x=20, v=10, id=1, frame=0)
+            self.assertEqual(blocked["refused"], "privateCard")
+            before = shared(who)
+            self.assertTrue(shared(other) == before)
+            self.assertTrue(content("""
+                return this.docs.every((doc, i) => Array.from(doc.querySelectorAll('[autocomplete]'),
+                    e => e.value).join('|') === (i ? '8888 7777 6666' : '5555 2222 3333') +
+                    '|Test Holder|456|07|2031')
+            """))
+            # Different characters of the same length must paint identical bullets.
+            content("""
+                for (const doc of this.docs) {
+                    const [number, holder, code, month, year] = doc.querySelectorAll('[autocomplete]')
+                    number.value = '9999 4444 3333'
+                    holder.value = 'Next Person'
+                    code.value = '789'
+                    month.selectedIndex = year.selectedIndex = 2
+                }
+            """)
+            self.assertTrue(shared(who) == before)
+
+    def test_card_number_in_snapshot(self):
+        """Mask full card numbers in snapshots without changing prices or an ordinary editor's value."""
+        with self.broker() as (home, call, agent, command):
+            who = agent("host", "checkout")
+            tab = call("open", url=self.url, **{"as": who})["tab"]
+            home.browser.content("""
+                document.title = 'Order 1 — 555522223333'
+                document.body.innerHTML = `
+                    <select autocomplete=cc-exp-month><option value=1>January</select>
+                    <input autocomplete="billing cc-number" value="5555-2222 3333">
+                    <p>100 zł on 5555 2222-3333</p>
+                    <input aria-label=Street value="ulica 12">
+                    <button>Pay 555522223333</button>`
+            """)
+            view = command(who, tab, op="snapshot")
+            self.assertEqual(view["title"], "Order 1 — " + "•" * 12)
+            self.assertEqual(view["text"], "100 zł on •••• ••••-••••")
+            street, pay = view["controls"]
+            self.assertEqual(pay["name"], "Pay " + "•" * 12)
+            reply = command(
+                who, tab, 1, op="point", rev=view["rev"], y=0, frame=0,
+                id=street["id"], x=street["x"], v=street["v"],
+            )
+            self.assertEqual(reply["focus"]["value"], "ulica 12")
 
     def test_idle_wake(self):
         """Idling Firefox must preserve the private controller, document and focused password field."""
