@@ -24,24 +24,78 @@ FRAME_IDS = itertools.count(1)
 FRAME_BASE = 2**32
 
 
+def translate(frame, box):
+    x, v, w, h = box
+    return [
+        frame["x"] + x * frame["sx"],
+        frame["v"] + v * frame["sy"],
+        w * frame["sx"],
+        h * frame["sy"],
+    ]
+
+
+def geometry(state, child, frame):
+    left, top, right, bottom = frame["clip"]
+    for key, limit in (("boxes", 1500), ("scrolls", 24)):
+        for target, x, v, w, h, *flags in child[key]:
+            if len(state[key]) >= limit:
+                break
+            l, t = max(x, left), max(v, top)
+            w, h = min(x + w, right) - l, min(v + h, bottom) - t
+            if w > 0 and h > 0:
+                box = translate(frame, (l, t, w, h))
+                state[key].append([target, *box, *flags[:-1], frame["panel"]])
+    if pointer := child.get("pointer"):
+        if pointer.get("box"):
+            pointer["box"] = translate(frame, pointer["box"])
+        state["pointer"] = dict(pointer, x=state["pointer"]["x"], v=state["pointer"]["v"])
+    if field := child.get("field"):
+        field["box"] = translate(frame, field["box"])
+        state["field"] = field
+
+
 class Gecko:
     def __init__(self, browser):
         self.b = browser
         self.raw = self.b.scratch / "frame.bgra"
         self.routes = {}
+        self.points = {}
+        self.pointer = None
 
     def run(self, op, **params):
         args = dict(op=op, **params)
-        if params.get("id", 0) >= FRAME_BASE:
+        if op in ("hover", "point"):
+            self.pointer = {k: params[k] for k in ("rev", "x", "v")}
+        elif op == "leave":
+            if self.pointer and self.pointer["rev"] == params["rev"] and self.routes:
+                args.update(self.pointer)
+                self.pointer = None
+                return self.frame_action(args)
+            self.pointer = None
+        elif op == "map" and self.pointer and "top" not in params:
+            args["pointer"] = self.pointer
+        if params.get("id", 0) >= FRAME_BASE or (
+            self.routes and op in ("hover", "drag", "range") and "id" not in params
+        ):
             return self.frame_action(args)
         state = self.content(args)
         if "frames" in state:
             self.routes = {}
             self.remaining = 12
-            self.project(state)
-            for item in state["controls"]:
-                if "route" in item:
-                    self.routes[item["id"]] = item.pop("route")
+            self.project(state, params.get("privateInput", False))
+            # Key and edit commands carry no coordinates. Keep a visible
+            # point for rechecking the embedding at each level.
+            self.points = {
+                target: (x + w / 2, v + h / 2)
+                for target, x, v, w, h, *_ in state["boxes"] + state["scrolls"]
+                if target >= FRAME_BASE
+            }
+            for item in state.get("controls", []):
+                if item["id"] >= FRAME_BASE:
+                    self.points[item["id"]] = (item["x"], item["v"])
+            if pointer := state.get("pointer"):
+                if pointer.get("id", 0) >= FRAME_BASE:
+                    self.points[pointer["id"]] = (pointer["x"], pointer["v"])
         return state
 
     def content(self, args):
@@ -68,11 +122,11 @@ class Gecko:
         finally:
             self.b.driver("WebDriver:SwitchToParentFrame")
 
-    def project(self, state, depth=0):
-        controls = state["controls"]
-        options = state.pop("optionsLeft")
+    def project(self, state, private_input, route=()):
+        controls = state.get("controls")
+        options = state.pop("optionsLeft", None)
         for frame in state.pop("frames"):
-            if depth >= 4 or not self.remaining or len(controls) >= 130:
+            if len(route) >= 4 or not self.remaining:
                 break
             self.remaining -= 1
             try:
@@ -89,18 +143,25 @@ class Gecko:
                     child = self.content(
                         {
                             "op": "map",
-                            "thread": True,
+                            "thread": controls is not None,
+                            "privateInput": private_input,
                             "clip": frame["clip"],
+                            "pointer": frame.get("pointer"),
                             "options": options,
                             "context": frame["id"],
                             "rev": rev,
                         }
                     )
-                    options = self.project(child, depth + 1)
+                    path = (*route, (frame, child["rev"], child["y"]))
+                    self.routes[child["base"] // FRAME_BASE] = path
+                    options = self.project(child, private_input, path)
             except BrowserError as exc:
                 if exc.args[0] in ("changed", "no such frame", "stale element reference"):
                     continue
                 raise
+            geometry(state, child, frame)
+            if controls is None:
+                continue
             items = child["controls"] + child["text"]
             points = [
                 [round(frame["x"] + c["x"] * frame["sx"]), round(frame["v"] + c["v"] * frame["sy"])]
@@ -113,56 +174,80 @@ class Gecko:
                 if not shown:
                     continue
                 if "text" in item:
-                    if depth:
+                    if route:
                         state["text"].append({"x": point[0], "v": point[1], "text": item["text"]})
                     elif len(state["text"]) < 12000:
                         state["text"] = (state["text"] + " " + item["text"])[:12000].lstrip()
                 elif len(controls) < 130:
-                    route = item.setdefault("route", [])
-                    route.insert(0, (frame, point, child["rev"], child["y"], item["x"], item["v"]))
                     item["x"], item["v"] = point
                     controls.append(item)
-        controls.sort(key=lambda c: (c["v"], c["x"]))
+        if controls is not None:
+            controls.sort(key=lambda c: (c["v"], c["x"]))
         return options
 
     def frame_action(self, q):
-        route = self.routes.get(q["id"])
-        if not route or q["op"] not in ("point", "hover", "select", "edit", "paste", "key", "wheel"):
-            return {"refused": "moved"}
-
-        def dispatch(q, index=0):
-            if index == len(route):
-                return self.content(q)
-            frame, point, rev, y, x, v = route[index]
-            if q["rev"] != frame["rev"] or q.get("y", frame["y"]) != frame["y"]:
-                return {"refused": "changed"}
-            if "x" in q and [q["x"], q["v"]] != point:
+        target = q.get("id")
+        route = ()
+        if target:
+            route = self.routes.get(target // FRAME_BASE)
+            if not route or target not in self.points or q["op"] not in (
+                "point", "hover", "select", "edit", "paste", "insert", "key", "wheel"
+            ):
                 return {"refused": "moved"}
-            with self.inside(frame, [point]) as entered:
-                if not entered:
-                    return {"refused": "moved"}
-                child = dict(q, rev=rev, y=y, x=x, v=v, embedded=True, privateInput=False)
-                result = dispatch(child, index + 1)
-            if focus := result.get("focus"):
-                if focus["id"] != q["id"]:
-                    result["focus"] = None
-                else:
-                    l, t, w, h = focus["box"]
-                    focus["box"] = [
-                        frame["x"] + l * frame["sx"],
-                        frame["v"] + t * frame["sy"],
-                        w * frame["sx"],
-                        h * frame["sy"],
-                    ]
-            return result
+            if "x" not in q:
+                q = dict(q, x=self.points[target][0], v=self.points[target][1])
+
+        def dispatch(q, depth=0):
+            # A viewer can hover or start a selection anywhere. Only descend
+            # through a mapped frame that still owns the actual pointer.
+            if not target:
+                steps = (r[-1] for r in self.routes.values() if r[-1][0]["rev"] == q["rev"])
+            elif depth < len(route):
+                steps = [route[depth]]
+            else:
+                return self.content(q)
+            points = [[q["x"], q["v"]]]
+            if "endX" in q:
+                points.append([q["endX"], q["endY"]])
+            for frame, rev, y in steps:
+                if q["rev"] != frame["rev"] or q.get("y", frame["y"]) != frame["y"]:
+                    return {"refused": "changed"}
+                local = [
+                    ((x - frame["x"]) / frame["sx"], (v - frame["v"]) / frame["sy"])
+                    for x, v in points
+                ]
+                l, t, right, bottom = frame["clip"]
+                if not all(l <= x < right and t <= v < bottom for x, v in local):
+                    continue
+                with self.inside(frame, points) as entered:
+                    if not entered:
+                        continue
+                    x, v = local[0]
+                    child = dict(q, rev=rev, y=y, x=x, v=v, embedded=True)
+                    if len(local) == 2:
+                        child["endX"], child["endY"] = local[1]
+                    result = dispatch(child, depth + 1)
+                for key in ("focus", "hit"):
+                    if (item := result.get(key)) and item.get("box"):
+                        item["box"] = translate(frame, item["box"])
+                if "rects" in result:
+                    result["rects"] = [translate(frame, box) for box in result["rects"]]
+                return result
+            return {"refused": "moved"} if target else self.content(q)
 
         # Moving the pointer in the child can open an overlay in an ancestor.
         # Wait for the move, then recheck the full path before the only click.
         if q["op"] == "point":
             hover = dispatch(dict(q, op="hover"))
-            if hover.get("hit", {}).get("id") != q["id"]:
+            if hover.get("hit", {}).get("id") != target:
                 return {"refused": hover.get("refused", "moved")}
-        return dispatch(q)
+        result = dispatch(q)
+        if (hit := result.get("hit")) and hit.get("id", 0) >= FRAME_BASE:
+            self.points[hit["id"]] = (q["x"], q["v"])
+        if (focus := result.get("focus")) and focus["id"] != target:
+            if not (q["op"] == "insert" or q.get("key") == "Tab") or focus["id"] not in self.points:
+                result["focus"] = None
+        return result
 
     def active(self, visible):
         self.b.chrome(

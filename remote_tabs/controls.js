@@ -32,6 +32,7 @@ const selector = [
 if (!this.state || this.state.doc !== document) {
   this.state = {
     doc: document,
+    base: request.base || 0,
     serial: request.base || 0,
     ids: new WeakMap(),
     strips: new Map(),
@@ -457,7 +458,7 @@ function selectOption(q) {
 
 async function interact(q) {
   if (q.rev !== revision()) return { refused: 'changed' }
-  if (q.embedded && ['edit', 'paste', 'key'].includes(q.op) && !document.hasFocus())
+  if (q.embedded && ['edit', 'paste', 'insert', 'key'].includes(q.op) && !document.hasFocus())
     return { refused: 'focus' }
   if (q.op === 'find') return find(q.text)
   if (q.op === 'escape') {
@@ -487,12 +488,10 @@ async function interact(q) {
   if (q.op === 'wheel') {
     let node = scroller(at(x, v))
     const relative = q.deltaY !== undefined
-    if (q.embedded || relative) {
-      // Agent scrolls name a visible control. The viewer names the scroller itself.
-      if (hit(x, v).id !== q.id || !exposed(at(x, v))) return { refused: 'moved' }
-      if (!node && !status().locked) node = root
-    }
-    if (!node || (!relative && !q.embedded && identity(node) !== q.id)) return { refused: 'moved' }
+    // Agent scrolls name a visible control. The viewer names the scroller itself.
+    if (relative && (hit(x, v).id !== q.id || !exposed(at(x, v)))) return { refused: 'moved' }
+    if (!node && (relative || q.embedded) && !status().locked) node = root
+    if (!node || (!relative && identity(node) !== q.id)) return { refused: 'moved' }
     node.scrollTo({ top: relative ? node.scrollTop + q.deltaY : q.top, behavior: 'instant' })
     return { inner: node.scrollTop }
   }
@@ -500,7 +499,7 @@ async function interact(q) {
   // can use the frame already scheduled by that move, but never its hit.
   const last = store.pointer
   if (q.op === 'hover' || last?.x !== x || last.v !== v || last.y !== q.y || last.id !== q.id) {
-    if (q.embedded && (q.op !== 'hover' || hit(x, v).id !== q.id)) return { refused: 'moved' }
+    if (q.embedded && (q.op !== 'hover' || (q.id && hit(x, v).id !== q.id))) return { refused: 'moved' }
     mouse('mousemove', x, v)
     store.pointer = { x, v, y: q.y, id: q.id, ready: settled() }
     if (q.op === 'hover') {

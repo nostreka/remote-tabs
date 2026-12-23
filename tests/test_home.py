@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from remote_tabs import browser, protocol, service, tab
+from remote_tabs import browser, gecko, protocol, service, tab
 from remote_tabs.home import serve
 from remote_tabs.viewer import LocalServer
 
@@ -39,6 +39,16 @@ class Site(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         self.end_headers()
+        if self.path == "/frame":
+            return self.wfile.write(b"""<!doctype html>
+              <style>body{margin:0} input,button{display:block;width:160px;height:30px;
+                box-sizing:border-box} div{height:60px;overflow:auto}</style>
+              <button onclick="this.textContent=event.isTrusted?'Clicked':'Synthetic'">Open</button>
+              <input oninput="document.querySelector('p').textContent=this.value">
+              <input type=password aria-label="Frame password">
+              <input autocomplete=one-time-code aria-label="Frame code">
+              <input autocomplete=cc-number aria-label="Frame card">
+              <div><p>Heading</p><p style="height:300px">Scroll</p></div>""")
         self.wfile.write(b"""<!doctype html><title>Fixture</title>
           <p id="result"></p><input aria-label="Draft"><button>Increment</button>
           <div style="height:1800px"></div>
@@ -400,6 +410,114 @@ class HomeTest(unittest.TestCase):
                 [x["name"] for x in command(first, tab, op="inspect")["controls"]], ["Email"]
             )
 
+    def test_frame_input(self):
+        """Viewer input must reach unnamed fields and refuse clicks after a frame moves or reloads."""
+        other = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Site))
+        threading.Thread(target=other.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(other.shutdown)
+        cross = f"http://127.0.0.1:{other.server_port}/frame"
+        with (
+            patch.object(gecko, "address", lambda url: url if url == cross else self.only_fixture(url)),
+            self.broker() as (home, call, agent, command),
+        ):
+            who = agent("host", "a")
+            tab = call("open", url=self.url, **{"as": who})["tab"]
+            owner = {"role": "owner", "peer": "phone"}
+            call("control", tab=tab, controller="owner", private=True, **{"as": owner})
+            content = home.browser.content
+            content("""
+                const [cross, done] = arguments
+                document.body.replaceChildren()
+                const add = (doc, src, left, load) => {
+                    const el = doc.createElement('iframe')
+                    el.style.cssText = 'position:absolute;top:20px;left:'+left+'px;border:0;width:260px;height:250px'
+                    el.addEventListener("load", load, {once:true})
+                    el.src = src
+                    doc.body.append(el)
+                }
+                add(document, '/frame', 20, () => add(document, cross, 320, () =>
+                    add(document, '/', 620, event => {
+                        const doc = event.target.contentDocument
+                        doc.body.replaceChildren()
+                        add(doc, cross, 10, () => done(true))
+                    })))
+            """, cross, async_=True)
+            view = command(owner, tab, 2, op="attach", loginEditor="codepoints")
+
+            names = [c["name"] for c in view["controls"]]
+            self.assertEqual(names.count("Frame password"), 3)
+            self.assertEqual(names.count("Frame code"), 3)
+            self.assertNotIn("Frame card", names)
+
+            def act(op, **q):
+                return command(
+                    owner, tab, 2, op=op, rev=view["rev"], frame=view["frame"],
+                    y=0, loginEditor="codepoints", **q,
+                )
+
+            def at(x, v, key="boxes"):
+                # Like Surface.target, prefer the inner scroller to a larger parent.
+                hits = (
+                    b for b in view[key]
+                    if b[1] <= x < b[1] + b[3] and b[2] <= v < b[2] + b[4]
+                )
+                return min(hits, key=lambda b: b[3] * b[4])[0]
+
+            for x, y in ((35, 20), (335, 20), (645, 40)):
+                with self.subTest(x=x):
+                    def click(offset):
+                        return act("point", x=x, v=y + offset, id=at(x, y + offset))
+
+                    hit = act("hover", x=x, v=y + 10)["hit"]
+                    self.assertEqual(hit["id"], at(x, y + 10))
+                    self.assertEqual(hit["box"][1], y)
+                    view = click(10)
+                    self.assertEqual(view["pointer"]["id"], hit["id"])
+                    self.assertEqual(view["pointer"]["box"], hit["box"])
+                    self.assertIn(
+                        "Clicked", [c["name"] for c in view["controls"] if abs(c["x"] - x) < 160]
+                    )
+                    word = act("drag", x=x, v=y + 175, word=True)
+                    self.assertEqual(word["selection"], "Heading")
+                    self.assertGreaterEqual(word["rects"][0][1], y + 150)
+                    field = click(40)["focus"]
+                    self.assertEqual(field["box"][1], y + 30)
+                    self.assertTrue(act("edit", id=field["id"], value="abc", start=3, end=3)["edited"])
+                    pasted = act("paste", id=field["id"], value="abc", start=3, end=3, text="d")
+                    self.assertEqual(pasted["value"], "abcd")
+                    login = act("key", key="Tab", id=field["id"])["focus"]
+                    self.assertEqual(login["id"], at(x, y + 70))
+                    for offset, kind in ((70, "password"), (100, "otp")):
+                        login = click(offset)["focus"]
+                        self.assertEqual(login["login"], kind)
+                        self.assertNotIn("value", login)
+                        reply = act(
+                            "insert", id=login["id"], length=0, start=0, end=0,
+                            text="1234", paste=kind == "otp",
+                        )
+                        self.assertFalse(reply["changed"])
+                        self.assertEqual(click(offset)["focus"]["length"], 4)
+                    self.assertTrue(act("hover", x=x, v=y + 130)["hit"]["blocked"])
+                    view = act("wheel", id=at(x, y + 180, "scrolls"), x=x, v=y + 180, top=50)
+                    self.assertEqual(view["inner"], 50)
+            view = act("wheel", id=at(840, 30, "scrolls"), x=840, v=30, top=10)
+            self.assertEqual(view["inner"], 10)
+            point = dict(id=at(35, 30), x=35, v=30)
+            content("document.querySelector('iframe').style.left = '25px'")
+            self.assertIn("refused", act("point", **point))
+            content("""
+                const frame = document.querySelector('iframe')
+                frame.style.left = '20px'
+                frame.onload = () => arguments[0](true)
+                frame.src = frame.src
+            """, async_=True)
+            self.assertIn("refused", act("point", **point))
+            self.assertEqual(command(who, tab, op="inspect")["refused"], "private")
+            call("control", tab=tab, controller="executor", **{"as": owner})
+            public = command(who, tab, op="inspect")
+            self.assertNotIn("1234", public["text"])
+            self.assertFalse(any(c.get("field") for c in public["controls"]))
+
     def test_idle_wake(self):
         """Idling Firefox must preserve the private controller, document and focused password field."""
         with self.broker() as (home, call, agent, command):
@@ -468,6 +586,14 @@ class HomeTest(unittest.TestCase):
                 const advance = e => e.target.nextElementSibling.focus()
                 for (const input of document.querySelectorAll('[maxlength]')) input.oninput = advance
             """)
+            self.enterContext(patch.object(gecko, "address", self.only_fixture))
+            home.browser.content("""
+                const frame = document.createElement('iframe')
+                frame.style.cssText = 'position:absolute;left:100px;top:200px;border:0;height:250px'
+                frame.onload = () => arguments[0](true)
+                frame.src = '/frame'
+                document.body.append(frame)
+            """, async_=True)
             # Adapt the loopback viewer to the private device's broker socket.
             lock = threading.Lock()
             edits = []
@@ -501,9 +627,12 @@ class HomeTest(unittest.TestCase):
                     """
                 const click = this.click = name => {
                     const target = document.querySelector('[aria-label="Edytuj: '+name+'"]')
+                    this.clickAt(parseFloat(target.style.left), parseFloat(target.style.top))
+                }
+                this.clickAt = (left, top) => {
                     const r = document.getElementById("view").getBoundingClientRect()
-                    const x=r.left+parseFloat(target.style.left)*r.width/1280
-                    const y=r.top+parseFloat(target.style.top)*r.height/800
+                    const x=r.left+left*r.width/1280
+                    const y=r.top+top*r.height/800
                     for (const type of ["mousemove", "mousedown", "mouseup"]) {
                         window.synthesizeMouseEvent(type,x,y,{
                           button:0,buttons:type==="mousedown"?1:0,clickCount:1,
@@ -554,6 +683,13 @@ class HomeTest(unittest.TestCase):
                     return a.value === "3" && b.value === "7" && !other.value
                 """)
                 )
+
+            viewer.content('this.clickAt(120, 213)')
+            wait("document.querySelector('#projection [aria-label=Clicked]')")
+            viewer.content('this.clickAt(120, 244)')
+            wait("document.querySelector('#edit.confirmed')")
+            viewer.content("document.execCommand('insertText', false, 'Travel')")
+            wait("document.querySelector('#projection p').textContent.includes('Travel')")
 
     def test_dialog(self):
         """A page question must wait for the controller across a takeover instead of being dismissed, and must not hold the click, other tabs or a close."""
