@@ -966,6 +966,65 @@ class ServiceTest(unittest.TestCase):
         _, found = again(peer, tab)
         self.assertFalse(found(kept))
 
+    def test_replaces(self):
+        """A tab opened again must name the lost one for as long as it lives, so a question can follow the person through a chain and an update."""
+        self.enterContext(patch.object(service, "QUIET_SECONDS", 0))
+        owner = {"role": "owner", "peer": "phone"}
+
+        def restart(meanwhile=lambda: None):
+            self.stop(self.service)
+            self.service.shutdown()
+            self.service.server_close()
+            meanwhile()
+            self.start()
+            peer = self.peer()
+            return peer, {t["tab"]: t for t in peer.hello()["catalog"]["tabs"]}
+
+        def again(peer, lost):
+            replies = [peer.call("reopen", tab=lost, **{"as": owner}) for _ in range(2)]
+            records = [reply["record"] for reply in replies]
+            self.assertEqual([r["replaces"] for r in records], [lost, lost])
+            self.assertEqual(records[0]["tab"], records[1]["tab"])
+            return records[0]["tab"]
+
+        peer = self.peer()
+        peer.hello()
+        agent = self.agent(peer)
+        first = peer.call("open", url="https://example.org/", **{"as": agent})
+        self.assertNotIn("replaces", first["record"])
+        peer, tabs = restart()
+        self.assertEqual(tabs, {})
+        second = again(peer, first["tab"])
+        peer, _ = restart()
+        third = again(peer, second)
+        agent = self.agent(peer)
+        other = self.open(peer, agent)
+        self.assertEqual(peer.wait(self.act(peer, agent, third, 1))["record"]["replaces"], second)
+
+        finish = dict(peer="host", environment="env", thread="t1", run=None)
+        peer.call("run", **finish)
+        self.assertTrue(self.maintain("drain", unused=True)["draining"])
+        peer, tabs = restart()
+        self.assertEqual(tabs[third]["replaces"], second)
+        self.assertNotIn("replaces", tabs[other])
+        # The person's app may ask again after the update.
+        self.assertEqual(again(peer, second), third)
+        tabs = {t["tab"]: t for t in peer.call("catalog")["catalog"]["tabs"]}
+        self.assertEqual((set(tabs), tabs[third]["replaces"]), ({third, other}, second))
+
+        # An earlier worker wrote no such key.
+        self.assertTrue(self.maintain("drain", unused=True)["draining"])
+        path = self.state / "kept"
+
+        def older():
+            saved = json.loads(path.read_text())
+            self.assertEqual([tab.pop("replaces", None) for tab in saved["tabs"]], [second, None])
+            path.write_text(json.dumps(saved))
+
+        _, tabs = restart(older)
+        self.assertEqual(set(tabs), {third, other})
+        self.assertNotIn("replaces", tabs[third])
+
     def test_unused_tabs_close(self):
         """A forgotten page must not hold back updates forever, and a page still in use must survive."""
         self.stop(self.service)

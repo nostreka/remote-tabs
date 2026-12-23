@@ -167,6 +167,8 @@ def load_kept(path):
                 address(item["url"])
             binding(item), item["partition"], item["origin"], item["title"], item["generation"]
             item["opener"]
+            if "replaces" in item:
+                uuid.UUID(item["replaces"])
             keeps(item)
             if item["size"]:
                 item["size"] = Layout(tuple(item["size"]), pinned=item["pinned"])
@@ -247,8 +249,6 @@ class SharedPage(Page):
         self.recheck = None
         # The size to keep while the page has no Firefox tab.
         self.layout = None
-        # The lost tab whose address this one opened again.
-        self.replaces = None
         # The page opened a tab, or one it opened is gone. The next reply says so.
         self.news = False
         # A tab that opens before this moment came from a middle click.
@@ -401,7 +401,7 @@ class Service(Home):
         self.uploads = Uploads(state)
         super().__init__(state, browser, Broker)
         for item in kept:
-            same = {k: item[k] for k in ("tab", "origin", "title", "opener")}
+            same = {k: item[k] for k in ("tab", "origin", "title", "opener", "replaces") if k in item}
             self.reserve(
                 Nobody, None, {"role": "owner", "peer": None}, {}, binding(item), item["partition"],
                 item["url"], generation=item["generation"] + 1, **same,
@@ -523,13 +523,13 @@ class Service(Home):
     def keep(self):
         # Written while nothing can use these tabs any more, and deleted before
         # the first of them loads. A crash never brings back an older list.
-        same = ("tab", "peer", "environment", "thread", "partition", "origin", "title", "generation", "opener")
+        same = ("tab", "peer", "environment", "thread", "partition", "origin", "title", "generation", "opener", "replaces")
         tabs = []
         for tab, record in self.records.items():
             page = self.pages[tab]
             layout = self.browser.layouts.get(page.id) if page.handle else page.layout
             tabs.append(dict(
-                {k: record[k] for k in same},
+                {k: record[k] for k in same if k in record},
                 url=self.addresses.get(tab, {}).get("url"),
                 size=layout and layout.size,
                 pinned=bool(layout and layout.pinned),
@@ -927,7 +927,7 @@ class Service(Home):
         if duplicate:
             return duplicate, None
         # The first reply may have been lost. Never open a second copy.
-        opened = next((t for t, page in self.pages.items() if page.replaces == lost), None)
+        opened = next((t for t, r in self.records.items() if r.get("replaces") == lost), None)
         if opened:
             entry["tab"] = opened
             self.settle(entry, "done")
@@ -940,9 +940,8 @@ class Service(Home):
         held = dict(controller="owner", owner=who["peer"], private=saved["private"])
         job = self.reserve(
             conn, rid, who, entry, binding(saved), saved["partition"], saved["url"],
-            **(held if saved["held"] else {}),
+            replaces=lost, **(held if saved["held"] else {}),
         )
-        self.pages[job.tab].replaces = lost
         self.pages[job.tab].fields = dict(saved["fields"])
         return None, None
 
@@ -2124,7 +2123,7 @@ class Service(Home):
                 changes["edited"] = bool(job.page.draft)
                 if any(record[k] != v for k, v in changes.items()):
                     self.touch(record).update(changes)
-                if lost := job.kind == "open" and job.page.replaces:
+                if lost := job.kind == "open" and record.get("replaces"):
                     # Only a tab that exists takes over the saved address.
                     if saved := self.addresses.pop(lost, None):
                         self.addresses[job.tab] = saved
