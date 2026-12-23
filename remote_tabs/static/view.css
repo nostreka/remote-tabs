@@ -459,12 +459,12 @@ svg {
   outline: 2px solid var(--teal);
   outline-offset: 1px;
 }
-#choices {
+#replies {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
 }
-#choices button {
+#replies button {
   min-height: 40px;
   padding: 8px 16px;
 }

@@ -455,7 +455,7 @@ function opened(q, input) {
   } finally {
     chrome.removeEventListener('mozshowdropdown', show, true)
   }
-  if (q.embedded || !el?.isConnected || protectedField(el)) return null
+  if (!el?.isConnected || protectedField(el)) return null
   const box = rect(el.getBoundingClientRect())
   const middle = (start, size, limit) =>
     Math.floor((Math.max(start, 0) + Math.min(start + size, limit)) / 2)
