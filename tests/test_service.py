@@ -3,6 +3,7 @@
 
 import contextlib
 import json
+import os
 import socket
 import tempfile
 import threading
@@ -10,6 +11,7 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from remote_tabs import home, protocol, service
@@ -24,13 +26,19 @@ class Browser:
     version, platform = "test", "test"
 
     def __init__(self, scratch):
-        self.scratch = scratch
+        self.shared = SimpleNamespace(used=False)
+        self.changes, self.paint = os.pipe()
+        self.paints = {}
+        self.target = 0
 
     def running(self):
         return True
 
     def chrome(self, script, *args):
         pass
+
+    def window(self, script, *args):
+        return self.paints if "remoteTabPaints" in script else None
 
     def dialog(self):
         pass
@@ -80,7 +88,7 @@ class Scripted(Service):
         page.handle = f"window-{len(self.calls)}"
         page.tab = Document()
 
-    def perform(self, page, key, q, *, private_input=False, wait=True):
+    def perform(self, page, key, q, *, private_input=False, wait=True, focus=True):
         if not page.handle:
             if q["op"] != "go":
                 return {"refused": "expired"}, b""
@@ -101,6 +109,8 @@ class Scripted(Service):
         return self.arrive(page, q)
 
     def arrive(self, page, q={"metadataOnly": True}):
+        if "wait" in q:
+            return {"rev": 1, "unchanged": True}, b""
         meta = {"rev": 1, "url": "https://example.org/page?q=1#x", "title": "Fixture"}
         return meta, b"" if q.get("metadataOnly") else b"pixels"
 
@@ -392,6 +402,42 @@ class ServiceTest(unittest.TestCase):
         closed = peer.wait(opening)
         self.assertEqual((closed["refused"], closed["outcome"]), ("expired", "unknown"))
 
+    def test_quiet_view(self):
+        """Two open requests of a quiet view must cost one look a second and end with their device's connection."""
+        peer = self.peer()
+        peer.hello()
+        tab = self.open(peer, self.agent(peer))
+        owner = {"role": "owner", "peer": "desktop"}
+        self.service.calls.clear()
+        sync = dict(op="sync", rev=1, y=0, frame=1, chain=True, wait=9000)
+        waiting = [self.act(peer, owner, tab, None, sync) for _ in range(2)]
+        time.sleep(2.5)
+        self.assertIn(self.service.calls.count("sync"), range(2, 7))
+        peer.call("disconnect", peer="desktop")
+        self.assertEqual([peer.wait(rid)["refused"] for rid in waiting], ["revoked"] * 2)
+
+    def test_input_first(self):
+        """Input must overtake images prepared for another tab, and nothing may overtake input in its own tab."""
+        peer = self.peer()
+        peer.hello()
+        agent = self.agent(peer)
+        owner = {"role": "owner", "peer": "desktop"}
+        quiet, busy = self.open(peer, agent), self.open(peer, agent)
+        for tab in (quiet, busy):
+            peer.call("control", tab=tab, controller="owner", **{"as": owner})
+        gate = self.service.hold["snapshot"] = threading.Event()
+        self.act(peer, owner, busy, 2, {"op": "snapshot"})
+        self.assertTrue(self.service.running.wait(5))
+        self.service.calls.clear()
+        last = self.act(peer, owner, busy, 2, dict(op="strip", rev=1, y=800))
+        self.act(peer, owner, quiet, 2)
+        key = self.act(peer, owner, quiet, 2, KEY)
+        with self.service.guard:
+            self.assertTrue(self.service.guard.wait_for(lambda: self.service.last_id == key, 5))
+        gate.set()
+        peer.wait(last)
+        self.assertEqual(self.service.calls, ["point", "key", "strip"])
+
     def test_broker_restart(self):
         """A new broker must fence the old one yet keep pages, controllers and acknowledged outcomes, without replaying input."""
         old = self.peer()
@@ -406,6 +452,9 @@ class ServiceTest(unittest.TestCase):
         running = self.act(old, owner, tab, 2, KEY, ref="phone:2")
         self.assertTrue(self.service.running.wait(5))
         queued = self.act(old, owner, tab, 2, ref="phone:3")
+        # The new broker must not overtake a command still in the old socket.
+        with self.service.guard:
+            self.assertTrue(self.service.guard.wait_for(lambda: self.service.last_id == queued, 5))
 
         new = self.peer()
         new.hello(wait=False)

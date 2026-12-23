@@ -344,7 +344,7 @@ export class Surface {
     }
     if (!r.frame || (r.frame <= this.frame && !r.reset)) return true
     if (r.reset) this.clear()
-    if (r.base === 'frame' && this.frame !== q.frame) return false
+    if (r.base === 'frame' && this.frame !== (r.on ?? q.frame)) return false
     if (r.under) {
       this.backdrop(r, images)
       images = images.slice(0, r.patches.length)

@@ -3,6 +3,7 @@
 
 import contextlib
 import json
+import mmap
 import os
 import shutil
 import socket
@@ -15,10 +16,21 @@ from pathlib import Path
 from .gateway import gateway
 from .protocol import DPR, HEIGHT, WIDTH
 
-CHROME = 'const w=Services.wm.getMostRecentWindow("navigator:browser");'
 HERE = Path(__file__).parent
 LOAD_SECONDS = 20
 LOAD_POLL = 0.025
+
+
+def chrome_script(target, script):
+    # A script gets the tab of the current command, which need not be the
+    # selected one. Never let a missing tab turn into somebody else's. The
+    # inner function lets the script use any names of its own.
+    return f"""const w = Services.wm.getMostRecentWindow("navigator:browser"), target = {int(target)}
+        const tab = target ? w.gBrowser.browsers.find(b => b.browserId === target)
+          : w.gBrowser.selectedBrowser
+        if (!tab) throw Error("no such tab")
+        return (function () {{ {script}
+        }}).apply(this, arguments)"""
 
 
 def preferences(base, port):
@@ -68,6 +80,8 @@ def preferences(base, port):
         "signon.rememberSignons": False,
         "browser.formfill.enable": False,
         "dom.disable_open_during_load": True,
+        # Paint every animation frame in the page, where it can be noticed.
+        "layers.offmainthreadcomposition.async-animations": False,
         "dom.popup_allowed_events": "",
         "browser.link.open_newwindow": 1,
         "browser.link.open_newwindow.restriction": 0,
@@ -86,6 +100,28 @@ class BrowserError(RuntimeError):
     """Only propagate the error category. WebDriver messages can contain page data."""
 
 
+class Shared:
+    """Pixels of the latest capture. Firefox writes them, this process reads them in place."""
+
+    def __init__(self, path):
+        self.path = path
+        # The first capture of a page can cover two screens.
+        self.size = 2 * WIDTH * HEIGHT * DPR**2 * 4
+        self.used = False
+        with path.open("w+b") as f:
+            f.truncate(self.size)
+            self.map = mmap.mmap(f.fileno(), self.size)
+
+    def view(self, size):
+        return memoryview(self.map)[:size]
+
+    def release(self):
+        # Return the pages while both processes keep their mapping.
+        self.used = False
+        with contextlib.suppress(OSError):
+            self.map.madvise(mmap.MADV_REMOVE)
+
+
 @dataclass
 class Load:
     id: int
@@ -100,9 +136,10 @@ class Browser:
         self.reader = sock.makefile("rb")
         self.sequence = 0
         self.context = "content"
-        self.scratch = scratch
         # Firefox keeps this file while any page waits for an answer.
         self.asking = scratch / "asking"
+        self.shared = Shared(scratch / "frame.bgra")
+        self.target = 0
         if self.receive().get("applicationType") != "gecko":
             raise BrowserError("unexpected driver")
         res = self.driver(
@@ -121,6 +158,12 @@ class Browser:
         self.chrome("ChromeUtils.unregisterWindowActor('Select')")
         self.cards_visible = None
         self.show_cards(False)
+        pipe = scratch / "changes"
+        os.mkfifo(pipe, 0o600)
+        # Holding both ends keeps the pipe open whatever Firefox does.
+        self.changes = os.open(pipe, os.O_RDWR | os.O_NONBLOCK)
+        if not self.chrome((HERE / "changes.js").read_text(), str(pipe)):
+            raise BrowserError("changes")
         self.fit()
 
     def show_cards(self, visible):
@@ -128,7 +171,7 @@ class Browser:
         # frames before their first paint. Gecko serves one request at a time.
         if visible == self.cards_visible:
             return
-        self.chrome(
+        self.window(
             """
             const sheets = Cc['@mozilla.org/content/style-sheet-service;1']
                 .getService(Ci.nsIStyleSheetService)
@@ -149,7 +192,7 @@ class Browser:
         # Bound the actual content area. Window decoration can add half a CSS pixel.
         self.chrome(
             """
-            const b = w.gBrowser.selectedBrowser;
+            const b = tab;
             b.style.setProperty("max-width", arguments[0]+"px", "important");
             b.style.setProperty("max-height", arguments[1]+"px", "important");
             w.resizeTo(arguments[0]+32, arguments[1]+210);
@@ -216,11 +259,16 @@ class Browser:
 
     def chrome(self, script, *args, async_=False):
         self.switch("chrome")
-        return self._execute(CHROME + script, args, async_)
+        return self._execute(chrome_script(self.target, script), args, async_)
+
+    def window(self, script, *args):
+        """Run a script about all tabs, whether or not the current one still exists."""
+        self.switch("chrome")
+        return self._execute(chrome_script(0, script), args, False)
 
     def dialog(self):
-        """What the page in the selected tab asks, if it waits for an answer."""
-        return self.chrome("return w.remoteTabDialogs.current()") if self.asking.exists() else None
+        """What the page asks, if it waits for an answer."""
+        return self.chrome("return w.remoteTabDialogs.current(tab)") if self.asking.exists() else None
 
     def answer(self, question, accept, text=None):
         self.chrome("w.remoteTabDialogs.answer(...arguments)", question["id"], accept, text)
@@ -241,7 +289,7 @@ class Browser:
     def loaded(self, load):
         # Works for any tab, whichever one is selected. A page that never
         # finishes counts as loaded in the end, so its current state is shown.
-        state = self.chrome("return w.remoteTabLoads.state(arguments[0])", load.id)
+        state = self.window("return w.remoteTabLoads.state(arguments[0])", load.id)
         load.failed = state == "failed"
         return state != "loading" or time.monotonic() >= load.deadline
 

@@ -273,10 +273,13 @@ class Interaction(unittest.TestCase):
                 break
         self.assertTrue(r.get("unchanged"))
         self.assertEqual(self.data, b"")
+        shared = self.browser.shared
+        self.assertGreater(shared.path.stat().st_blocks, 0)
         self.tab.release_scratch()
-        self.assertFalse(self.tab.gecko.raw.exists())
         self.assertTrue(self.send("sync").get("unchanged"))
-        self.assertFalse(self.tab.gecko.raw.exists())
+        # The capture memory stays mapped on both sides but costs nothing.
+        self.assertFalse(shared.used)
+        self.assertEqual(shared.path.stat().st_blocks, 0)
         self.assertEqual(self.send("sync", force=True)["base"], "frame")
 
     def test_navigation(self):
@@ -512,10 +515,9 @@ class Interaction(unittest.TestCase):
         visible = self.send("sync", y=1200.5, scroll=True, force=True, strips=ids)
         self.assertEqual(visible["base"], ids)
         # Both full and partial viewport reads must see the scrolled photo.
-        # Reusing the capture file must never leave the tail of a larger frame behind.
-        self.assertEqual(self.tab.gecko.raw.stat().st_size, len(self.tab.raw))
+        # A later capture reuses the shared memory and must not change the retained frame.
         band = self.tab.gecko.image(self.rev, 180, 16)
-        self.assertEqual(self.tab.gecko.raw.stat().st_size, len(band))
+        self.assertEqual(len(band), 32 * ROW)
         self.assertEqual(self.tab.raw[360 * ROW + 400 : 360 * ROW + 404], b"\x80\x80\x00\xff")
         self.assertEqual(band[400:404], self.tab.raw[360 * ROW + 400 : 360 * ROW + 404])
         frame = visible["frame"]

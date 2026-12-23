@@ -72,6 +72,10 @@ let lastWheel = null,
   reconnects = 0,
   frameErrors = 0,
   clearNotice
+// A host that reports changes itself needs no polling.
+let push = false,
+  listening = 0,
+  hovered = null
 
 function selectText(params, target) {
   const draft = target?.rich ? editor.start(target) : null
@@ -268,7 +272,7 @@ async function pump() {
     while (queue.length) {
       const { draft, gesture, ...q } = queue.shift()
       if (q.op === 'sync' && q.scroll && !(await prepareJump(q))) continue
-      const result = await perform({ ...q, ...surface.references }, true, draft)
+      const result = await perform({ ...q, ...surface.references, chain: push }, true, draft)
       if (gesture) selection.finish(gesture, result, q.y)
     }
   } finally {
@@ -313,6 +317,24 @@ function schedule(ms = 0) {
     },
     Math.max(0, ms)
   )
+}
+// The host keeps these requests until the page paints. While one reply is on
+// its way the other already waits for the next frame of an animation.
+function listen() {
+  while (push && listening < 2 && valid() && surface.frame && !scrolling && !document.hidden) {
+    listening++
+    const q = { op: 'sync', wait: 8000, chain: true, y: surface.y, rev: surface.rev, stamp: scrollStamp }
+    perform({ ...q, ...surface.references }, false).then(result => {
+      listening--
+      if (result === false) setTimeout(listen, 300)
+      else listen()
+    })
+  }
+}
+// Show what an action changed.
+function follow(ms) {
+  if (push) listen()
+  else askFrame(ms)
 }
 function askFrame(ms = 0) {
   needFrame = now() + ms
@@ -391,7 +413,7 @@ async function refresh() {
   }
   background = true
   try {
-    await perform({ y, rev: surface.rev, stamp: scrollStamp, ...surface.references, ...q }, false)
+    await perform({ y, rev: surface.rev, stamp: scrollStamp, chain: push && !q.force, ...surface.references, ...q }, false)
   } finally {
     background = false
     schedule(0)
@@ -440,6 +462,7 @@ async function perform(q, foreground, draft) {
       inflight.clear()
       queue.length = 0
       loading = scrolling = false
+      push = r.push === true
       needFrame = 0
       idle = 0
       editor.close()
@@ -564,10 +587,10 @@ async function perform(q, foreground, draft) {
       } else if (r.focus && canFocus && (!thread || r.focus.id === q.id)) {
         editor.open(r.focus)
       }
-      if (!r.frame) askFrame(60)
+      if (!r.frame) follow(60)
     } else if (q.op === 'key' && (q.key === 'ArrowDown' || q.key === 'ArrowUp')) {
       if (r.focus?.id === q.id && !queue.some(a => a.id === q.id)) editor.update(q.id, r.focus)
-      if (!r.frame) askFrame()
+      if (!r.frame) follow()
       if (r.tabstop && canFocus) {
         keyboard = r.tabstop
         highlight()
@@ -582,21 +605,24 @@ async function perform(q, foreground, draft) {
     } else if (q.op === 'insert') {
       editor.advance(q.id, r)
       if (r.changed) cancelEdit(q.id)
-      if (!r.frame) askFrame(q.paste ? 0 : 85)
+      if (!r.frame) follow(q.paste ? 0 : 85)
     } else if (q.op === 'edit' || q.op === 'paste') {
       if (q.op === 'paste') editor.pasted(q, r, queue)
-      askFrame(q.op === 'paste' ? 0 : 85)
+      follow(q.op === 'paste' ? 0 : 85)
     } else if (q.op === 'drag') {
-      askFrame()
+      follow()
       return r
     } else if (q.op === 'wheel' && !queue.some(it => it.op === 'wheel')) lastWheel = null
-    if (r.frame || q.op === 'sync') {
+    if (push) {
+      checkAt = Infinity
+      listen()
+    } else if (r.frame || q.op === 'sync') {
       idle = r.unchanged || !images.length ? Math.min(idle + 1, 5) : 0
       const wait = r.reset ? 65 : surface.scene?.loading ? 95 : [160, 300, 650, 1300, 2600, 4200][idle]
       checkAt = now() + Math.max(wait, now() - lastUser > 4500 ? 1400 : 0)
     }
     if (['point', 'key', 'insert'].includes(q.op)) {
-      checkAt = Math.min(checkAt, now() + 90)
+      if (!push) checkAt = Math.min(checkAt, now() + 90)
       if (thread && document.hidden && !r.reset) askFrame(90)
       if (!r.reset && pointer && !editor.el) hoverSoon()
     }
@@ -638,7 +664,10 @@ async function perform(q, foreground, draft) {
     } else if (!foreground) {
       if (++frameErrors > 4) stop(errors[reason] || errors.render)
       else {
-        checkAt = now() + 360
+        // The host may already count on the frame that failed here. Only a
+        // forced sync builds on the last one this view has.
+        if (push) askFrame(360)
+        else checkAt = now() + 360
         scrolling = false
       }
     } else {
@@ -651,8 +680,10 @@ async function perform(q, foreground, draft) {
         hoverSoon()
       }
     }
+    return false
   } finally {
     for (const img of response?.images || []) img.close()
+    response?.release()
   }
 }
 
@@ -688,7 +719,7 @@ function hoverSoon(ms = 45) {
 async function hover() {
   if (!canPoint() || !pointer || down || scrolling) return
   if (hovering || working) {
-    hoverSoon(50)
+    hoverSoon(push ? 10 : 50)
     return
   }
   const tick = move,
@@ -704,6 +735,7 @@ async function hover() {
     if (!reply) return
     exact = reply.r.hit
     highlight()
+    if (push) return listen()
     checkAt = Math.min(checkAt, now() + 65)
     schedule(65)
   } catch (e) {
@@ -720,7 +752,10 @@ function track(e) {
   pointer = next
   exact = null
   highlight()
-  hoverSoon()
+  // Entering a control shows at once. Only movement within one can wait.
+  const id = aim()?.id
+  hoverSoon(push && id !== hovered ? 0 : undefined)
+  hovered = id
 }
 view.addEventListener('pointermove', e => {
   if (!canPoint() || e.target === editor.el) return

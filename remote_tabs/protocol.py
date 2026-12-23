@@ -128,8 +128,14 @@ def command(d):
         ):
             raise ValueError()
         q.update(frame=number("frame"), strips=ids)
+        if d.get("chain") is True:
+            # The viewer applies replies in order, so patches may build on the
+            # newest frame even if that one is still on its way.
+            q["chain"] = True
     if op == "sync":
         q.update(scroll=d.get("scroll") is True, force=d.get("force") is True)
+        if "wait" in d and not (q["scroll"] or q["force"]):
+            q["wait"] = number("wait", 10000)
     if op == "dialog":
         text = d.get("text")
         if type(d["accept"]) is not bool or not (

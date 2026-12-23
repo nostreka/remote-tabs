@@ -1,39 +1,28 @@
 // SPDX-License-Identifier: MPL-2.0
 // Executed in the parent process, never in the inspected page.
-const [revision, path, width, height, top, scale, viewport, capacity, done] = arguments
-const browser = w.gBrowser.selectedBrowser
+const [revision, path, width, height, top, scale, viewport, capacity, room, done] = arguments
+const browser = tab
 const global = browser.browsingContext.currentWindowGlobal
 
-async function save(data) {
-  const file = Cc['@mozilla.org/file/local;1'].createInstance(Ci.nsIFile)
-  file.initWithPath(path)
-  const out = Cc['@mozilla.org/network/file-output-stream;1'].createInstance(Ci.nsIFileOutputStream)
-  // Reuse the tmpfs pages on every full-size paint. Truncate only when
-  // switching from two screens to one, or down to an animation band.
-  const truncate = file.exists() && file.fileSize > data.byteLength
-  const src = Cc['@mozilla.org/io/arraybuffer-input-stream;1'].createInstance(
-    Ci.nsIArrayBufferInputStream
-  )
-  const copy = Cc['@mozilla.org/network/async-stream-copier;1'].createInstance(
-    Ci.nsIAsyncStreamCopier2
-  )
-  // PR_WRONLY | PR_CREATE_FILE, optionally PR_TRUNCATE.
-  out.init(file, 0x02 | 0x08 | (truncate ? 0x20 : 0), 0o600, 0)
-  try {
-    src.setData(data.buffer, 0, data.byteLength)
-    copy.init(src, out, null, 256 * 1024, true, false)
-    const status = await new Promise(resolve => {
-      copy.QueryInterface(Ci.nsIAsyncStreamCopier).asyncCopy({
-        onStartRequest() {},
-        onStopRequest(_, status) { resolve(status) },
-      }, null)
-    })
-    if (!Components.isSuccessCode(status)) throw Error('cannot export pixels')
-  } finally {
-    out.close()
-    // Drop the stream's native copy immediately, even if GC is far away.
-    src.setData(data.buffer, 0, 0)
+// Python maps the same file. Copying into it takes a few milliseconds. A
+// stream would push every frame through the kernel in small pieces.
+function share(data) {
+  if (!this.shared) {
+    const { ctypes: C } = ChromeUtils.importESModule('resource://gre/modules/ctypes.sys.mjs')
+    const libc = C.open('libc.so.6')
+    const call = (name, ...types) => libc.declare(name, C.default_abi, ...types)
+    const fd = call('open', C.int, C.char.ptr, C.int)(path, 2) // O_RDWR
+    if (fd < 0) throw Error('cannot open pixels')
+    const map = call('mmap', C.voidptr_t, C.voidptr_t, C.size_t, C.int, C.int, C.int, C.off_t)
+    // PROT_READ | PROT_WRITE, MAP_SHARED. The mapping outlives the descriptor.
+    const address = map(null, room, 3, 1, fd, 0)
+    call('close', C.int, C.int)(fd)
+    if (C.cast(address, C.intptr_t).value.toString() === '-1') throw Error('cannot map pixels')
+    const copy = call('memcpy', C.voidptr_t, C.voidptr_t, C.uint8_t.ptr, C.size_t)
+    this.shared = pixels => copy(address, pixels, pixels.byteLength)
   }
+  if (data.byteLength > room) throw Error('too many pixels')
+  this.shared(data)
 }
 
 const capture = async () => {
@@ -64,7 +53,7 @@ const capture = async () => {
     const data = this.bytes.subarray(0, size)
     const [plane] = await frame.copyTo(data, region)
     if (plane.offset !== 0 || plane.stride !== width * scale * 4) return 'format'
-    await save(data)
+    share.call(session, data)
     // Only the first capture can be taller than a viewport.
     if (size > capacity) this.bytes = new w.Uint8Array(data.buffer.transfer(capacity))
     return browser.browsingContext.currentWindowGlobal === global ? 'ok' : 'changed'

@@ -17,7 +17,8 @@ function first(browser) {
 }
 
 PromptParent.prototype.openPromptWithTabDialogBox = function (args) {
-  const key = this.browsingContext.top.embedderElement?.permanentKey
+  const browser = this.browsingContext.top.embedderElement
+  const key = browser?.permanentKey
   const type = args.inPermitUnload ? "beforeunload" : args.promptType
   const reply = (ok, value) => ({
     ...args, promptPrincipal: null, ok, buttonNumClicked: ok ? 0 : 1, ...(value != null && { value }),
@@ -33,6 +34,7 @@ PromptParent.prototype.openPromptWithTabDialogBox = function (args) {
     this.unregisterPrompt(id)
     if (!waiting.size && marker.exists()) marker.remove(false)
     resolve(value)
+    w.remoteTabChanged(browser)
   }
   const principal = args.promptPrincipal || this.manager.documentPrincipal
   waiting.set(id, {
@@ -49,13 +51,14 @@ PromptParent.prototype.openPromptWithTabDialogBox = function (args) {
   // driver, which waits for that script in one of the tab's frames.
   for (const context of this.browsingContext.top.getAllBrowsingContextsInSubtree())
     context.currentWindowGlobal?.getExistingActor("MarionetteCommands")?.notifyDialogOpened()
+  w.remoteTabChanged(browser)
   return promise
 }
 
 w.remoteTabDialogs = {
   waiting: first,
-  current() {
-    const question = first(w.gBrowser.selectedBrowser)
+  current(browser) {
+    const question = first(browser)
     if (!question) return null
     const { id, type, origin, message, value } = question
     return { id, type, origin, message, ...(value !== null && { value }) }
