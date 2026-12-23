@@ -724,6 +724,8 @@ async function interact(q) {
   if (q.describe) return describe(q)
   if (q.op === 'select') return selectOption(q)
   const { x, v } = q
+  if (q.op === 'menu') return menu(q)
+  if (q.op === 'image') return image({ ...q, id: q.image })
   if (q.op === 'drag' || q.op === 'range') {
     const selected = selection(q)
     if (selected.rich) await settled()

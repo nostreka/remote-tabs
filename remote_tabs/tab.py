@@ -491,7 +491,7 @@ class Tab:
             return dict(rev=self.rev, **self.gecko.run(**q)), b""
 
         self.band = None
-        if op in ("hover", "point", "drag", "wheel"):
+        if op in ("hover", "point", "drag", "wheel", "menu", "image"):
             state = self.inspect()
             if state["rev"] != self.rev:
                 return {"refused": "changed"}, b""
@@ -511,6 +511,9 @@ class Tab:
                 raise
             result = {}
         self.acted = "refused" not in result
+        if file := result.pop("image", None):
+            data = base64.urlsafe_b64decode(file.pop("data"))
+            return dict(rev=self.rev, image=dict(file, size=len(data))), data
         if result.get("exited"):
             # Firefox sent focus into its own toolbar. The viewer takes over
             # at the boundary. Keep content ready for a later return.
@@ -518,7 +521,7 @@ class Tab:
         if (
             "refused" in result
             or "choices" in result
-            or op in ("hover", "leave", "edit", "paste", "drag")
+            or op in ("hover", "leave", "edit", "paste", "drag", "menu")
             or "length" in q
             or (result.get("focus") and not (op == "key" and q["key"] == "Tab"))
         ):

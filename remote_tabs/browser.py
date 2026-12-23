@@ -191,7 +191,8 @@ class Browser:
         self.patience()
         self.chrome((HERE / "loads.js").read_text())
         # The viewer draws native lists. Never leave an invisible popup open here.
-        self.chrome("ChromeUtils.unregisterWindowActor('Select')")
+        # The same goes for its context menu.
+        self.chrome("for (const name of ['Select', 'ContextMenu']) ChromeUtils.unregisterWindowActor(name)")
         self.cards_visible = None
         self.show_cards(False)
         pipe = scratch / "changes"

@@ -807,7 +807,7 @@ class Service(Home):
         if not reason and op == "range" and inner.get("describe") is True:
             if who["role"] != "owner" or self.records[tab]["private"]:
                 reason = "protected"
-        if not reason and op in ("login", "passkey") and who["role"] != "owner":
+        if not reason and op in ("login", "passkey", "menu", "image") and who["role"] != "owner":
             reason = "protected"
         if not reason and op == "login" and not self.records[tab]["private"]:
             reason = "protected"
@@ -1798,6 +1798,7 @@ class Service(Home):
                 meta["push"] = True
                 # An older worker would take a middle click for a plain one.
                 meta["windows"] = True
+                meta["menus"] = True
             meta["ms"] = round((time.monotonic() - job.started) * 1000, 1)
             meta = self.finish(job, meta)
             if self.failed:

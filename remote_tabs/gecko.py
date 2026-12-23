@@ -10,7 +10,7 @@ from .browser import BrowserError
 from .protocol import address
 
 HERE = Path(__file__).parent
-CONTROLS = "\n".join((HERE / f).read_text() for f in ("map.js", "text.js", "login.js", "controls.js"))
+CONTROLS = "\n".join((HERE / f).read_text() for f in ("map.js", "text.js", "login.js", "menu.js", "controls.js"))
 # Only an explicit cache miss can install the script and run the operation.
 # An interrupted navigation can yield null after dispatching a click.
 CALL = """if (!this.remoteTabs || this.state?.doc !== document) return false;
@@ -80,7 +80,7 @@ class Gecko:
         elif op == "map" and self.pointer and "top" not in params:
             args["pointer"] = self.pointer
         if params.get("id", 0) >= FRAME_BASE or (
-            self.routes and op in ("hover", "drag", "range", "drop") and "id" not in params
+            self.routes and op in ("hover", "drag", "range", "drop", "menu", "image") and "id" not in params
         ):
             return self.frame_action(args)
         state = self.content(args)
