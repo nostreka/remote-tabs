@@ -60,9 +60,12 @@ def load_settings(path):
     return scope, revision, unset
 
 
-def select(browser, handle):
+def select(browser, handle, tab=0, *, focus=True):
+    # Without focus, scripts and captures reach the tab while Firefox keeps
+    # showing another. A visible switch would repaint both.
     browser.switch("content")
-    browser.driver("WebDriver:SwitchToWindow", handle=handle, focus=True)
+    browser.driver("WebDriver:SwitchToWindow", handle=handle, focus=focus)
+    browser.target = tab
 
 
 def open_tab(browser, owner, scope, languages, zone):
@@ -96,14 +99,16 @@ def open_tab(browser, owner, scope, languages, zone):
     select(browser, handle)
     if browser.chrome("return w.gBrowser.selectedTab.userContextId") != context:
         raise BrowserError("container")
+    browser.target = browser.chrome("return w.gBrowser.selectedBrowser.browserId")
     browser.fit()
-    return handle
+    return handle, browser.target
 
 
 class Page:
     def __init__(self, scope):
         self.scope = scope
         self.handle = None
+        self.id = 0
         self.tab = None
         self.client = None
         self.jxl = False
@@ -175,12 +180,12 @@ class Home(socketserver.ThreadingUnixStreamServer):
         Path(self.server_address).unlink(missing_ok=True)
 
     def create(self, page, key):
-        page.handle = open_tab(self.browser, key[:2], page.scope, *self.locale.values())
+        page.handle, page.id = open_tab(self.browser, key[:2], page.scope, *self.locale.values())
         page.tab = Tab(self.browser, self.encoder)
 
     def destroy(self, page):
         if page.handle:
-            select(self.browser, page.handle)
+            select(self.browser, page.handle, page.id)
             self.browser.chrome("w.remoteTabDialogs?.close()")
             self.browser.driver("WebDriver:CloseWindow")
             select(self.browser, self.start)
@@ -264,7 +269,7 @@ class Home(socketserver.ThreadingUnixStreamServer):
             return {"closed": True}, b""
         return self.perform(page, key, q)
 
-    def perform(self, page, key, q, *, private_input=False, wait=True):
+    def perform(self, page, key, q, *, private_input=False, wait=True, focus=True):
         # One Gecko command for one page. The caller holds the browser lock.
         # Without wait, a navigation returns None and the caller ends it with arrive().
         op = q["op"]
@@ -294,7 +299,7 @@ class Home(socketserver.ThreadingUnixStreamServer):
                 return {"refused": "expired"}, b""
             self.create(page, key)
         else:
-            select(self.browser, page.handle)
+            select(self.browser, page.handle, page.id, focus=focus)
         if op == "go":
             q["thread"] = True
         if op in ("go", "attach"):
@@ -311,7 +316,7 @@ class Home(socketserver.ThreadingUnixStreamServer):
 
     def arrive(self, page):
         self.browser.show_cards(page.tab.navigation.get("privateInput", False))
-        select(self.browser, page.handle)
+        select(self.browser, page.handle, page.id)
         self.encoder.jxl = page.jxl
         return page.tab.arrive()
 

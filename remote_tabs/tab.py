@@ -146,8 +146,13 @@ class Tab:
                 rows = slice(y * ROW, (y + h) * ROW)
                 memoryview(base)[rows] = raw[rows]
 
+    def current(self, q):
+        # A chained request follows every frame already sent to this viewer.
+        frame = q.get("frame")
+        return bool(frame) and self.raw is not None and (frame == self.frame or "chain" in q)
+
     def reference(self, q, y):
-        if q.get("frame") and q["frame"] == self.frame and self.state.get("y") == y:
+        if self.current(q) and self.state.get("y") == y:
             return self.raw, "frame"
         # Reconstruct the very same window from acknowledged document strips on
         # both peers. Missing or evicted strips always produce a self-contained reply.
@@ -177,7 +182,7 @@ class Tab:
             or q["op"] != "sync"
             or q["force"]
             or q["scroll"]
-            or q["frame"] != self.frame
+            or not self.current(q)
             or time.monotonic() - self.full_at > 0.7
             or any(
                 self.state.get(k) != meta.get(k)
@@ -284,21 +289,30 @@ class Tab:
                     end = min(HEIGHT, (max(p[1] + p[4] for p in patches) + DPR - 1) // DPR + 12)
                     if end - first <= 128:
                         self.band = (first, end - first)
+            if "wait" in q and source == "frame" and not (patches or shift or meta["stale"]):
+                # Firefox painted the same picture again. Keep waiting.
+                quiet = ("paint", "loads")
+                if all(self.state.get(k) == v for k, v in meta.items() if k not in quiet):
+                    self.state = meta
+                    return dict(unchanged=True, rev=rev), b""
+            on = self.frame
             self.serial += 1
             self.rev, self.frame = rev, self.serial
             self.keep(raw, patches, base)
             route_changed = self.state.get("url") != meta["url"]
             self.state = meta
             answer = dict(meta, frame=self.frame, patches=patches, base=source, shift=shift)
+            if source == "frame":
+                answer["on"] = on
             if reset:
                 answer.update(reset=True, version=self.b.version, platform=self.b.platform)
             if reset or route_changed:
                 answer.update(
                     self.b.chrome("""
-                    const sh=w.gBrowser.selectedBrowser.browsingContext.sessionHistory;
+                    const sh=tab.browsingContext.sessionHistory;
                     const back=sh && sh.index>0 &&
                       sh.getEntryAtIndex(sh.index-1).URI.scheme!=='about';
-                    return {back:!!back,forward:w.gBrowser.canGoForward}
+                    return {back:!!back,forward:tab.canGoForward}
                 """)
                 )
             if refresh_top:
@@ -423,7 +437,7 @@ class Tab:
         if op not in ("go", "sample") and q["rev"] != self.rev:
             # A reset may have been lost during a redirect. A stale sync can
             # recover the view, but may never scroll or replay an interaction.
-            if op == "sync":
+            if op == "sync" and "wait" not in q:
                 return self.viewport(q, reset=True)
             return {"refused": "stale"}, b""
         if op in NAVIGATION:
@@ -448,8 +462,7 @@ class Tab:
             elif (
                 not q["force"]
                 and not self.partial
-                and self.raw is not None
-                and q["frame"] == self.frame
+                and self.current(q)
                 and all(
                     self.state[k] == s[k]
                     for k in ("paint", "loads", "height", "locked", "y", "url", "title", "loading")

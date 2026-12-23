@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Executed in the parent process, never in the inspected page.
 const [revision, path, width, height, top, scale, viewport, capacity, room, done] = arguments
-const browser = w.gBrowser.selectedBrowser
+const browser = tab
 const global = browser.browsingContext.currentWindowGlobal
 
 // Python maps the same file. Copying into it takes a few milliseconds. A

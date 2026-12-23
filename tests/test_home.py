@@ -19,7 +19,7 @@ from unittest.mock import patch
 from PIL import Image
 
 from remote_tabs import browser, gecko, protocol, service, tab
-from remote_tabs.home import serve
+from remote_tabs.home import select, serve
 from remote_tabs.viewer import LocalServer
 
 
@@ -248,25 +248,33 @@ class HomeTest(unittest.TestCase):
             ids = iter(range(1000))
 
             replies = {}
+            writing, reading = threading.Lock(), threading.Lock()
 
             def send(op, **params):
-                rid = next(ids)
-                sock.sendall(protocol.json_bytes(dict(params, id=rid, op=op)) + b"\n")
-                return rid
+                with writing:
+                    rid = next(ids)
+                    sock.sendall(protocol.json_bytes(dict(params, id=rid, op=op)) + b"\n")
+                    return rid
+
+            def fetch(rid):
+                # A viewer has several requests open, some waiting for a change.
+                while True:
+                    with reading:
+                        if rid in replies:
+                            return replies.pop(rid)
+                        packet = protocol.read_reply(source)
+                        end = 4 + int.from_bytes(packet[:4], "big")
+                        reply = json.loads(packet[4:end])
+                        replies[reply["id"]] = reply, packet[end:]
 
             def receive(rid):
-                while rid not in replies:
-                    packet = protocol.read_reply(source)
-                    end = 4 + int.from_bytes(packet[:4], "big")
-                    reply = json.loads(packet[4:end])
-                    replies[reply["id"]] = reply, packet[end:]
-                reply, self.data = replies.pop(rid)
+                reply, self.data = fetch(rid)
                 return reply
 
             def call(op, **params):
                 return receive(send(op, **params))
 
-            self.send, self.receive = send, receive
+            self.send, self.receive, self.fetch = send, receive, fetch
 
             self.assertEqual(call("hello", protocol=1, role="broker")["lastId"], 0)
 
@@ -770,15 +778,14 @@ class HomeTest(unittest.TestCase):
                 document.body.append(frame)
             """, async_=True)
             # Adapt the loopback viewer to the private device's broker socket.
-            lock = threading.Lock()
             edits = []
 
             def exchange(_, q):
-                with lock:
-                    if q["op"] == "insert":
-                        edits.append(q["length"])
-                    reply = command(owner, tab, 2, loginEditor="codepoints", **q)
-                    return protocol.packet(reply, self.data)[4:]
+                if q["op"] == "insert":
+                    edits.append(q["length"])
+                q = dict(q, loginEditor="codepoints")
+                rid = self.send("command", tab=tab, generation=2, command=q, **{"as": owner})
+                return protocol.packet(*self.fetch(rid))[4:]
 
             server.bridge.thread = True
             server.bridge.exchange = exchange
@@ -828,7 +835,7 @@ class HomeTest(unittest.TestCase):
                 )
             )
             wait("document.querySelector('#edit.confirmed')?.type === 'text'")
-            with lock:
+            with home.lock:
                 self.assertEqual(edits, [0])
                 self.assertTrue(
                     home.browser.content(
@@ -851,7 +858,7 @@ class HomeTest(unittest.TestCase):
                 }
             """)
             wait("!document.getElementById('edit')")
-            with lock:
+            with home.lock:
                 self.assertTrue(
                     home.browser.content("""
                     const [, , a, b, other] = document.querySelectorAll("input")
@@ -934,6 +941,48 @@ class HomeTest(unittest.TestCase):
             go = dict(op="go", url=self.url + "empty", metadataOnly=True)
             kept = command(owner, tab, 2, **go)
             self.assertEqual((kept["outcome"], kept["url"]), ("done", self.url))
+
+    def test_waiting_view(self):
+        """A quiet view must get a page's changes by itself, in order and from a background tab, until another device goes private."""
+        with self.broker() as (home, call, agent, command):
+            opened = call("open", url=self.url, **{"as": agent("host", "a")})
+            tab, owner = opened["tab"], dict(role="owner", peer="desktop")
+            call("control", tab=tab, controller="owner", **{"as": owner})
+            view = command(owner, tab, op="attach", viewportOnly=True)
+            self.assertTrue(view["push"])
+            sync = dict(op="sync", rev=view["rev"], y=0, chain=True, wait=8000)
+            while not (r := command(owner, tab, **dict(sync, frame=view["frame"], wait=0))).get("unchanged"):
+                view["frame"] = r["frame"]
+            # Opening another tab puts this one in the background.
+            other = call("open", url=self.url, **{"as": agent("host", "b")})["tab"]
+
+            def ask():
+                return self.send(
+                    "command", tab=tab, command=dict(sync, frame=view["frame"]), **{"as": owner}
+                )
+
+            first, second = ask(), ask()
+            time.sleep(1.5)
+            page = home.pages[tab]
+            for color in ("red", "blue"):
+                with home.lock:
+                    select(home.browser, page.handle, page.id, focus=False)
+                    home.browser.content("document.body.style.background=arguments[0]", color)
+                changed = self.receive(first)
+                self.assertEqual((changed["base"], changed["on"]), ("frame", view["frame"]))
+                self.assertTrue(self.data)
+                view["frame"], first = changed["frame"], second
+            self.assertIs(home.selected, home.pages[other])
+            # A question paints nothing. The viewer must hear about it as well.
+            waiting = ask()
+            with home.lock:
+                select(home.browser, page.handle, page.id, focus=False)
+                home.browser.content("setTimeout(() => confirm('Sure?')); return true")
+            self.assertEqual(self.receive(waiting)["dialog"]["message"], "Sure?")
+            last = ask()
+            phone = dict(role="owner", peer="phone")
+            call("control", tab=tab, controller="owner", private=True, **{"as": phone})
+            self.assertIn(self.receive(last)["refused"], ("private", "controller"))
 
     def test_service(self):
         """One broker must drive real tabs: containers per host and thread, agent input, owner takeover with pixels and close."""

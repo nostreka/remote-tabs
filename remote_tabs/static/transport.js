@@ -101,8 +101,11 @@ const delay = () => new Promise(resolve => setTimeout(resolve, simulatedRTT / 2)
 const actions = [],
   prefetch = []
 let busy = 0,
-  interaction = 0
+  interaction = 0,
+  drawn = Promise.resolve()
 async function request(q, valid, before) {
+  // The host sets a waiting request aside. It takes no turn from the others.
+  if (q.wait) return send(q)
   if (busy >= 2) await new Promise(resolve => (q.op === 'strip' ? prefetch : actions).push(resolve))
   else busy++
   try {
@@ -110,14 +113,17 @@ async function request(q, valid, before) {
     // A queued strip may outlive the gesture that requested it. Never drag
     // Firefox back to an old position after the next interaction.
     if (before !== interaction) delete q.follow
-    const sent = performance.now()
-    const raw = await (await transport)(q)
-    return { raw, elapsed: performance.now() - sent }
+    return await send(q)
   } finally {
     const next = actions.shift() || prefetch.shift()
     if (next) next()
     else busy--
   }
+}
+async function send(q) {
+  const sent = performance.now()
+  const raw = await (await transport)(q)
+  return { raw, elapsed: performance.now() - sent }
 }
 export async function exchange(q, lag, valid) {
   const started = performance.now()
@@ -151,10 +157,23 @@ export async function exchange(q, lag, valid) {
     if (i < patches.length) parts.push({ x, y, w, h, blob })
     return decode(blob)
   })
-  const images = await Promise.all(decoding)
+  // Each frame builds on the one before it. A small one can decode first but
+  // must wait until its predecessor is on the screen.
+  let release = () => {}
+  const turn = r.frame && drawn
+  if (turn) drawn = new Promise(resolve => (release = resolve))
+  let images = []
+  try {
+    images = await Promise.all(decoding)
+    await turn
+  } catch (error) {
+    release()
+    throw error
+  }
   if (!valid()) {
     for (const img of images) img.close()
+    release()
     return
   }
-  return { r, images, parts, bytes: raw.byteLength, ms: performance.now() - started }
+  return { r, images, parts, release, bytes: raw.byteLength, ms: performance.now() - started }
 }

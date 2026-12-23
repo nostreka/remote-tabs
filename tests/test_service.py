@@ -3,6 +3,7 @@
 
 import contextlib
 import json
+import os
 import socket
 import tempfile
 import threading
@@ -26,12 +27,15 @@ class Browser:
 
     def __init__(self, scratch):
         self.shared = SimpleNamespace(used=False)
+        self.changes, self.paint = os.pipe()
+        self.paints = {}
+        self.target = 0
 
     def running(self):
         return True
 
     def chrome(self, script, *args):
-        pass
+        return self.paints if "remoteTabPaints" in script else None
 
     def dialog(self):
         pass
@@ -81,7 +85,7 @@ class Scripted(Service):
         page.handle = f"window-{len(self.calls)}"
         page.tab = Document()
 
-    def perform(self, page, key, q, *, private_input=False, wait=True):
+    def perform(self, page, key, q, *, private_input=False, wait=True, focus=True):
         if not page.handle:
             if q["op"] != "go":
                 return {"refused": "expired"}, b""
@@ -392,6 +396,26 @@ class ServiceTest(unittest.TestCase):
         self.assertTrue(peer.call("close", tab=loading, generation=1, **{"as": owner})["closed"])
         closed = peer.wait(opening)
         self.assertEqual((closed["refused"], closed["outcome"]), ("expired", "unknown"))
+
+    def test_input_first(self):
+        """Input must overtake images prepared for another tab, and nothing may overtake input in its own tab."""
+        peer = self.peer()
+        peer.hello()
+        agent = self.agent(peer)
+        owner = {"role": "owner", "peer": "desktop"}
+        quiet, busy = self.open(peer, agent), self.open(peer, agent)
+        for tab in (quiet, busy):
+            peer.call("control", tab=tab, controller="owner", **{"as": owner})
+        gate = self.service.hold["snapshot"] = threading.Event()
+        self.act(peer, owner, busy, 2, {"op": "snapshot"})
+        self.assertTrue(self.service.running.wait(5))
+        self.service.calls.clear()
+        last = self.act(peer, owner, busy, 2, dict(op="strip", rev=1, y=800))
+        self.act(peer, owner, quiet, 2)
+        self.act(peer, owner, quiet, 2, KEY)
+        gate.set()
+        peer.wait(last)
+        self.assertEqual(self.service.calls, ["point", "key", "strip"])
 
     def test_broker_restart(self):
         """A new broker must fence the old one yet keep pages, controllers and acknowledged outcomes, without replaying input."""

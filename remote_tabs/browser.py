@@ -16,7 +16,11 @@ from pathlib import Path
 from .gateway import gateway
 from .protocol import DPR, HEIGHT, WIDTH
 
-CHROME = 'const w=Services.wm.getMostRecentWindow("navigator:browser");'
+# Scripts work on one tab, which need not be the selected one.
+CHROME = (
+    'const w=Services.wm.getMostRecentWindow("navigator:browser"),'
+    "tab=w.gBrowser.browsers.find(b=>b.browserId===%d)??w.gBrowser.selectedBrowser;"
+)
 HERE = Path(__file__).parent
 LOAD_SECONDS = 20
 LOAD_POLL = 0.025
@@ -69,6 +73,8 @@ def preferences(base, port):
         "signon.rememberSignons": False,
         "browser.formfill.enable": False,
         "dom.disable_open_during_load": True,
+        # Paint every animation frame in the page, where it can be noticed.
+        "layers.offmainthreadcomposition.async-animations": False,
         "dom.popup_allowed_events": "",
         "browser.link.open_newwindow": 1,
         "browser.link.open_newwindow.restriction": 0,
@@ -126,6 +132,7 @@ class Browser:
         # Firefox keeps this file while any page waits for an answer.
         self.asking = scratch / "asking"
         self.shared = Shared(scratch / "frame.bgra")
+        self.target = 0
         if self.receive().get("applicationType") != "gecko":
             raise BrowserError("unexpected driver")
         res = self.driver(
@@ -144,6 +151,12 @@ class Browser:
         self.chrome("ChromeUtils.unregisterWindowActor('Select')")
         self.cards_visible = None
         self.show_cards(False)
+        pipe = scratch / "changes"
+        os.mkfifo(pipe, 0o600)
+        # Holding both ends keeps the pipe open whatever Firefox does.
+        self.changes = os.open(pipe, os.O_RDWR | os.O_NONBLOCK)
+        if not self.chrome((HERE / "changes.js").read_text(), str(pipe)):
+            raise BrowserError("changes")
         self.fit()
 
     def show_cards(self, visible):
@@ -172,7 +185,7 @@ class Browser:
         # Bound the actual content area. Window decoration can add half a CSS pixel.
         self.chrome(
             """
-            const b = w.gBrowser.selectedBrowser;
+            const b = tab;
             b.style.setProperty("max-width", arguments[0]+"px", "important");
             b.style.setProperty("max-height", arguments[1]+"px", "important");
             w.resizeTo(arguments[0]+32, arguments[1]+210);
@@ -239,11 +252,11 @@ class Browser:
 
     def chrome(self, script, *args, async_=False):
         self.switch("chrome")
-        return self._execute(CHROME + script, args, async_)
+        return self._execute(CHROME % self.target + script, args, async_)
 
     def dialog(self):
-        """What the page in the selected tab asks, if it waits for an answer."""
-        return self.chrome("return w.remoteTabDialogs.current()") if self.asking.exists() else None
+        """What the page asks, if it waits for an answer."""
+        return self.chrome("return w.remoteTabDialogs.current(tab)") if self.asking.exists() else None
 
     def answer(self, question, accept, text=None):
         self.chrome("w.remoteTabDialogs.answer(...arguments)", question["id"], accept, text)
