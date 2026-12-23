@@ -14,7 +14,7 @@ MAX_PIXELS = 1920 * 1080 * 2**2
 NAVIGATION = ("go", "sample", "back", "forward", "reload")
 # Input the page cannot take while it waits for an answer to its question.
 INPUT = (
-    "hover", "leave", "point", "select", "drag", "wheel", "escape", "key", "edit", "paste", "insert",
+    "hover", "leave", "point", "select", "drag", "mouseDrag", "wheel", "escape", "key", "edit", "paste", "insert",
     "menu",
 )
 KEYS = (

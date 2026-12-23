@@ -1471,6 +1471,8 @@ class HomeTest(unittest.TestCase):
                 dict(type="prompt", message="Name?", value="x"),
             )
             self.assertEqual(command(who, tab, 1, **click)["refused"], "dialog")
+            drag = dict(click, op="mouseDrag", endX=150, endY=100)
+            self.assertEqual(command(who, tab, 1, **drag)["refused"], "dialog")
             self.assertNotIn("dialog", command(who, other, op="inspect"))
             call("control", tab=tab, controller="owner", **{"as": owner})
             reply = dict(
