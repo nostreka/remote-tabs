@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from typing import NamedTuple
 
-from .browser import BrowserError
+from .browser import LOAD_POLL, BrowserError
 from .gecko import FRAME_BASE, Gecko
 from .pixels import Block, Encoder
 from .protocol import DPR, HEIGHT, NAVIGATION, WIDTH, address
@@ -364,6 +364,23 @@ class Tab:
         return with_underlay(answer, data, meta)
 
     def request(self, q):
+        reply = self.begin(q)
+        while reply is None:
+            time.sleep(LOAD_POLL)
+            if self.loaded():
+                reply = self.arrive()
+        return reply
+
+    def loaded(self):
+        return self.b.loaded(self.load)
+
+    def arrive(self):
+        if self.load.failed:
+            raise BrowserError("load")
+        return self.viewport(self.navigation, reset=True)
+
+    def begin(self, q):
+        """Run one command. A navigation returns None and ends with arrive() once loaded()."""
         op = q["op"]
         self.acted = False
         if op == "attach":
@@ -384,14 +401,11 @@ class Tab:
                 self.encode.jxl = q.get("jxl", False)
                 self.thread = q.get("thread", False)
             self.acted = True
-            try:
-                self.b.navigate(
-                    "go" if op == "sample" else op, sample() if op == "sample" else q.get("url")
-                )
-            except BrowserError as exc:
-                if exc.args[0] != "timeout":
-                    raise
-            return self.viewport(q, reset=True)
+            self.navigation = q
+            self.load = self.b.start(
+                "go" if op == "sample" else op, sample() if op == "sample" else q.get("url")
+            )
+            return None
         if op == "strip":
             return self.strip(q)
         if op == "sync":

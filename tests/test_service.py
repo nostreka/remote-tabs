@@ -59,12 +59,13 @@ class Document:
 
 
 class Scripted(Service):
-    """Stands in for Gecko. An operation can be held open like a slow navigation."""
+    """Stands in for Gecko. An operation can be held open, or a page can keep loading."""
 
     def __init__(self, state):
         self.calls = []
         self.containers = []
         self.hold = {}
+        self.slow = None
         self.fail = {}
         self.running = threading.Event()
         self.terminated = threading.Event()
@@ -76,7 +77,7 @@ class Scripted(Service):
         page.handle = f"window-{len(self.calls)}"
         page.tab = Document()
 
-    def perform(self, page, key, q, *, private_input=False):
+    def perform(self, page, key, q, *, private_input=False, wait=True):
         if not page.handle:
             if q["op"] != "go":
                 return {"refused": "expired"}, b""
@@ -90,6 +91,13 @@ class Scripted(Service):
             page.tab.acted = q["op"] != "go"
             raise error
         page.tab.acted = not reads(q)
+        if self.slow and q["op"] == "go":
+            page.tab.loaded, self.slow = self.slow.is_set, None
+            self.running.set()
+            return None
+        return self.arrive(page, q)
+
+    def arrive(self, page, q={"metadataOnly": True}):
         meta = {"rev": 1, "url": "https://example.org/page?q=1#x", "title": "Fixture"}
         return meta, b"" if q.get("metadataOnly") else b"pixels"
 
@@ -340,6 +348,46 @@ class ServiceTest(unittest.TestCase):
             peer.call("open", url="https://example.org/", **{"as": ended})["refused"], "revoked"
         )
         self.assertEqual(self.service.calls, ["go", "point", "point"])
+
+    def test_slow_page(self):
+        """A page that keeps loading must delay only its own tab, and a takeover, an ended run or a close meanwhile must leave the right outcome."""
+        peer = self.peer()
+        peer.hello()
+        agent, other = self.agent(peer), self.agent(peer, "t2")
+        owner = {"role": "owner", "peer": "phone"}
+        tab = self.open(peer, other)
+
+        def slow():
+            self.service.running.clear()
+            arrived = self.service.slow = threading.Event()
+            opening = peer.send("open", url="https://example.org/", **{"as": agent})
+            self.assertTrue(self.service.running.wait(5))
+            (row,) = [t for t in peer.call("catalog")["catalog"]["tabs"] if t["state"] == "opening"]
+            return arrived, opening, row["tab"]
+
+        arrived, opening, loading = slow()
+        queued = self.act(peer, agent, loading, 1)
+        self.assertEqual(peer.wait(self.act(peer, other, tab, 1))["outcome"], "done")
+        taken = peer.call("control", tab=loading, controller="owner", **{"as": owner})
+        self.assertEqual(taken["record"]["generation"], 2)
+        self.assertEqual(peer.wait(queued)["refused"], "controller")
+        first = self.act(peer, owner, loading, 2)
+        peer.call("run", peer="host", environment="env", thread="t1", run=None)
+        self.assertEqual(peer.wait(self.act(peer, other, tab, 1))["outcome"], "done")
+        self.assertTrue(peer.pending(opening) and peer.pending(first))
+        self.assertEqual(peer.call("outcome", of=opening)["outcome"]["disposition"], "dispatched")
+        arrived.set()
+        opened = peer.wait(opening)
+        self.assertEqual((opened["outcome"], opened["record"]["state"]), ("done", "live"))
+        self.assertEqual(opened["record"]["controller"], "owner")
+        self.assertEqual(peer.wait(first)["outcome"], "done")
+        self.assertLess(peer.order.index(opening), peer.order.index(first))
+
+        agent = self.agent(peer)
+        _, opening, loading = slow()
+        self.assertTrue(peer.call("close", tab=loading, generation=1, **{"as": owner})["closed"])
+        closed = peer.wait(opening)
+        self.assertEqual((closed["refused"], closed["outcome"]), ("expired", "unknown"))
 
     def test_broker_restart(self):
         """A new broker must fence the old one yet keep pages, controllers and acknowledged outcomes, without replaying input."""
