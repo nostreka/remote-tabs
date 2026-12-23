@@ -144,11 +144,12 @@ def load_kept(path):
             if item["url"]:
                 address(item["url"])
             binding(item), item["partition"], item["origin"], item["title"], item["generation"]
+            item["opener"]
             if item["size"]:
                 item["size"] = Layout(tuple(item["size"]), pinned=item["pinned"])
-        return str(uuid.UUID(kept["worker"])), int(kept["revision"]), kept["tabs"]
+        return str(uuid.UUID(kept["worker"])), int(kept["revision"]), kept["tabs"], kept["closed"]
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
-        return str(uuid.uuid4()), 0, []
+        return str(uuid.uuid4()), 0, [], []
 
 
 def store(path, value):
@@ -330,7 +331,7 @@ class Service(Home):
         # An update keeps unused tabs under the same worker and tab IDs, so
         # hosts and viewers find them again.
         self.kept_file = state / "kept"
-        self.worker, self.revision, kept = load_kept(self.kept_file)
+        self.worker, self.revision, kept, closed = load_kept(self.kept_file)
         self.records = {}
         self.runs = {}
         self.generations = 0
@@ -355,7 +356,7 @@ class Service(Home):
         self.painted = False
         # Pages opened or closed tabs that the catalog does not show yet.
         self.news = False
-        self.closed = collections.deque(maxlen=LOST_TABS)
+        self.closed = collections.deque(closed, maxlen=LOST_TABS)
         self.selected = None
         # Addresses of live and lost tabs. Firefox keeps the same ones in its
         # history beside this file. They never enter the catalog.
@@ -364,7 +365,7 @@ class Service(Home):
         self.uploads = Uploads(state)
         super().__init__(state, browser, Broker)
         for item in kept:
-            same = {k: item[k] for k in ("tab", "origin", "title")}
+            same = {k: item[k] for k in ("tab", "origin", "title", "opener")}
             self.reserve(
                 Nobody, None, {"role": "owner", "peer": None}, {}, binding(item), item["partition"],
                 item["url"], generation=item["generation"] + 1, **same,
@@ -466,6 +467,8 @@ class Service(Home):
                 return False
             pages = [(tab, page) for tab, page in self.pages.items() if page.handle]
         try:
+            if self.browser.news.exists():
+                return False  # A page opened a tab that is not listed yet.
             for tab, page in pages:
                 url = self.leave(page)
                 if not url or time.monotonic() > until:
@@ -483,7 +486,7 @@ class Service(Home):
     def keep(self):
         # Written while nothing can use these tabs any more, and deleted before
         # the first of them loads. A crash never brings back an older list.
-        same = ("tab", "peer", "environment", "thread", "partition", "origin", "title", "generation")
+        same = ("tab", "peer", "environment", "thread", "partition", "origin", "title", "generation", "opener")
         tabs = []
         for tab, record in self.records.items():
             page = self.pages[tab]
@@ -494,7 +497,8 @@ class Service(Home):
                 size=layout and layout.size,
                 pinned=bool(layout and layout.pinned),
             ))
-        store(self.kept_file, dict(worker=self.worker, revision=self.revision, tabs=tabs))
+        kept = dict(worker=self.worker, revision=self.revision, tabs=tabs, closed=list(self.closed))
+        store(self.kept_file, kept)
 
     def bring_back(self):
         if self.broker and not self.draining:
@@ -1441,7 +1445,7 @@ class Service(Home):
                 who = {k: base[k] for k in ("peer", "environment", "thread")}
                 who.update(role="executor", generation=0)
                 job = self.reserve(
-                    Nobody(), None, who, {}, opener.key, opener.scope, None,
+                    Nobody, None, who, {}, opener.key, opener.scope, None,
                     state="opening", opener=base["tab"], front=front, **held,
                 )
                 page = job.page = job.view = self.pages[job.tab]

@@ -670,6 +670,10 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(peer.wait(self.act(peer, agent, tab, 3))["outcome"], "done")
         peer.call("run", **finish)
         time.sleep(0.4)
+        gone = dict(tab="gone", peer="host", environment="env", thread="t1")
+        with self.service.guard:
+            self.service.records[blank]["opener"] = tab
+            self.service.closed.append(gone)
         self.assertTrue(hold())
 
         for _ in range(2):  # The first new runtime fails its trial.
@@ -684,6 +688,7 @@ class ServiceTest(unittest.TestCase):
             self.assertEqual(again["worker"], hello["worker"])
             tabs = {t["tab"]: t for t in again["catalog"]["tabs"]}
             self.assertEqual((tabs[tab]["title"], tabs[tab]["thread"]), ("Fixture", "t1"))
+            self.assertEqual((tabs[blank]["opener"], again["catalog"]["closed"]), (tab, [gone]))
             self.assertEqual(self.service.calls, [])
         agent = self.agent(peer)
         self.maintain("release")
