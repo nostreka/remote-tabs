@@ -152,6 +152,9 @@ async function request(q, valid, before) {
   // The host sets a waiting request aside. It takes no turn from the others.
   // A held button cannot wait for them.
   if (q.wait || q.op === 'grab') return send(q)
+  // A click waits for nothing. What the pointer is over needs no picture either,
+  // so it takes no turn from one.
+  if (['hover', 'leave', 'point'].includes(q.op)) return valid('send') ? send(q) : undefined
   if (busy >= 2) await new Promise(resolve => (q.op === 'strip' ? prefetch : actions).push(resolve))
   else busy++
   try {

@@ -791,6 +791,27 @@ class Settle(unittest.TestCase):
                 self.assertEqual(v.settle(attempt), outcome == "done", outcome)
                 self.assertEqual(len([q for q in v.sent if q["op"] == "key"]), attempt)
 
+    def test_click_waits_for_nothing(self):
+        """A click must leave at once, also while Firefox still answers what the pointer was over before and that it left."""
+        with self.viewer() as v:
+            gate = v.rules["hover"] = v.rules["leave"] = threading.Event()
+            try:
+                v.pointer((LEFT, PLAIN))
+                v.until(lambda: any(q["op"] == "hover" for q in v.sent))
+                tap = """const view = document.getElementById('view'), r = document.getElementById('stage').getBoundingClientRect()
+                    const at = { clientX: r.x + r.width * arguments[0] / 1280, clientY: r.y + r.width * arguments[1] / 1280, bubbles: true }
+                    for (const type of ['pointerdown', 'pointerup', 'pointerleave', 'click'])
+                      view.dispatchEvent(new window.PointerEvent(type, { ...at, isPrimary: true, pointerType: 'touch' }))"""
+                v.content(tap, LEFT, BUTTON)
+                v.until(lambda: self.page("return window.wrappedJSObject.clicks") == 1, 5)
+                pointing = lambda: [q["op"] for q in v.sent if q["op"] in ("hover", "leave", "point")]
+                self.assertEqual(pointing(), ["hover", "leave", "point"])
+                # The question about a point that the view does not list is part of the click.
+                v.content(tap, 900, BUTTON)
+                v.until(lambda: pointing()[3:] == ["leave", "hover"], 5)
+            finally:
+                gate.set()
+
     def test_nothing_to_wait_for(self):
         """An empty queue is settled at once, also while the view waits for the page to change or a question stays open."""
         with self.viewer() as v:
