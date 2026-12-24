@@ -41,8 +41,8 @@ const SEED = '\u200b'.repeat(4)
 // remote caret, so the OS can compose text, correct a word and offer paste.
 // It sends each change in order, and the result arrives as pixels.
 export class RichEditor {
-  constructor({ id, x = 0, y = 0 }, origin, send, report) {
-    Object.assign(this, { send, report, held: [] })
+  constructor({ id, x = 0, y = 0 }, origin, send, report, settle) {
+    Object.assign(this, { send, report, settle, held: [] })
     const el = (this.el = document.createElement('textarea'))
     Object.assign(el, { id: 'edit', className: 'rich', rich: this, remoteId: id, confirmed: false })
     el.field = { id }
@@ -121,7 +121,10 @@ export class RichEditor {
   paste(text) {
     text = text.replace(/\r\n?/g, '\n')
     if (!text) return
-    if (text.length > 16000) return this.report(t('Paste at most 16,000 characters at once.', 'Wklej naraz najwyżej 16 000 znaków.'), true)
+    if (text.length > 16000) {
+      this.settle.lose()
+      return this.report(t('Paste at most 16,000 characters at once.', 'Wklej naraz najwyżej 16 000 znaków.'), true)
+    }
     this.put({ op: 'insert', text, paste: true })
     this.reseed()
   }

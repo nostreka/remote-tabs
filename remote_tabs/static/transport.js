@@ -32,6 +32,14 @@ export let handOver = null
 export let picked
 // Says whether the field that the application asked for is on the page.
 export let revealed = () => {}
+// Says whether everything the person did has reached the page.
+export let settled = () => {}
+// Whether the application asks for that.
+export let settles = false
+// What the host said to each command, also if nobody waits for it any more.
+export const replies = new WeakMap()
+// The commands that have left this view.
+export const left = new WeakSet()
 // Every resize of the page gets a new number. The host refuses a position
 // that was read from another shape.
 let shape
@@ -60,7 +68,14 @@ function channel() {
       // The application numbers its requests, so it can tell a late answer apart.
       revealed = ({ kept, attempt }, found) =>
         port.postMessage({ type: 'revealed', kept, found, ...(attempt === undefined ? {} : { attempt }) })
+      settles = interactive && event.data.settle === true
+      if (settles) port.postMessage({ type: 'settleReady' })
+      settled = (attempt, ok) => port.postMessage({ type: 'settled', attempt, ok })
       port.onmessage = ({ data }) => {
+        if (settles && data?.type === 'settle') {
+          updates.dispatchEvent(new CustomEvent('settle', { detail: data.attempt }))
+          return
+        }
         if (interactive && data?.type === 'reveal') {
           updates.dispatchEvent(new CustomEvent('reveal', { detail: { kept: data.kept, attempt: data.attempt } }))
           return
@@ -153,6 +168,7 @@ async function request(q, valid, before) {
 }
 async function send(q) {
   const sent = performance.now()
+  left.add(q)
   const raw = await (await transport)(q)
   return { raw, elapsed: performance.now() - sent }
 }
@@ -176,10 +192,11 @@ export async function exchange(q, lag, valid) {
   const transfer = await request(q, valid, before)
   if (!transfer) return
   const { raw, elapsed } = transfer
-  if (lag) await delay()
-  if (!valid()) return
   const size = new DataView(raw).getUint32(0)
   const r = JSON.parse(decoder.decode(new Uint8Array(raw, 4, size)))
+  replies.set(q, r)
+  if (lag) await delay()
+  if (!valid()) return
   if (r.refused) throw Error(r.refused)
   // Use real transfers, excluding our queue, simulated RTT and host render.
   // A 2 MB strip needs about 170 ms at 12 MB/s. Leave headroom before

@@ -1144,7 +1144,7 @@ class HomeTest(unittest.TestCase):
             # A segmented code can move to the next digit. It must stop at an
             # unrelated input, even when a third key arrived before the reply.
             viewer.content('this.click("Code")')
-            wait("document.querySelector('#edit.confirmed')?.maxLength === 1")
+            wait("document.querySelector('#edit.confirmed')?.ariaLabel === 'One-time code'")
             viewer.content("""
                 for (const key of "378") {
                     if (document.activeElement.dispatchEvent(new KeyboardEvent(
