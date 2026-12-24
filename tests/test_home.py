@@ -2221,6 +2221,110 @@ class HomeTest(unittest.TestCase):
                     # Nothing goes on reporting a button that is up.
                     self.assertFalse([1 for op, _, _ in drag((700, 500)) if op == "grab"])
 
+    def test_tap(self):
+        """A finger clicks once on anything in the page. A protected field takes no click, also if it appears only after the question."""
+        cross = self.site("www.two.test") + "drag"
+        with self.drags() as d, self.shown(d) as (look, drag):
+            def tap(x, v, frame=False, log="DUC"):
+                d["content"]("window.eval('state').log = ''", frame=frame)
+                ops = [op for op, _, _ in drag((x, v), kind="touch", ms=0) if op != "sync"]
+                self.assertEqual(d["state"](frame)["log"], log)
+                return ops
+
+            for name, x, v in [("canvas", 700, 150), ("map", 200, 150), ("text", 60, 272), ("nothing", 900, 600)]:
+                with self.subTest(name):
+                    tap(x, v)
+            with self.subTest("a listed control needs no question"):
+                ops = tap(60, 352)
+                self.assertNotIn("hover", ops[: ops.index("point")])
+            with self.subTest("two taps in a row"):
+                d["content"]("window.eval('state').log = ''")
+                look("""const view = page.getElementById('view'), r = page.getElementById('stage').getBoundingClientRect()
+                    for (const x of [600, 700]) for (const name of ['pointerdown', 'pointerup', 'click'])
+                      view.dispatchEvent(new page.defaultView.PointerEvent(name,
+                        { bubbles: true, isPrimary: true, pointerType: 'touch', clientX: r.x + x, clientY: r.y + 150 }))""")
+                time.sleep(0.5)
+                self.assertEqual(d["state"]()["log"], "DUCDUC")
+
+            secret = """document.body.insertAdjacentHTML('beforeend',
+                '<input type=password style="z-index:9;left:560px;top:20px;width:200px;height:200px">')
+                const secret = document.body.lastChild"""
+            asleep = "return document.activeElement === document.body"
+            with self.subTest("protected"):
+                d["content"](secret)
+                time.sleep(0.3)
+                self.assertNotIn("point", tap(700, 150, log=""))
+                self.assertTrue(d["content"](asleep))
+                self.assertTrue(look("return page.getElementById('status').matches('.warn')"))
+            with self.subTest("protected after the question"):
+                d["content"]("""const secret = document.querySelector('[type=password]')
+                    secret.hidden = true
+                    document.addEventListener('mousemove', e => e.clientX > 0 && window.setTimeout(() => (secret.hidden = false)))""")
+                time.sleep(0.3)
+                self.assertIn("point", tap(700, 150, log=""))
+                self.assertTrue(d["content"](asleep))
+
+            d["content"]("""document.body.innerHTML = '<iframe style="left:40px;top:10px;border:0;width:1000px;height:600px"></iframe>'
+                document.querySelector('iframe').src = arguments[0]""", cross)
+            for _ in range(100):
+                if d["command"](d["owner"], d["tab"], op="sync", rev=d["view"]["rev"], y=0, frame=0).get("drags"):
+                    break
+                time.sleep(0.05)
+            time.sleep(0.5)
+            for name, x, v in [("canvas", 700, 150), ("map", 200, 150)]:
+                with self.subTest(name, frame=True):
+                    tap(40 + x, 10 + v, frame=True)
+
+    def test_no_tap(self):
+        """The end of a drag or a scroll and a gesture with two fingers click nothing."""
+        down, up = "pointerDown", "pointerUp"
+        with self.drags() as d, self.shown(d) as (look, drag):
+            def clear():
+                d["content"]("window.eval('state').log = ''")
+
+            clear()
+            drag((200, 150), (180, 140), (200, 150), kind="touch")
+            self.assertEqual(d["state"]()["log"], "DU")
+            for name, first, beside in [
+                ("the second on a canvas", (900, 600), [None, None, (700, 150), down, up]),
+                ("the second on a link", (900, 600), [None, None, (60, 352), down, up]),
+                ("the first on a canvas", (700, 150), [None, None, (900, 600), down, up]),
+                ("the second lifts last", (700, 150), [None, None, (900, 600), down, None, None, None, up]),
+            ]:
+                with self.subTest(name):
+                    clear()
+                    drag(first, first, first, first, kind="touch", ms=60, beside=beside)
+                    self.assertEqual(d["state"]()["log"], "")
+            drag((700, 150), kind="touch", ms=0)
+            self.assertEqual(d["state"]()["log"], "DUC")
+
+            d["content"]("document.body.style.cssText = 'height:9000px; overflow:visible'")
+            time.sleep(0.5)
+            # The page still glides when the finger lands, on the empty page, a link and a canvas.
+            for x, v in [(900, 600), (60, 352), (700, 150)]:
+                with self.subTest("a scroll", x=x):
+                    look("page.getElementById('view').scrollTop = 0")
+                    time.sleep(0.5)
+                    clear()
+                    look("""const view = page.getElementById('view')
+                        const glide = page.defaultView.setInterval(() => (view.scrollTop += 1), 10)
+                        view.addEventListener('pointerdown', () => page.defaultView.clearInterval(glide), { once: true })""")
+                    time.sleep(0.2)
+                    drag((x, v), kind="touch", ms=0)
+                    self.assertGreater(look("return page.getElementById('view').scrollTop"), 0)
+                    self.assertEqual(d["state"]()["log"], "")
+            drag((900, 600), kind="touch", ms=0)
+            self.assertEqual(d["state"]()["log"], "DUC")
+
+    def test_tap_older_worker(self):
+        """With a worker that doesn't announce taps, a finger reaches only what the view lists."""
+        with self.drags() as d, self.shown(d, strip=("taps",)) as (_, drag):
+            d["content"]("window.eval('state').log = ''")
+            drag((700, 150), kind="touch", ms=0)
+            self.assertEqual(d["state"]()["log"], "")
+            drag((60, 352), kind="touch", ms=0)
+            self.assertEqual(d["state"]()["log"], "DUC")
+
     def test_refused_heartbeat(self):
         """A viewer whose reports are refused ends its drag and falls silent."""
         refuse = set()

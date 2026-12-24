@@ -2183,6 +2183,8 @@ class Service(Home):
                 meta["menus"] = True
                 # A drag can press the button in the page and move it live.
                 meta["grabs"] = True
+                # A finger can tap anything, not only what the view lists.
+                meta["taps"] = True
             meta["ms"] = round((time.monotonic() - job.started) * 1000, 1)
             meta = self.finish(job, meta)
             if self.failed:
