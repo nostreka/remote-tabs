@@ -43,6 +43,14 @@ const site = () => {
   return isNullPrincipal ? 'null' : originNoSuffix
 }
 
+// Whether a fixed box inside it belongs to it, and not to the view.
+const holdsFixed = style =>
+  ['transform', 'translate', 'rotate', 'scale', 'perspective', 'filter', 'backdropFilter'].some(
+    key => style[key] !== 'none'
+  ) ||
+  /strict|content|layout|paint/.test(style.contain) ||
+  /transform|translate|rotate|scale|perspective|filter/.test(style.willChange)
+
 // Whether a person can get to see it by scrolling. The clips in map() end at the
 // view and at every scrolling panel, so they can't tell that. A collapsed section
 // keeps its fields at full size and only cuts them off.
@@ -51,10 +59,12 @@ function shown(el) {
   if (right <= left || bottom <= top || !exposed(el)) return false
   let { position } = getComputedStyle(el)
   for (let node = parent(el); node && node !== root && node !== document.body; node = parent(node)) {
-    if (position === 'fixed') return true
     const style = getComputedStyle(node)
-    // An absolute box ignores what clips the boxes between it and its container.
-    if (position === 'absolute' && style.position === 'static' && style.transform === 'none') continue
+    // It has no box of its own, so it cuts nothing off.
+    if (style.display === 'contents') continue
+    // An absolute or fixed box ignores what clips the boxes between it and its container.
+    const free = position === 'fixed' || (position === 'absolute' && style.position === 'static')
+    if (free && !holdsFixed(style)) continue
     position = style.position
     if (style.overflowX === 'visible' && style.overflowY === 'visible') continue
     const r = node.getBoundingClientRect()
@@ -183,22 +193,25 @@ function seekField(q) {
   let inner = []
   store.sought = []
   const known = store.kept.get(q.kept)
+  const elsewhere = !kind && depth && path[depth - 1] !== site()
   // Many sites render a form again and drop the old nodes. A hidden one stays.
   if (known && (known.isConnected || !details)) {
     if (known.isConnected && shown(known)) {
       if (known.localName === 'iframe') inner = [known]
       else store.sought = [[known]]
     }
+  } else if (elsewhere && document.readyState === 'loading' && document.URL !== 'about:blank') {
+    // The page of another site is arriving here already, so nothing in it can fit.
   } else if (arriving()) {
     // The first of two can look like the only one.
     return { refused: 'changed' }
-  } else if (kind || !depth || path[depth - 1] === site()) {
+  } else if (!elsewhere) {
     if (kind) store.sought = fieldsOfKind(kind)
     const here = details && depth === path.length
     for (const el of elements()) {
       if (store.sought.length > 1 || late()) break
       if (here && fits(el, details)) store.sought.push([el])
-      if (el.localName === 'iframe' && depth < (kind ? 4 : path.length)) inner.push(el)
+      if (el.localName === 'iframe' && depth < (kind ? 4 : path.length) && shown(el)) inner.push(el)
       if (inner.length > q.left) return { refused: 'changed' }
     }
   }
@@ -206,7 +219,7 @@ function seekField(q) {
   const frames = []
   store.frames ??= new Map()
   for (const el of inner) {
-    const frame = shown(el) && frameView(el)
+    const frame = frameView(el)
     if (!frame) continue
     store.frames.set(frame.id, el)
     frames.push(frame)

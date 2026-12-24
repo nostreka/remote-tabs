@@ -90,7 +90,8 @@ const choices = new Choices(surface, enqueue, list => {
 })
 const finder = new Finder(surface, enqueue, report, activity)
 // The page takes nothing else while it asks a question.
-const fieldState = () => (empty ? 'empty' : valid() && $('question').hidden ? 'ready' : 'busy')
+const fieldState = () =>
+  down ? 'held' : empty ? 'empty' : valid() && $('question').hidden ? 'ready' : 'busy'
 const kept = new KeptField(surface, fieldState, enqueue, report)
 const id = $('url'),
   hint = $('hint')
@@ -358,6 +359,10 @@ async function pump() {
     while (queue.length) {
       const { draft, gesture, search, ...q } = queue.shift()
       if (q.op === 'sync' && q.scroll && !(await prepareJump(q))) continue
+      if (search && down) {
+        kept.answer(search)
+        continue
+      }
       const result = await perform({ ...q, ...surface.references, chain: push }, true, draft)
       if (gesture) selection.finish(gesture, result, q.y)
       if (search) kept.answer(search, result)
@@ -1004,6 +1009,7 @@ view.addEventListener('pointermove', e => {
   }
   track(e)
   if (down && begins(down, pointer)) {
+    kept.dragged()
     // The local editor of a field, or the one Firefox shows, selects by itself.
     if (grabs && !down.drag && !down.target?.field && !down.target?.rich) return startGrab(down)
     down.drag = true

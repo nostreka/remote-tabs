@@ -8,7 +8,7 @@ import os
 import threading
 import time
 import unittest
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -70,8 +70,8 @@ class Site(test_home.Site):
     pages = {}
     moved = {}
     relay = None
-    # The end of a page that has not arrived yet, and when it may.
-    rest, released = b"", threading.Event()
+    # The end of pages that have not arrived yet, and when each may.
+    rest = {}
     # Addresses that answer only when a test lets them.
     slow = {}
 
@@ -84,7 +84,7 @@ class Site(test_home.Site):
             self.send_header("Location", self.moved[self.path])
             self.end_headers()
         elif self.path in self.pages:
-            self.reply(self.pages[self.path].encode(), KINDS.get(file.suffix, "text/html"), self.rest)
+            self.reply(self.pages[self.path].encode(), KINDS.get(file.suffix, "text/html"), *self.rest.get(self.path, ()))
         elif self.path != "/" and file.is_file():
             self.reply(file.read_bytes(), KINDS[file.suffix])
         else:
@@ -94,7 +94,7 @@ class Site(test_home.Site):
         q = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.reply(self.relay(q), "application/octet-stream")
 
-    def reply(self, body, kind, rest=b""):
+    def reply(self, body, kind, rest=b"", released=None):
         self.send_response(200)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body + rest)))
@@ -102,7 +102,8 @@ class Site(test_home.Site):
         self.end_headers()
         self.wfile.write(body)
         if rest:
-            self.released.wait(10)
+            self.wfile.flush()
+            released.wait(10)
             self.wfile.write(rest)
 
 
@@ -293,12 +294,13 @@ class KeptFields(unittest.TestCase):
             # The second one of two is still on its way.
             second = f"<form name=ship action='/post'>{STREET}<button>Send</button></form>"
             Site.pages["/form"] = once
-            with patch.object(Site, "rest", second.encode()):
+            released = threading.Event()
+            with patch.object(Site, "rest", {"/form": (second.encode(), released)}):
                 self.page("window.wrappedJSObject.old = true; location.reload()")
                 self.settle("!window.wrappedJSObject.old && !!document.querySelector('[name=street]')")
                 self.assertEqual(self.page("return document.readyState"), "loading")
                 self.assert_missing(kept)
-                Site.released.set()
+                released.set()
                 self.settle("document.readyState === 'complete'")
                 self.assert_missing(kept)
             self.load("go", self.site("app.one.test") + "form")
@@ -604,6 +606,80 @@ class KeptFields(unittest.TestCase):
             self.page("document.querySelector('iframe').remove()")
             self.middle(self.reveal(password))
 
+    def test_unrelated_frame(self):
+        """A slow page of another site must cost neither the description nor the result, but a frame that can still become the right one must."""
+        ad, late = threading.Event(), threading.Event()
+        self.addCleanup(ad.set)
+        self.addCleanup(late.set)
+        note = STYLE + WATCH + "<label>Note <input name=note></label>"
+        Site.pages.update({"/note": note, "/note?2": note, "/ad": STYLE + "<p>Buy now</p>"})
+        frame = "<iframe style='width:400px;height:200px;border:0' src='%s'></iframe>"
+        Site.pages["/shop"] = STYLE + frame % (self.site("app.one.test") + "note") + frame % (self.site("www.two.test") + "ad")
+        with patch.object(Site, "rest", {"/ad": (b"<p>More</p>", ad)}), patch.object(Site, "slow", {"/note?2": late}):
+            with self.broker() as parts:
+                self.start(*parts, "form")
+                self.page("location.href = '/shop'")
+
+                def arrived():
+                    with self.home.lock, suppress(browser.BrowserError):
+                        return self.home.browser.chrome("""return tab.browsingContext.children
+                            .map(child => child.currentWindowGlobal?.documentURI.filePath).join()""") == "/note,/ad"
+
+                def until(done):
+                    end = time.monotonic() + 8
+                    while not (value := done()):
+                        self.assertLess(time.monotonic(), end)
+                        time.sleep(0.05)
+                    return value
+
+                until(arrived)
+                until(lambda: any(c["name"] == "Note" for c in self.act("inspect")["controls"]))
+                kept = self.keep("Note")["kept"]
+                self.assertTrue(self.home.pages[self.tab].fields[kept]["field"]["details"])
+                self.control()
+                again = "const f = document.querySelector('iframe'); f.replaceWith(f.cloneNode())"
+                self.page(again)
+                until(lambda: self.reveal(kept).get("found"))
+                self.assertEqual(self.page("return document.readyState"), "interactive")
+                self.assertFalse(ad.is_set())
+                # Nobody knows yet what a frame without an answer will show.
+                self.page("document.body.insertAdjacentHTML('beforeend', arguments[0])", frame % (self.site("app.one.test") + "note?2"))
+                self.page(again)
+                time.sleep(0.5)
+                self.assert_missing(kept)
+
+    def test_failed_reveal_keeps_view(self):
+        """A search that fails after its picture must not cost the viewer its document, and a size that it never saw must still reach it."""
+        with self.broker() as parts:
+            self.start(*parts, "form")
+            kept = self.act("keep", kind="password")["kept"]
+            self.page("document.body.insertAdjacentHTML('afterbegin', '<input type=password>')")
+            self.control()
+            view = lambda **q: self.command(self.owner, self.tab, self.generation, loginEditor="codepoints", **q)
+            scene = view(op="attach", room=dict(width=1280, height=800, density=2))
+            measure, resized = gecko.Gecko.reveal, []
+
+            def moved(self_, *args, **more):
+                still = args[4]
+                if resized == [True] and not still:
+                    resized.append(self.home.browser.layout.shape)
+                    self.home.browser.layout.shape += 1
+                return None if still else measure(self_, *args, **more)
+
+            def look():
+                with patch.object(gecko.Gecko, "reveal", moved):
+                    self.assertFalse(self.reveal(kept, metadataOnly=False, frame=scene["frame"])["found"])
+                return view(op="sync", rev=scene["rev"], y=0, frame=scene["frame"], wait=500)
+
+            reply = look()
+            self.assertNotIn("refused", reply)
+            self.assertNotIn("reset", reply)
+            self.assertGreater(reply["frame"], scene["frame"])
+            self.assertIsNone(reply["base"])
+            resized.append(True)
+            reply = look()
+            self.assertEqual((reply.get("reset"), reply["shape"]), (True, resized[1] + 1))
+
     def test_twin_in_another_frame(self):
         """A field with a twin in another frame must be the node itself or nothing."""
         with self.broker() as parts:
@@ -687,6 +763,9 @@ class KeptFields(unittest.TestCase):
             self.assert_missing(password)
             self.page("document.querySelectorAll('iframe').forEach((el, i) => i > 9 && el.remove())")
             self.middle(self.reveal(password))
+            # Nobody looks into hidden ones, so they don't count.
+            self.page("document.body.insertAdjacentHTML('beforeend', '<iframe style=\"display:none\"></iframe>'.repeat(70))")
+            self.middle(self.reveal(password))
 
     def test_collapsed_field(self):
         """A field in a collapsed section is not there for the person, and one in a scrolling panel is."""
@@ -706,6 +785,21 @@ class KeptFields(unittest.TestCase):
             self.page("""const shut = document.querySelector('#shut')
                 shut.style.cssText = 'height:0;overflow:hidden'
                 document.querySelector('#second').style.cssText = 'position:absolute;top:2000px'""")
+            self.assertEqual(self.page(under, *self.middle(self.reveal(password))), "second")
+            # Neither is a fixed one, unless a transform makes that box its container.
+            fixed = "document.querySelector('#second').style.cssText = 'position:fixed;top:40px;left:40px';"
+            self.page(fixed)
+            self.assertEqual(self.page(under, *self.middle(self.reveal(password))), "second")
+            for style in ("transform:translateZ(0)", "will-change:transform", "contain:paint"):
+                self.page(f"document.querySelector('#shut').style.cssText = 'position:fixed;top:100px;width:400px;height:0;overflow:hidden;{style}'")
+                self.assert_missing(password)
+                self.page("document.querySelector('#shut').style.height = '90px'")
+                self.assertEqual(self.page(under, *self.middle(self.reveal(password))), "second")
+            # An element without a box cuts nothing off.
+            self.page("""document.querySelector('#second').style.cssText = ''
+                document.querySelector('#shut').style.cssText = 'height:0;overflow:hidden'""")
+            self.assert_missing(password)
+            self.page("document.querySelector('#shut').style.cssText = 'display:contents;overflow:hidden'")
             self.assertEqual(self.page(under, *self.middle(self.reveal(password))), "second")
 
     def test_refused_keep(self):
@@ -848,11 +942,14 @@ class KeptFields(unittest.TestCase):
                     self.assertAlmostEqual(top, box[1], delta=1.5, msg=(name, y))
 
     def test_reveal_during_drag(self):
-        """The outline must move with a map that the person drags, and a search that ends meanwhile must not cost or repeat the button."""
+        """The outline must move with a map that the person drags, a search must wait for the end of a drag, and a drag of the field itself ends the outline."""
+        source = (STATIC / "kept.js").read_text()
+        Site.pages["/kept.js"] = source.replace("LIMIT = 15000", "LIMIT = 4000")
         with self.broker() as parts, ExitStack() as stack:
             self.start(*parts, "form")
             Site.pages["/map"] = STYLE + """<div id=map style="position:relative;width:400px;height:300px;overflow:hidden;background:#dde">
               <div style="position:absolute;left:50px;top:200px"><input name=pin aria-label=Pin></div></div>
+              <input type=range name=volume aria-label=Volume max=200 value=50 style="position:absolute;left:500px;top:100px">
               <div class=space></div><label>Street <input name=street></label><div class=space></div><script>
               log = ''
               let from
@@ -865,16 +962,15 @@ class KeptFields(unittest.TestCase):
               addEventListener('mouseup', () => (from = null))</script>"""
             self.load("go", self.url + "map")
             pin = self.keep("Pin")["kept"]
-            self.page("document.querySelector('[name=street]').scrollIntoView({ behavior: 'instant', block: 'center' })")
-            street = self.keep("Street")["kept"]
-            self.page("window.scrollTo({ top: 0, behavior: 'instant' })")
+            volume = self.keep("Volume")["kept"]
+            password = self.act("keep", kind="password")["kept"]
             self.control()
             viewer = stack.enter_context(self.viewer(stack, **{"network.http.max-persistent-connections-per-server": 40}))
             # Commands reach the worker in the order they left the viewer, as in the application.
             Site.pages["/parent"] = PARENT.replace("said = []", "said = []; let n = 0").replace(
                 "JSON.stringify(data.command)", "JSON.stringify({ ...data.command, n: ++n })"
             )
-            turn, sent = threading.Condition(), []
+            turn, sent, slow = threading.Condition(), [], threading.Event()
 
             def relay(q):
                 n = q.pop("n")
@@ -884,7 +980,10 @@ class KeptFields(unittest.TestCase):
                     caller = {"tab": self.tab, "generation": self.generation, "as": self.owner}
                     rid = self.send("command", command=q, **caller)
                     turn.notify_all()
-                return protocol.packet(*self.fetch(rid))[4:]
+                reply = self.fetch(rid)
+                if q["op"] == "escape":
+                    slow.wait(10)
+                return protocol.packet(*reply)[4:]
 
             self.enterContext(patch.object(Site, "relay", staticmethod(relay)))
             viewer.enter()
@@ -915,6 +1014,16 @@ class KeptFields(unittest.TestCase):
                     self.assertLess(time.monotonic(), until, (name, box, shown))
                     time.sleep(0.05)
 
+            self.assertTrue(viewer.ask(volume)[0]["found"])
+            x, y = outlined("volume")
+            pointer((x + 60, y + 8), "pointerDown", (x + 90, y + 8))
+            viewer.wait("document.getElementById('kept').hidden")
+            pointer((x + 90, y + 200), "pointerUp")
+            self.settle("window.wrappedJSObject.log.endsWith('mouseup ')")
+            self.assertTrue(viewer.content("return document.getElementById('kept').hidden"))
+            self.page("window.wrappedJSObject.log = ''")
+            first = len(sent)
+
             log = "window.wrappedJSObject.log"
             self.assertTrue(viewer.ask(pin)[0]["found"])
             before = outlined("pin")
@@ -924,18 +1033,37 @@ class KeptFields(unittest.TestCase):
             after = outlined("pin")
             self.assertEqual([round(b - a) for a, b in zip(before, after)], [60, -30])
 
-            self.assertTrue(viewer.ask(street)[0]["found"])
-            outlined("street")
-            self.assertEqual(self.page("return " + log), "mousedown ")
+            pointer("pointerUp")
+            self.settle(f"{log} === 'mousedown mouseup '")
+            self.page("window.wrappedJSObject.log = ''")
+
+            # A search that is already queued waits longer than it may look.
+            answers, before = len(viewer.said()), len(sent)
+            viewer.content("""document.getElementById('view')
+                .dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))""")
+            viewer.tell("window.wrappedJSObject.ask(arguments[0])", password)
+            pointer((200, 60), "pointerDown", (230, 60))
+            self.settle(f"{log} === 'mousedown '")
+            slow.set()
+            time.sleep(4.5)
+            self.assertEqual((self.page("return " + log), len(viewer.said())), ("mousedown ", answers))
+            self.assertNotIn("reveal", [q["op"] for q in sent[before:]])
             # The same drag goes on, and the button goes up once.
             pointer((250, 40))
             self.settle("document.querySelector('#map > div').style.transform === 'translate(50px, -20px)'")
             pointer("pointerUp")
-            self.settle(f"{log} !== 'mousedown '")
-            time.sleep(0.5)
+            until = time.monotonic() + 8
+            time.sleep(1)
+            self.page("document.querySelector('[name=street]').insertAdjacentHTML('afterend', '<input type=password name=secret>')")
+            while len(viewer.said()) == answers:
+                self.assertLess(time.monotonic(), until)
+                time.sleep(0.05)
+            self.assertTrue(viewer.said()[-1]["found"])
+            outlined("secret")
+            self.assertGreater(self.page("return scrollY"), 500)
             self.assertEqual(self.page("return " + log), "mousedown mouseup ")
-            self.assertEqual([q["step"] for q in sent if q["op"] == "grab" and q["step"] != "move"], ["start", "end"])
-            outlined("street")
+            steps = [q["step"] for q in sent[first:] if q["op"] == "grab" and q["step"] != "move"]
+            self.assertEqual(steps, ["start", "end"] * 2)
 
 
 if __name__ == "__main__":

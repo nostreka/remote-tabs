@@ -1829,7 +1829,7 @@ class Service(Home):
                 return None
             return base.tab.gecko.reveal(kept, item["field"], list(base.fields), meta["rev"], still)
 
-        meta = {}
+        meta, known = {}, (page.tab.rev, page.tab.shape)
         # Scrolling can make a page load another one or change its size. Measure
         # again in the same document, shape and place that the picture shows.
         for _ in range(2):
@@ -1853,8 +1853,9 @@ class Service(Home):
                 if exc.args[0] not in ("changed", "no such frame"):
                     raise
                 meta = {}
-            # The viewer never gets this picture, so the next one starts afresh.
-            page.tab.clear()
+            # The viewer never gets this picture. It still has the document and shape from before.
+            page.forget_pixels()
+            page.tab.rev, page.tab.shape = known
         return (meta if "refused" in meta else {"found": False, "reason": "changed"}), b""
 
     def places(self):

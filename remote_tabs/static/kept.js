@@ -14,7 +14,8 @@ const PATIENCE = 3000,
   AGAIN = 500
 
 export class KeptField {
-  // The state is 'ready', 'empty' for a tab without a page, or 'busy'.
+  // The state is 'ready', 'empty' for a tab without a page, 'held' while the
+  // person holds the button down, or 'busy'.
   constructor(surface, state, send, report) {
     Object.assign(this, { surface, state, send, report, wanted: null, asked: null, box: null })
     const el = (this.el = document.createElement('div'))
@@ -24,17 +25,21 @@ export class KeptField {
     updates.addEventListener('reveal', ({ detail }) => {
       // A newer request ends the one before it, which needs no answer then.
       this.clear()
-      clearTimeout(this.limit)
-      this.wanted = { ...detail }
-      this.limit = setTimeout(() => this.end(false), LIMIT)
+      clearInterval(this.clock)
+      this.wanted = { ...detail, left: LIMIT }
+      let last = performance.now()
+      this.clock = setInterval(() => {
+        const passed = performance.now() - last
+        last += passed
+        this.tick(passed)
+      }, AGAIN)
       this.seek()
     })
     // A finger that starts a scroll here ends with pointercancel, not with a
     // tap. The click of a tap comes late and can claim to be a mouse's.
-    let pressed = false
-    view.addEventListener('pointerdown', e => (pressed = this.under(e)), true)
-    view.addEventListener('pointercancel', () => (pressed = false), true)
-    view.addEventListener('pointerup', e => pressed && this.under(e) && this.clear(), true)
+    view.addEventListener('pointerdown', e => (this.pressed = this.under(e)), true)
+    view.addEventListener('pointercancel', () => (this.pressed = false), true)
+    view.addEventListener('pointerup', e => this.pressed && this.under(e) && this.clear(), true)
     view.addEventListener('input', () => this.clear(), true)
     view.addEventListener('keydown', e => {
       if (e.key?.length === 1 && !e.ctrlKey && !e.metaKey) this.clear()
@@ -45,9 +50,21 @@ export class KeptField {
   // One search at a time. It always ends, and the application hears how.
   end(found) {
     clearTimeout(this.timer)
-    clearTimeout(this.limit)
+    clearInterval(this.clock)
     revealed(this.wanted, found)
     this.wanted = null
+  }
+  // The page must not jump away under a drag, so the search waits for its end.
+  // That time doesn't count.
+  tick(passed) {
+    const { wanted } = this
+    if (this.state() === 'held') {
+      if (wanted.since != null) wanted.since += passed
+    } else if ((wanted.left -= passed) <= 0) this.end(false)
+  }
+  // Whoever drags the field has found it.
+  dragged() {
+    if (this.pressed) this.clear()
   }
   // The page or the connection is gone, and with it every queued command.
   stop() {
@@ -63,7 +80,7 @@ export class KeptField {
     clearTimeout(this.timer)
     if (!this.wanted || this.asked) return
     const state = this.state()
-    if (state !== 'busy') this.wanted.since ??= performance.now()
+    if (state === 'ready' || state === 'empty') this.wanted.since ??= performance.now()
     if (state === 'ready') {
       this.asked = { wanted: this.wanted }
       this.send({ op: 'reveal', kept: this.wanted.kept, search: this.asked })
@@ -72,7 +89,7 @@ export class KeptField {
   later() {
     const { since } = this.wanted
     const patience = this.surface.scene?.loading ? LOADING : PATIENCE
-    if (since != null && performance.now() - since > patience) this.end(false)
+    if (this.state() !== 'held' && since != null && performance.now() - since > patience) this.end(false)
     else this.timer = setTimeout(() => this.seek(), AGAIN)
   }
   answer(search, r) {

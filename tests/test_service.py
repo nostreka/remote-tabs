@@ -76,6 +76,7 @@ class Document:
     def __init__(self):
         self.acted = False
         self.rev = 1
+        self.shape = 0
 
     def clear(self):
         pass
