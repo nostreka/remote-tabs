@@ -26,10 +26,18 @@ function loginEdit(el, text, start, end, paste) {
 // The OS handles IME, shortcuts and selection in a real local form control.
 // Only send text once Gecko has acknowledged the intended, editable field.
 export class Editor {
-  constructor(surface, send, report) {
-    Object.assign(this, { surface, send, report })
+  constructor(surface, send, report, settle) {
+    Object.assign(this, { surface, send, report, settle })
+  }
+  // A word that the system still composes. It counts as it stands now.
+  flush() {
+    const editor = this.el?.rich || this.el
+    if (!editor?.composing) return
+    editor.composing = false
+    editor.changed()
   }
   close() {
+    if (this.el?.digits) this.settle.lose()
     this.el?.rich?.close()
     if (this.el?.field.login) {
       this.el.value = ''
@@ -77,6 +85,7 @@ export class Editor {
       el.range = null
       this.login(el, text, start, el.masked - tail, false)
     }
+    el.changed = changed
     el.oninput = e => {
       if (!e.isComposing && !el.composing) changed()
     }
@@ -165,7 +174,9 @@ export class Editor {
   }
   advance(id, reply) {
     const el = this.el
-    if (el?.remoteId !== id || el.digits == null || document.activeElement !== el) return
+    if (el?.remoteId !== id || el.digits == null) return
+    // The application takes the focus away while it waits for the last input.
+    if (document.activeElement !== el && !this.settle.asked) return
     const { digits, submit } = el
     el.digits = null
     if (reply.focus?.login === 'otp' && reply.focus.limit === 1 && !reply.focus.length) {
@@ -176,7 +187,10 @@ export class Editor {
         this.el.submit = submit
         return
       }
-    } else if (reply.changed || digits) return
+    } else if (reply.changed || digits) {
+      if (digits) this.settle.lose()
+      return
+    }
     if (submit) this.send(this.key(this.el, 'Enter', false))
   }
   // The next field can already own focus. Finish this specific draft even
@@ -215,6 +229,7 @@ export class Editor {
         const action = loginEdit(el, change.text, start + change.start, to, change.paste)
         if (!action) {
           this.report(tooLong, true)
+          this.settle.lose()
           break
         }
         commands.push(action)
@@ -230,6 +245,7 @@ export class Editor {
     if (el.dirty) {
       if (f.value.length - (end - start) + typed.length > el.maxLength) {
         this.report(tooLong, true)
+        this.settle.lose()
       } else {
         el.setRangeText(typed, start, end, 'end')
         el.setSelectionRange(start + anchor, start + caret)

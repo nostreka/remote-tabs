@@ -64,10 +64,15 @@ function render() {
   $('forget').textContent = failed && !picker ? t('Close', 'Zamknij') : t('Cancel', 'Anuluj')
 }
 
+// The files on their way to the page, or those that did not get there. Every
+// try is a turn of its own.
+export const transfer = () => job && { turn: job.turn, failed: job.failed }
+
 async function run(current) {
   const { files, target } = current
   const live = () => job === current && !current.failed
   current.failed = null
+  current.turn = {}
   render()
   const pending = new Set()
   let failure
