@@ -738,6 +738,18 @@ function dragFrame() {
   })
 }
 
+// A native slider in a hidden tab returns to its old value as soon as the pointer moves.
+// A press on its track moves it to the same place, as long as the press is on the slider.
+function sliderEnd(q) {
+  const el = at(q.x, q.v)
+  if (!desktop || !document.hidden || !el?.matches('input[type=range]')) return null
+  const r = el.getBoundingClientRect()
+  const inside = (value, low, high) => Math.min(Math.max(value, low + 1), high - 1)
+  const x = inside(q.endX, r.left, r.right),
+    v = inside(q.endY, r.top, r.bottom)
+  return at(x, v) === el ? { x, v } : null
+}
+
 async function mouseDrag(q) {
   let { x, v } = q
   const checkEnd = () => {
@@ -748,6 +760,8 @@ async function mouseDrag(q) {
   const refused = checkEnd()
   if (refused) return { refused }
   if (x === q.endX && v === q.endY) return { refused: 'distance' }
+  const slider = sliderEnd(q)
+  if (slider) ({ x, v } = slider)
   store.pointer = null
   let pressed = true
   let complete = false
@@ -770,7 +784,7 @@ async function mouseDrag(q) {
   try {
     // Firefox generates a click on release unless the press also has count zero.
     mouse('mousedown', x, v, 1, 0)
-    for (let i = 1; i <= 10; i++) {
+    for (let i = 1; i <= 10 && !slider; i++) {
       if (q.interrupted) return interrupted('dialog')
       if (!(await dragFrame())) return interrupted('timeout')
       if (q.interrupted) return interrupted('dialog')
