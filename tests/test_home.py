@@ -2854,6 +2854,100 @@ class HomeTest(unittest.TestCase):
             self.assertEqual(command(owner, tab, op="inspect")["refused"], "expired")
             self.assertEqual(len(call("catalog")["catalog"]["tabs"]), 2)
 
+    def test_personal(self):
+        """A personal page must keep its document and storage through an invitation, keep its windows from the agent, and leave nothing behind once closed."""
+        with self.broker() as (home, call, agent, command):
+            who = agent("host", "a")
+            owner = {"role": "owner", "peer": "phone"}
+            mine = {"as": owner}
+            call("settings", scope="shared", revision=0, **mine)
+            shared = call("open", url=self.url, **{"as": who})["tab"]
+
+            def page(tab, code):
+                with home.lock:
+                    select(home.browser, home.pages[tab].handle, home.pages[tab].id)
+                    return home.browser.content("return window.wrappedJSObject.eval(arguments[0])", code)
+
+            def tabs():
+                return {r["tab"]: r for r in call("catalog")["catalog"]["tabs"]}
+
+            def containers():
+                with home.lock:
+                    return home.browser.window(
+                        """return w.ContextualIdentityService.getPublicIdentities().map(x => x.name)
+                            .filter(x => x?.startsWith("remote-tabs-personal-")).length"""
+                    )
+
+            def cookies():
+                with home.lock:
+                    return home.browser.window("return Services.cookies.cookies.filter(c => c.name === 'mine').length")
+
+            page(shared, "localStorage.n = 5; 0")
+            tab = call("personal", ref="open", url=self.url, **mine)["tab"]
+            view = command(owner, tab, op="attach")
+            self.assertIn("Count 0", view["text"])
+            self.assertEqual((view["loginScope"], view["record"]["partition"]), ("thread", "thread"))
+            document = "document.querySelector('input,textarea').value"
+            page(tab, "document.cookie = 'mine=1'; window.kept = 7; " + document + " = 'Half a sentence'; scrollTo(0, 300); 0")
+            self.assertEqual(command(who, tab, op="inspect")["refused"], "expired")
+
+            target = dict(peer="host", environment="env", thread="a")
+            invite = lambda generation, to: call("invite", tab=tab, generation=generation, target=to, **mine)
+            self.assertEqual(invite(1, target)["record"]["generation"], 2)
+            self.assertEqual(command(who, tab, op="inspect")["y"], 300)
+            call("control", tab=tab, controller="executor", generation=2, **mine)
+            page(tab, """scrollTo(0, 0); document.body.insertAdjacentHTML('afterbegin', '<button id=w>Window</button>')
+                document.getElementById('w').onclick = () => window.open('/frame'); 0""")
+            scene = command(who, tab, op="inspect")
+            button = next(x for x in scene["controls"] if x["name"] == "Window")
+            click = dict(op="point", rev=scene["rev"], y=scene["y"], frame=0, metadataOnly=True)
+            reply = command(who, tab, 3, **click, **{k: button[k] for k in ("x", "v", "id")})
+            self.assertEqual(reply["outcome"], "done", reply)
+            until = time.monotonic() + 5
+            while not (new := tabs().keys() - {tab, shared}) and time.monotonic() < until:
+                time.sleep(0.05)
+            (popup,) = new
+            record = tabs()[popup]
+            self.assertEqual(
+                [record[k] for k in ("peer", "controller", "owner", "opener", "personal")],
+                ["@personal", "owner", "phone", tab, True],
+            )
+            self.assertEqual(command(who, popup, op="inspect")["refused"], "expired")
+            self.assertEqual(page(popup, "document.cookie"), "mine=1")
+
+            record = invite(3, None)["record"]
+            self.assertEqual((record["controller"], record["owner"], record["peer"]), ("owner", "phone", "@personal"))
+            self.assertEqual(command(who, tab, op="inspect")["refused"], "expired")
+            self.assertEqual(page(tab, "[kept, " + document + "].join()"), "7,Half a sentence")
+
+            # Text that only the page knows keeps it in Firefox. Without any it can go and come back.
+            def sleep(on):
+                home.pages[on].recheck = "asked"
+                home.sleep(service.Job(service.Nobody, None, "sleep", on, page=home.pages[on]))
+                return home.pages[on].handle is None
+
+            while tabs()[popup]["state"] != "live" and time.monotonic() < until + 10:
+                time.sleep(0.05)
+            self.assertTrue(sleep(popup))
+            self.assertIn(popup, tabs())
+            again = command(owner, popup, op="attach")
+            self.assertEqual((again["url"], again["reset"]), (self.url + "frame", True))
+            self.assertEqual(page(popup, "document.cookie"), "mine=1")
+            page(tab, "setTimeout(() => confirm('Leave?'), 0); 0")
+            time.sleep(0.3)
+            self.assertFalse(sleep(tab))
+
+            # The storage goes with the last page that uses it.
+            self.assertEqual((containers(), cookies()), (1, 1))
+            call("close", tab=tab, **mine)
+            self.assertEqual((containers(), cookies()), (1, 1))
+            call("close", tab=popup, **mine)
+            until = time.monotonic() + 5
+            while cookies() and time.monotonic() < until:
+                time.sleep(0.05)
+            self.assertEqual((containers(), cookies()), (0, 0))
+            self.assertEqual(page(shared, "localStorage.n"), "5")
+
     def test_kept_sign_ins(self):
         """A sign-in must reach every thread only after the person chose to keep it, survive a restart, and end for one site or all without touching a thread's own logins."""
         one, two = self.site("app.one.test"), self.site("www.two.test")

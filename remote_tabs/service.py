@@ -26,7 +26,7 @@ from urllib.parse import urlsplit
 
 from .browser import LOAD_POLL, BrowserError, Layout
 from .gecko import Gecko
-from .home import IDLE_SECONDS, SCOPES, Client, Home, Page, locale, open_tab
+from .home import IDLE_SECONDS, PERSONAL, SCOPES, Client, Home, Page, container, locale, open_tab
 from .home import select as select_tab
 from .protocol import MAX_TRAIL, address, command, packet
 from .tab import Tab
@@ -36,7 +36,7 @@ PROTOCOL = 1
 MAX_QUEUE = 32
 LEDGER = 16384
 # A page nobody used for this long closes by itself, unless the owner controls
-# it or it holds edits.
+# it or it holds edits. A personal page leaves Firefox and loads on its next use.
 UNUSED_SECONDS = 4 * 60 * 60
 # An update may restart Firefox under tabs nobody used for this long. They come
 # back at the same addresses.
@@ -85,6 +85,14 @@ def name(value, limit=512):
     return value
 
 
+def thread_key(q):
+    """The host, environment and thread of an agent. A personal page has none of them."""
+    key = name(q["peer"]), name(q["environment"]), name(q["thread"])
+    if key[0] == PERSONAL:
+        raise ValueError()
+    return key
+
+
 def caller(q):
     who = q["as"]
     if type(who) is not dict:
@@ -97,12 +105,9 @@ def caller(q):
     generation = who["generation"]
     if type(generation) is not int:
         raise ValueError()
+    peer, environment, thread = thread_key(who)
     return dict(
-        role="executor",
-        peer=name(who["peer"]),
-        environment=name(who["environment"]),
-        thread=name(who["thread"]),
-        generation=generation,
+        role="executor", peer=peer, environment=environment, thread=thread, generation=generation
     )
 
 
@@ -113,6 +118,11 @@ def viewing(who):
 
 def binding(item):
     return item["peer"], item["environment"], item["thread"]
+
+
+def reserved(record):
+    """Whether the owner keeps this page. On a personal one only private control says so."""
+    return record["controller"] == "owner" and (record["private"] or not record.get("personal"))
 
 
 def reads(q):
@@ -174,6 +184,11 @@ def load_kept(path):
             if "returned" in item:
                 name(item["returned"], REQUEST_NAME)
             keeps(item)
+            if item["peer"] == PERSONAL:
+                # An earlier worker keeps the page without this part. Then any owner device can take it.
+                nobody = dict(zip(("peer", "environment", "thread"), binding(item)), controller="owner", owner=None)
+                own = item.setdefault("personal", dict(nobody, person=None))
+                binding(own), own["controller"], own["owner"], own["person"]
             if item["size"]:
                 item["size"] = Layout(tuple(item["size"]), pinned=item["pinned"])
         return str(uuid.UUID(kept["worker"])), int(kept["revision"]), kept["tabs"], kept["closed"]
@@ -263,6 +278,10 @@ class SharedPage(Page):
         # Fields kept for the person by opaque ID, oldest first. An agent never
         # sees more than the ID.
         self.fields = {}
+        # The owner device that held the page last, also while an agent controls it.
+        self.person = None
+        # The address of a personal page that left Firefox until its next use.
+        self.asleep = None
 
     def note_edits(self, meta):
         # The main document says whether it holds edits after every input. Edits
@@ -406,11 +425,15 @@ class Service(Home):
         super().__init__(state, browser, Broker)
         for item in kept:
             same = {k: item[k] for k in ("tab", "origin", "title", "opener", "replaces", "returned") if k in item}
+            own = dict(item["personal"]) if item["peer"] == PERSONAL else {}
+            person = own.pop("person", None)
             self.reserve(
                 Nobody, None, {"role": "owner", "peer": None}, {}, binding(item), item["partition"],
-                item["url"], generation=item["generation"] + 1, **same,
+                None if own else item["url"], generation=item["generation"] + 1, **same, **own,
             )
             page = self.pages[item["tab"]]
+            if own:
+                page.person, page.asleep = person, item["url"]
             page.layout = item["size"]
             page.fields = item["fields"]
             page.touched -= QUIET_SECONDS
@@ -469,7 +492,10 @@ class Service(Home):
         # A window without an address has nothing to open again.
         if not url or url == "about:blank":
             return
-        item = {k: record[k] for k in ("peer", "environment", "thread", "partition", "private")}
+        # An invited thread is left out. It was invited to the page that is open now.
+        peer, environment, thread = self.pages[tab].key
+        item = dict(peer=peer, environment=environment, thread=thread)
+        item.update(partition=record["partition"], private=record["private"])
         item.update(url=url, held=record["controller"] == "owner", fields=dict(self.pages[tab].fields))
         if item.items() <= self.addresses.get(tab, {}).items():
             return
@@ -495,7 +521,7 @@ class Service(Home):
             or record["state"] == "live"
             and tab not in busy
             and self.pages[tab].touched < late
-            and record["controller"] != "owner"  # Only an owner's tab can be private.
+            and not reserved(record)
             and not record["edited"]
             and binding(record) not in self.runs
             for tab, record in self.records.items()
@@ -527,14 +553,23 @@ class Service(Home):
     def keep(self):
         # Written while nothing can use these tabs any more, and deleted before
         # the first of them loads. A crash never brings back an older list.
-        same = ("tab", "peer", "environment", "thread", "partition", "origin", "title", "generation", "opener",
-                "replaces", "returned")
+        same = ("tab", "partition", "origin", "title", "generation", "opener", "replaces", "returned")
         tabs = []
         for tab, record in self.records.items():
             page = self.pages[tab]
             layout = self.browser.layouts.get(page.id) if page.handle else page.layout
+            peer, environment, thread = page.key
+            own = {}
+            if record.get("personal"):
+                # Kept apart, so that an earlier worker gives the page to no thread.
+                held = ("peer", "environment", "thread", "controller", "owner")
+                own["personal"] = {k: record[k] for k in held} | {"person": page.person}
             tabs.append(dict(
                 {k: record[k] for k in same if k in record},
+                peer=peer,
+                environment=environment,
+                thread=thread,
+                **own,
                 url=self.addresses.get(tab, {}).get("url"),
                 size=layout and layout.size,
                 pinned=bool(layout and layout.pinned),
@@ -732,6 +767,7 @@ class Service(Home):
             keptSignIns=True,
             keptFields=True,
             returns=True,
+            personalTabs=True,
             admission="held" if self.draining else "open",
             catalog=self.catalog(),
         )
@@ -817,7 +853,7 @@ class Service(Home):
     # follows the work already handed to Gecko.
 
     def op_run(self, conn, rid, q):
-        key = name(q["peer"]), name(q["environment"]), name(q["thread"])
+        key = thread_key(q)
         run = q["run"]
         if run is not None:
             name(run)
@@ -885,6 +921,32 @@ class Service(Home):
             return self.finish(job, {"empty": True}), None
         return None, None
 
+    def op_personal(self, conn, rid, q):
+        # Open a page of the person's own. It belongs to no thread, has storage of
+        # its own whatever the default is, and starts in the hands of this device.
+        who = caller(q)
+        if who["role"] != "owner":
+            raise ValueError()
+        url = q["url"]
+        address(url)
+        entry, duplicate = self.enter(rid, q, "personal")
+        if duplicate:
+            # The first reply may have been lost. Never open a second page.
+            tab = duplicate["outcome"]["tab"]
+            if duplicate["outcome"]["op"] != "personal" or tab not in self.records:
+                return duplicate, None
+        elif reason := self.full():
+            self.settle(entry, "refused", reason)
+            return {"refused": reason, "outcome": "refused"}, None
+        else:
+            # Nobody waits for the load, so a broker that reconnects does not end it.
+            key = PERSONAL, "personal", str(uuid.uuid4())
+            held = dict(controller="owner", owner=who["peer"])
+            tab = entry["tab"] = self.reserve(Nobody, None, who, {}, key, "thread", url, **held).tab
+            self.remember(tab, url)
+            self.settle(entry, "done")
+        return dict(self.finish(Job(conn, rid, "reply", tab, who=who), {}), outcome="done"), None
+
     def full(self):
         if self.draining:
             return "updating"
@@ -897,6 +959,7 @@ class Service(Home):
         entry["tab"] = tab
         page = self.pages[tab] = SharedPage(scope)
         page.key = key
+        page.person = control.get("owner")
         peer, environment, thread = key
         record = dict(
             tab=tab,
@@ -914,6 +977,7 @@ class Service(Home):
             edited=False,
             opener=None,
             front=False,
+            **({"personal": True} if peer == PERSONAL else {}),
         )
         self.records[tab] = self.touch(record | control)
         job = Job(conn, rid, "open", tab, who=who, entry=entry, control=True)
@@ -925,6 +989,7 @@ class Service(Home):
     def op_reopen(self, conn, rid, q):
         # Load the address of a lost page in a new tab. It keeps the thread and
         # storage of the old one, and what the owner held stays with the owner.
+        # A personal page always does, and no thread is invited to the new one.
         who = caller(q)
         if who["role"] != "owner":
             raise ValueError()
@@ -946,7 +1011,7 @@ class Service(Home):
         held = dict(controller="owner", owner=who["peer"], private=saved["private"])
         job = self.reserve(
             conn, rid, who, entry, binding(saved), saved["partition"], saved["url"],
-            replaces=lost, **(held if saved["held"] else {}),
+            replaces=lost, **(held if saved["held"] or saved["peer"] == PERSONAL else {}),
         )
         self.pages[job.tab].fields = dict(saved["fields"])
         return None, None
@@ -1024,6 +1089,13 @@ class Service(Home):
             return self.finish(job, {"refused": reason}), None
         if moving and self.merge(conn, rid, who, tab, inner):
             return None, None
+        page = self.pages[tab]
+        if page.asleep:
+            # Everything for this tab follows the page that loads again.
+            if op != "go":
+                again = dict(op="go", url=page.asleep, metadataOnly=True)
+                self.jobs.append(self.renewal(tab, again))
+            page.asleep = wait = None
         if who["role"] == "owner" and wait is None and (op in FRAMES or op == "sync"):
             self.release(tab, who)
         job = Job(conn, rid, "command", tab, who=who, q=inner, entry=entry, control=control, wait=wait)
@@ -1033,8 +1105,8 @@ class Service(Home):
             self.jobs.append(job)
             return None, None
         # It never enters the queue. Real work of any tab goes first.
-        job.page = self.pages[tab]
-        view = job.page.viewers.get(viewing(who))
+        job.page = page
+        view = page.viewers.get(viewing(who))
         job.look_at = view.next if view else 0
         if len(self.watching(tab, who)) >= VIEW_REQUESTS:
             self.release(tab, who)
@@ -1078,28 +1150,74 @@ class Service(Home):
             reason = "controller"
         elif controller == "executor" and not self.holds(who, record):
             reason = "controller"
+        elif controller == "executor" and record["peer"] == PERSONAL:
+            reason = "unbound"  # No thread is invited, so nobody could take it.
         else:
             reason = "updating" if self.keeping else None
         if reason:
             self.settle(entry, "refused", reason)
             return self.finish(job, {"refused": reason}), None
         owner = controller == "owner"
-        # Also exclude downloads that started under private control but finish later.
-        now = time.time_ns() // 1_000_000
-        self.pages[tab].download_since = now
-        # A tab that the page opened earlier may not be listed yet.
-        self.pages[tab].holders.append((now, holding(record)))
-        record.update(
+        # A second device can take over, but only an explicit handback from the
+        # current holder can end a private sign-in. A personal page may have
+        # nobody to go back to, so there its holder can also just end it.
+        ends = record.get("personal") and self.holds(who, record) and q.get("private") is False
+        self.pass_on(
+            tab,
             controller=controller,
             owner=who["peer"] if owner else None,
-            # A second device can take over, but only an explicit handback
-            # from the current holder can end a private sign-in.
-            private=owner and (record["private"] or q.get("private") is True),
-            generation=record["generation"] + 1,
+            private=owner and (record["private"] and not ends or q.get("private") is True),
             **returned,
         )
+        self.settle(entry, "done")
+        return None, job
+
+    def pass_on(self, tab, **changes):
+        """Change who may use a page. Everything sent under its earlier generation is refused."""
+        record, page = self.records[tab], self.pages[tab]
+        # Also exclude downloads that started under private control but finish later.
+        now = time.time_ns() // 1_000_000
+        page.download_since = now
+        # A tab that the page opened earlier may not be listed yet.
+        page.holders.append((now, holding(record)))
+        page.person = changes.get("owner") or page.person
+        record.update(changes, generation=record["generation"] + 1)
         self.touch(record)
         self.remember(tab)
+
+    def op_invite(self, conn, rid, q):
+        # Let one thread see a personal page, or end that. The page keeps its
+        # document, storage and holder. Only a handback gives an agent control.
+        who = caller(q)
+        if who["role"] != "owner":
+            raise ValueError()
+        tab = name(q["tab"], 64)
+        target = None if q["target"] is None else thread_key(q["target"])
+        generation = q["generation"]
+        entry, duplicate = self.enter(rid, q, "invite", tab)
+        if duplicate:
+            return duplicate, None
+        record = self.records.get(tab)
+        job = Job(conn, rid, "reply", tab, who=who, entry=entry, reply={})
+        if record and not record.get("personal"):
+            reason = "protected"
+        elif target:
+            reason = self.deny(who, tab, True, generation) or ("private" if record["private"] else None)
+        elif not record:
+            reason = "expired"
+        else:
+            # Any owner device can end an invitation, like it can take over.
+            reason = None if generation == record["generation"] else "controller"
+        if not reason and self.keeping:
+            reason = "updating"
+        if reason:
+            self.settle(entry, "refused", reason)
+            return self.finish(job, {"refused": reason}), None
+        key = target or self.pages[tab].key
+        if key != binding(record):
+            record.pop("returned", None)  # It names a request of the thread before.
+        held = {} if record["controller"] == "owner" else dict(controller="owner", owner=who["peer"])
+        self.pass_on(tab, **dict(zip(("peer", "environment", "thread"), key)), **held)
         self.settle(entry, "done")
         return None, job
 
@@ -1113,6 +1231,8 @@ class Service(Home):
         record = self.records.get(tab)
         if who["role"] == "executor":
             reason = self.deny(who, tab, True, q.get("generation"))
+            if not reason and record.get("personal"):
+                reason = "protected"  # The page is the person's own.
         elif not record:
             reason = "expired"
         elif "generation" in q and q["generation"] != record["generation"]:
@@ -1166,7 +1286,10 @@ class Service(Home):
         if duplicate:
             return duplicate, None
         job = Job(conn, rid, "reply", tab, who=who, entry=entry)
-        if reason := self.deny(who, tab, True, q.get("generation")):
+        reason = self.deny(who, tab, True, q.get("generation"))
+        if not reason and self.records[tab].get("personal"):
+            reason = "protected"  # Agents use the shared session, too.
+        if reason:
             self.settle(entry, "refused", reason)
             return self.finish(job, {"refused": reason}), None
         if self.scope != "shared":
@@ -1230,6 +1353,8 @@ class Service(Home):
         "run": op_run,
         "disconnect": op_disconnect,
         "open": op_open,
+        "personal": op_personal,
+        "invite": op_invite,
         "reopen": op_reopen,
         "command": op_command,
         "control": op_control,
@@ -1275,8 +1400,14 @@ class Service(Home):
                         and tab not in busy
                         and tab != self.active
                         and now - page.touched > UNUSED_SECONDS
-                        and record["controller"] != "owner"
+                        and not reserved(record)
                     ):
+                        if record.get("personal"):
+                            if page.handle and page.recheck != "asked":
+                                page.recheck = "asked"
+                                self.urgent.append(Job(Nobody, None, "sleep", tab, page=page))
+                                self.guard.notify_all()
+                            continue
                         if not page.recheck:
                             page.recheck = "asked"
                             self.urgent.append(Job(Nobody, None, "recheck", tab, page=page))
@@ -1314,6 +1445,46 @@ class Service(Home):
                 page.note_edits(answer)
                 if record["edited"] != bool(page.draft):
                     self.touch(record)["edited"] = bool(page.draft)
+
+    def sleep(self, job):
+        """Close the Firefox tab of a forgotten personal page if its address brings everything back."""
+        tab, page = job.tab, job.page
+        with self.lock:
+            if self.stopping or self.failed:
+                return
+            try:
+                url = self.leave(page) if page.handle else None
+                with self.guard:
+                    record = self.records.get(tab)
+                    # Somebody may have used the page or sent a command in the meantime.
+                    busy = {j.tab for j in (*self.jobs, *self.waiting)} | self.loading.keys()
+                    used = page.recheck != "asked" or tab in busy
+                    page.recheck = None
+                    if url and record and not used and not reserved(record):
+                        self.remember(tab, url)
+                        page.asleep, page.draft = url, None
+                        self.touch(record)["edited"] = False
+                if page.asleep:
+                    self.vacate(tab, page)
+            except BrowserError:
+                page.recheck = None
+            except (ConnectionError, TimeoutError):
+                return self.firefox_stopped()
+        with self.guard:
+            self.active = None
+
+    def clear_storage(self):
+        """Remove the storage of personal pages that nobody can open any more."""
+        with self.guard:
+            keys = [page.key for page in self.pages.values()] + [binding(a) for a in self.addresses.values()]
+        used = [container(key) for key in keys if key[0] == PERSONAL]
+        self.browser.window(
+            """const ids = w.ContextualIdentityService
+            // Firefox's own containers have no name.
+            for (const { name, userContextId } of ids.getPublicIdentities())
+                if (name?.startsWith("remote-tabs-personal-") && !arguments[0].includes(name)) ids.remove(userContextId)""",
+            used,
+        )
 
     @staticmethod
     def moving(job):
@@ -1560,13 +1731,17 @@ class Service(Home):
             base = self.records.get(known.get(item["opener"]))
             if base:
                 # It belongs to the same thread and uses the same storage. Whoever
-                # held the page when it opened the tab holds this one, too.
+                # held the page when it opened the tab holds this one, too. An
+                # invited thread is not part of the key and gets nothing.
                 opener = self.pages[base["tab"]]
                 at = item["at"]
                 held = [h for until, h in opener.holders if at <= until] + [holding(base)]
                 # After a change in the same millisecond it could be either one.
                 either = 1 + sum(at == until for until, _ in opener.holders)
                 held = max(held[:either], key=lambda h: h["private"])
+                if opener.key[0] == PERSONAL and held["controller"] != "owner":
+                    # An agent was invited to that page only. Its windows stay with the person.
+                    held = dict(controller="owner", owner=opener.person, private=False)
                 front = time.monotonic() > opener.behind
                 who = {k: base[k] for k in ("peer", "environment", "thread")}
                 who.update(role="executor", generation=0)
@@ -1648,6 +1823,7 @@ class Service(Home):
         sleeping = False
         # The drag whose move ran last.
         moved = None
+        chores = {"recheck": self.recheck, "sleep": self.sleep, "let go": self.cancel}
         while True:
             if self.loading and time.monotonic() >= look_at:
                 if job := self.arrived():
@@ -1710,7 +1886,7 @@ class Service(Home):
                     # the queue so a takeover during wake-up still fences it.
                     job = None
                 else:
-                    ours = job.kind in ("close", "recheck", "let go")
+                    ours = job.kind in ("close", *chores)
                     if not ours and self.takes_pointer(job):
                         continue
                     (self.urgent if ours else self.jobs).remove(job)
@@ -1728,8 +1904,8 @@ class Service(Home):
                 job.conn.send(meta)
                 del job, meta
                 continue
-            if job.kind in ("recheck", "let go"):
-                (self.recheck if job.kind == "recheck" else self.cancel)(job)
+            if job.kind in chores:
+                chores[job.kind](job)
                 idle_at = time.monotonic() + IDLE_SECONDS
                 continue
             moved = self.moving(job)
@@ -1999,6 +2175,9 @@ class Service(Home):
                 elif job.kind == "close":
                     self.destroy(page)
                     self.shown(None)
+                    if page.key[0] == PERSONAL:
+                        with contextlib.suppress(BrowserError):  # The next close tries again.
+                            self.clear_storage()
                     meta, data = {"closed": True}, b""
                 elif job.q["op"] == "download":
                     meta, data = page.download(job.q, job.dispatched_generation)
