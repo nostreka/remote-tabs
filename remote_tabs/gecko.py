@@ -510,7 +510,12 @@ class Gecko:
         return self.b.chrome("return w.remoteTabFrames(tab)")
 
     def captured(self, height=None):
-        result = self.b.chrome("this.capturing.then(arguments[0])", async_=True)
+        try:
+            result = self.b.chrome("this.capturing.then(arguments[0])", async_=True)
+        except BrowserError as exc:
+            if exc.args[0] == "script timeout":
+                self.b.free_graphics()
+            raise
         if result != "ok":
             raise BrowserError(result)
         width, screen, density = self.b.layout.size

@@ -44,6 +44,7 @@ QUIET_SECONDS = 10 * 60
 # The owner can open the address of a lost page again for this long.
 LOST_SECONDS = 30 * 24 * 60 * 60
 LOST_TABS = 100
+NO_WEBGL = "This Browser cannot draw WebGL. Pages that need it stay empty."
 # Shorter than the driver connection, the broker and its clients wait.
 CLEAR_SECONDS = 20
 # Control replies never wait for pixels. Large frames wait while this many
@@ -844,6 +845,7 @@ class Service(Home):
                 tabSet=digest,
                 draining=self.draining,
                 unused=self.quiet(),
+                webgl=self.browser.webgl,
             )
         if "id" in q:
             reply["id"] = q["id"]
@@ -2235,6 +2237,15 @@ class Service(Home):
                             self.loading[job.tab] = job
                         return None
                     meta, data = reply
+                    if (
+                        job.who["role"] == "executor"
+                        and job.q["op"] in ("inspect", "snapshot")
+                        and "refused" not in meta
+                        and not self.browser.webgl
+                    ):
+                        # An agent reads these like messages of the page's console.
+                        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                        meta["errors"] = [{"level": "warn", "text": NO_WEBGL, "timestamp": now}]
                     if job.q["op"] == "inspect" and job.q.get("includeDownloads") is True and page.handle:
                         meta["downloads"] = page.list_downloads(self.browser, job.dispatched_generation)
                     if not page.handle and meta.get("refused") == "expired":

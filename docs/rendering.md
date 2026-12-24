@@ -14,6 +14,12 @@ One request can run in Firefox while the previous reply crosses the network. The
 
 Firefox reports every paint through a pipe, so a quiet page costs almost nothing and a change is captured at once. The service keeps two requests from each viewer waiting, and four while a person drags something in the page. While one reply travels, the next frame of an animation is already on its way. Firefox reports nothing when a page only draws on a canvas. A counter in each page process shows it, read every 50 ms on a lively page and every 250 ms on a quiet one. A canvas that a worker draws stays unnoticed until something else changes. A repaint without a visible difference sends nothing. An endless animation is limited to two thirds of a core and 4 MB/s after a short burst, until the next input.
 
+## WebGL
+
+Pages can draw with WebGL 1 and 2 if the host has `libegl1` and `libgles2` with Mesa, and Linux 7.0 or newer. Mesa draws in software in Firefox’s GPU process, never on a graphics card, with two threads. It loads when the first page asks for it. A page that hangs that process loses its drawing once a capture has waited ten seconds, and so does every other WebGL page. The tabs stay. If the process keeps failing, Firefox goes on without it and without WebGL. A host that lacks something runs Firefox as if WebGL did not exist.
+
+Mesa compiles the shaders of web pages, and Firefox has no sandbox on Linux for the process it runs in. Firefox therefore finds [`confine.c`](../remote_tabs/confine.c) instead of Mesa. This small EGL driver locks every thread of the process, tries the lock and only then loads Mesa. Landlock (ABI 8) leaves it system libraries, fonts and little else to read, and nothing to write. Seccomp allows a list of system calls and refuses the rest, so the process cannot open connections, start programs or reach other processes. No other process gets Mesa. Somebody who takes the process over still sees, and can falsify, the pictures of all tabs, and keeps its channel to Firefox’s parent process.
+
 ## Scrolling
 
 The native scroller tracks the full gesture. If it outruns the decoded image, the viewer keeps the nearest complete screen visible and asks Firefox for the destination. Clicks resume when the image matches the scroll position. For small floating controls the host also captures the area behind them using a temporary user stylesheet and a synchronous Gecko draw. The original document nodes stay intact.

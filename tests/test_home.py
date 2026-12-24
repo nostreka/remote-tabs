@@ -2594,6 +2594,35 @@ class HomeTest(unittest.TestCase):
             kept = command(owner, tab, 2, **go)
             self.assertEqual((kept["outcome"], kept["url"]), ("done", self.url))
 
+    def test_webgl_state(self):
+        """An agent must learn that pages cannot use WebGL here, also if that turns out late, and nobody else, and nobody if they can."""
+        with self.broker() as (home, call, agent, command):
+            who = agent("host", "a")
+            owner = dict(role="owner", peer="desktop")
+            tab = call("open", url=self.url, **{"as": who})["tab"]
+            file = self.state / "driver"
+            for state, result, age, works in (
+                (None, None, 0, False),
+                (file, None, 0, True),
+                (file, "", 0, True),
+                (file, "", 9, False),
+                (file, "0", 0, False),
+                (file, "1", 9, True),
+            ):
+                with self.subTest(state=bool(state), result=result, age=age):
+                    home.browser.driver_state = state
+                    if result is not None:
+                        file.write_text(result)
+                        os.utime(file, (time.time() - age,) * 2)
+                    for op in ("inspect", "snapshot"):
+                        self.assertNotIn("errors", command(owner, tab, op=op))
+                        errors = command(who, tab, op=op).get("errors", [])
+                        self.assertEqual([e["text"] for e in errors], [] if works else [service.NO_WEBGL])
+                        for error in errors:
+                            self.assertEqual(error["level"], "warn")
+                            self.assertRegex(error["timestamp"], r"^20\d\d-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+                    self.assertIs(home.admit({"action": "status"})["webgl"], works)
+
     def test_waiting_view(self):
         """A quiet view must get a page's changes by itself, in order and from a background tab, until another device goes private."""
         with self.broker() as (home, call, agent, command):

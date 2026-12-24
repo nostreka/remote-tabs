@@ -2,11 +2,14 @@
 """A dedicated Firefox process with a private Marionette connection."""
 
 import contextlib
+import ctypes
 import json
 import mmap
 import os
 import shutil
+import signal
 import socket
+import struct
 import subprocess
 import tempfile
 import time
@@ -27,6 +30,8 @@ QUIT_SECONDS = 60
 # overflow that is not worth it.
 WIDE = 1280
 SPILL = 8
+GL_THREADS = 2
+DRIVER_SECONDS = 2
 
 
 def chrome_script(target, script):
@@ -105,7 +110,96 @@ def preferences(base, port):
         # pictures after every scroll and resize.
         "ui.scrollbarFadeBeginDelay": 0,
         "ui.scrollbarFadeDuration": 0,
+        # Firefox may run these in its GPU process, where nothing locks them.
+        "dom.webgpu.enabled": False,
+        "dom.webgpu.service-workers.enabled": False,
+        "media.gpu-process-decoder": False,
     }
+
+
+def drawing(enabled):
+    """Preferences for WebGL. The kept profile remembers them, so state the defaults as well."""
+    return {
+        # Firefox looks for graphics on an X or Wayland display and blocks WebGL
+        # without one. software_gl() names the only driver it can load.
+        "webgl.force-enabled": enabled,
+        # Mesa runs in Firefox's GPU process, never in the parent. A page that
+        # hangs or crashes it loses its drawing, and the other tabs stay. If it
+        # keeps failing, Firefox goes on without it, and without WebGL.
+        "layers.gpu-process.enabled": enabled,
+        "layers.gpu-process.allow-headless": enabled,
+        # Long drawing must not hold up the compositor of the other tabs.
+        "webgl.threadsafe-gl.force-enabled": enabled,
+    }
+
+
+def libraries(cache=Path("/etc/ld.so.cache")):
+    """The x86-64 system libraries by name, without loading one."""
+    try:
+        data = cache.read_bytes()
+        start = data.index(b"glibc-ld.so.cache1.1")
+        count, _ = struct.unpack_from("<II", data, start + 20)
+        entries = struct.iter_unpack("<iIIIQ", data[start + 48 : start + 48 + 24 * count])
+        text = lambda at: data[start + at : data.index(b"\0", start + at)].decode()
+        return {text(name): Path(text(path)) for flags, name, path, _, _ in entries if flags == 0x303}
+    except (OSError, ValueError, struct.error):
+        return {}
+
+
+def mesa():
+    """The EGL driver of Mesa, if the system has all that WebGL needs."""
+    found = libraries()
+    # Only the libEGL that comes with libGLdispatch asks a file for its driver.
+    needed = ("libEGL.so.1", "libGLESv2.so.2", "libGLdispatch.so.0", "libEGL_mesa.so.0")
+    if not all(name in found for name in needed):
+        return None
+    # Firefox prefers the name without a number.
+    if found.get("libEGL.so", found["libEGL.so.1"]).resolve() != found["libEGL.so.1"].resolve():
+        return None
+    driver = found["libEGL_mesa.so.0"]
+    # Before version 24.2 Mesa keeps its renderers in a directory of their own.
+    if not any(name.startswith("libgallium-") for name in found):
+        return driver if (driver.parent / "dri/swrast_dri.so").exists() else None
+    return driver
+
+
+def software_gl(base):
+    """The environment in which Firefox draws WebGL with Mesa's software renderer.
+
+    Empty if the system lacks Mesa or cannot lock the process that runs it.
+    The first page that asks for WebGL loads Mesa.
+    """
+    # Our own driver locks the GPU process before it loads Mesa.
+    driver = HERE / "libconfine.so"
+    try:
+        if not mesa() or not ctypes.CDLL(str(driver)).can_confine(os.fsencode(base)):
+            return {}
+    except (OSError, AttributeError):
+        return {}
+    return gl_environment(base, driver)
+
+
+def gl_environment(base, driver):
+    vendor = base / "egl.json"
+    vendor.write_text(json.dumps({"file_format_version": "1.0.0", "ICD": {"library_path": str(driver)}}))
+    return {
+        "MOZ_WEBGL_FORCE_EGL": "1",
+        "__EGL_VENDOR_LIBRARY_FILENAMES": str(vendor),
+        # Never a graphics card, even where a device is visible.
+        "LIBGL_ALWAYS_SOFTWARE": "1",
+        # Mesa would start one thread per processor of the machine, whatever
+        # the container may use. Leave room for Firefox and the other tabs.
+        "LP_NUM_THREADS": str(GL_THREADS),
+        # Shaders of pages would pile up in the temporary directory.
+        "MESA_SHADER_CACHE_DISABLE": "true",
+        # The GPU process opens an X display and exits without one, even in a
+        # headless Firefox (Mozilla bug 1999136). For Wayland it opens none.
+        "WAYLAND_DISPLAY": "none",
+    }
+
+
+def parent_of(pid):
+    return int(Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[1])
 
 
 class BrowserError(RuntimeError):
@@ -160,7 +254,7 @@ class Load:
 
 
 class Browser:
-    def __init__(self, sock, scratch, process):
+    def __init__(self, sock, scratch, process, *, driver_state=None):
         self.process = process
         self.socket = sock
         self.reader = sock.makefile("rb")
@@ -201,6 +295,12 @@ class Browser:
         self.changes = os.open(pipe, os.O_RDWR | os.O_NONBLOCK)
         if not self.chrome((HERE / "changes.js").read_text(), str(pipe)):
             raise BrowserError("changes")
+        # Where the EGL driver says whether it works. None without a GPU process.
+        self.driver_state = driver_state
+        if driver_state and not self.window(
+            "return Cc['@mozilla.org/gfx/info;1'].getService(Ci.nsIGfxInfo).usingGPUProcess"
+        ):
+            self.driver_state = None
         self.fit()
 
     def show_cards(self, visible):
@@ -282,6 +382,37 @@ class Browser:
 
     def running(self):
         return self.process.poll() is None
+
+    @property
+    def webgl(self):
+        """Whether pages can draw with WebGL, as far as anybody can know yet."""
+        if not self.driver_state:
+            return False
+        try:
+            result = self.driver_state.read_bytes()
+            age = time.time() - self.driver_state.stat().st_mtime
+        except OSError:
+            return True  # No page has asked for it since the start.
+        # Locking the process and loading Mesa takes a moment. A driver that
+        # crashes meanwhile never says anything.
+        return result == b"1" or not result and age < DRIVER_SECONDS
+
+    def free_graphics(self):
+        """End the GPU process, which Firefox replaces at once.
+
+        A shader can run for hours. A capture or the end of its tab then waits
+        for it, and Firefox answers nobody else.
+        """
+        if not self.driver_state or not self.driver_state.exists():
+            return  # No page has used WebGL, so something else is slow.
+        for path in Path("/proc").glob("[0-9]*"):
+            with contextlib.suppress(OSError, ValueError, IndexError):
+                # A later one comes from Firefox's fork server, as one string.
+                words = (path / "cmdline").read_bytes().replace(b"\0", b" ").split()
+                named = words[words.index(b"-parentPid") + 1] == str(self.process.pid).encode()
+                parent = parent_of(int(path.name))
+                if words[-1] == b"gpu" and named and self.process.pid in (parent, parent_of(parent)):
+                    os.kill(int(path.name), signal.SIGKILL)
 
     def driver(self, cmd, **params):
         self.sequence += 1
@@ -390,7 +521,8 @@ def firefox(binary="firefox", *, state=None, downloads=False):
         base = Path(directory)
         profile = (state or base) / "profile"
         profile.mkdir(mode=0o700, exist_ok=state is not None)
-        prefs = preferences(base, proxy.server_port)
+        graphics = software_gl(base)
+        prefs = preferences(base, proxy.server_port) | drawing(bool(graphics))
         if downloads:
             (base / "downloads").mkdir(mode=0o700)
             prefs.update({
@@ -435,6 +567,7 @@ def firefox(binary="firefox", *, state=None, downloads=False):
             "MOZ_CRASHREPORTER_DISABLE": "1",
             "MOZ_HEADLESS_WIDTH": "3100",
             "MOZ_HEADLESS_HEIGHT": "2600",
+            **graphics,
         }
         process = subprocess.Popen(
             [
@@ -471,7 +604,7 @@ def firefox(binary="firefox", *, state=None, downloads=False):
                 tempfile.TemporaryDirectory(prefix="rt-", dir=shm) as scratch,
             ):
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                browser = Browser(sock, Path(scratch), process)
+                browser = Browser(sock, Path(scratch), process, driver_state=base / "webgl" if graphics else None)
                 with browser.reader:
                     try:
                         if downloads:
