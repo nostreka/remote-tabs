@@ -1285,7 +1285,10 @@ function openMenu({ id, link, image }, spot) {
   const item = (label, run, disabled = false) => ({ id: runs.push(run) - 1, label, disabled })
   const groups = [
     link && [
-      embedded && item(t('Open in new tab', 'Otwórz w nowej karcie'), () => enqueue({ op: 'point', button: 'middle', ...spot, id })),
+      embedded && item(t('Open in new tab', 'Otwórz w nowej karcie'), () => {
+        move++ // Like any click, it makes a waiting leave void.
+        enqueue({ op: 'point', button: 'middle', ...spot, id })
+      }),
       handOver && item(t('Open on this computer', 'Otwórz na tym komputerze'), () => handOver({ type: 'openLink', url: link })),
       item(t('Copy link address', 'Kopiuj adres linku'), copy(link, t('Link address copied', 'Skopiowano adres linku'))),
     ],
