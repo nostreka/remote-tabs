@@ -69,6 +69,8 @@ STREAM_BURST = 3_000_000
 # ones an agent can ask for without seeing them.
 KEPT_FIELDS = 8
 KINDS = ("code", "password", "card")
+# The longest name of a request that a page can be handed back for.
+REQUEST_NAME = 128
 # These replies bring a new frame, so a view waiting for one can stop.
 FRAMES = {
     "go", "back", "forward", "reload", "attach", "resize", "point", "select", "key", "escape", "wheel", "dialog",
@@ -169,6 +171,8 @@ def load_kept(path):
             item["opener"]
             if "replaces" in item:
                 uuid.UUID(item["replaces"])
+            if "returned" in item:
+                name(item["returned"], REQUEST_NAME)
             keeps(item)
             if item["size"]:
                 item["size"] = Layout(tuple(item["size"]), pinned=item["pinned"])
@@ -401,7 +405,7 @@ class Service(Home):
         self.uploads = Uploads(state)
         super().__init__(state, browser, Broker)
         for item in kept:
-            same = {k: item[k] for k in ("tab", "origin", "title", "opener", "replaces") if k in item}
+            same = {k: item[k] for k in ("tab", "origin", "title", "opener", "replaces", "returned") if k in item}
             self.reserve(
                 Nobody, None, {"role": "owner", "peer": None}, {}, binding(item), item["partition"],
                 item["url"], generation=item["generation"] + 1, **same,
@@ -523,7 +527,8 @@ class Service(Home):
     def keep(self):
         # Written while nothing can use these tabs any more, and deleted before
         # the first of them loads. A crash never brings back an older list.
-        same = ("tab", "peer", "environment", "thread", "partition", "origin", "title", "generation", "opener", "replaces")
+        same = ("tab", "peer", "environment", "thread", "partition", "origin", "title", "generation", "opener",
+                "replaces", "returned")
         tabs = []
         for tab, record in self.records.items():
             page = self.pages[tab]
@@ -726,6 +731,7 @@ class Service(Home):
             settings=self.settings(),
             keptSignIns=True,
             keptFields=True,
+            returns=True,
             admission="held" if self.draining else "open",
             catalog=self.catalog(),
         )
@@ -1057,8 +1063,10 @@ class Service(Home):
             raise ValueError()
         tab = name(q["tab"], 64)
         controller = q["controller"]
-        if controller not in ("owner", "executor"):
+        if controller not in ("owner", "executor") or "request" in q and controller == "owner":
             raise ValueError()
+        # The request that this answers. The person's app can be gone right afterwards.
+        returned = {"returned": name(q["request"], REQUEST_NAME)} if "request" in q else {}
         entry, duplicate = self.enter(rid, q, "control", tab)
         if duplicate:
             return duplicate, None
@@ -1088,6 +1096,7 @@ class Service(Home):
             # from the current holder can end a private sign-in.
             private=owner and (record["private"] or q.get("private") is True),
             generation=record["generation"] + 1,
+            **returned,
         )
         self.touch(record)
         self.remember(tab)

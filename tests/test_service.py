@@ -1010,6 +1010,76 @@ class ServiceTest(unittest.TestCase):
                 asked = reveal(dict(rev=2))
             self.assertEqual((asked["refused"], asked["outcome"]), ("dialog", "refused"))
 
+    def test_returned(self):
+        """The record must say for which request a page was handed back, from the hand-back itself until another one, also after an update."""
+        self.enterContext(patch.object(service, "QUIET_SECONDS", 0))
+        peer = self.peer()
+        self.assertTrue(peer.hello()["returns"])
+        agent = self.agent(peer)
+        owner, other = ({"role": "owner", "peer": name} for name in ("phone", "laptop"))
+        tab, plain = self.open(peer, agent), self.open(peer, agent)
+
+        def control(controller, who=owner, **params):
+            return peer.call("control", tab=tab, controller=controller, **{"as": who}, **params)
+
+        def record(tab=tab):
+            return next(t for t in peer.call("catalog")["catalog"]["tabs"] if t["tab"] == tab)
+
+        control("owner")
+        self.assertNotIn("returned", control("executor")["record"])
+        # Only a hand-back answers a request, and only with a proper name.
+        generation = control("owner")["record"]["generation"]
+        for bad in ("", "x" * 129, 7, None):
+            self.assertEqual(control("executor", request=bad)["refused"], "request", bad)
+        self.assertEqual(control("owner", request="r1")["refused"], "request")
+        self.assertEqual(control("executor", who=agent, request="r1")["refused"], "request")
+        # Another device, or a view that is out of date.
+        self.assertEqual(control("executor", who=other, request="r1")["refused"], "controller")
+        self.assertEqual(control("executor", request="r1", generation=generation - 1)["refused"], "controller")
+        self.assertNotIn("returned", record())
+        self.assertEqual(record()["generation"], generation)
+
+        longest = "r" * 128
+        back = control("executor", request=longest, ref="phone:1")
+        self.assertEqual((back["outcome"], back["record"]["returned"]), ("done", longest))
+        self.assertEqual(back["record"]["controller"], "executor")
+        before = record()
+        self.assertEqual(before["returned"], longest)
+        self.assertEqual(control("executor", request=longest, ref="phone:1")["refused"], "duplicate")
+        self.assertEqual(control("executor", request=longest)["refused"], "controller")
+        self.assertEqual({**record(), "idle": 0}, {**before, "idle": 0})
+        seen = peer.wait(self.act(peer, agent, tab, None, {"op": "inspect"}))
+        self.assertEqual(seen["record"]["returned"], longest)
+
+        self.assertEqual(control("owner")["record"]["returned"], longest)
+        self.assertEqual(control("executor")["record"]["returned"], longest)
+        control("owner", private=True)
+        self.assertEqual(control("executor", request="r2")["record"]["returned"], "r2")
+        self.assertNotIn("returned", record(plain))
+
+        def update(change=lambda saved: None):
+            nonlocal peer
+            peer.call("run", peer="host", environment="env", thread="t1", run=None)
+            self.assertTrue(self.maintain("drain", unused=True)["draining"])
+            self.stop(self.service)
+            self.service.shutdown()
+            self.service.server_close()
+            path = self.state / "kept"
+            saved = json.loads(path.read_text())
+            change(saved["tabs"])
+            path.write_text(json.dumps(saved))
+            self.start()
+            peer = self.peer()
+            peer.hello()
+
+        update()
+        self.assertEqual(record()["returned"], "r2")
+        self.assertNotIn("returned", record(plain))
+        # An earlier worker wrote no such key.
+        update(lambda tabs: [item.pop("returned", None) for item in tabs])
+        self.assertNotIn("returned", record())
+        self.assertNotIn("returned", record(plain))
+
     def test_replaces(self):
         """A tab opened again must name the lost one for as long as it lives, so a question can follow the person through a chain and an update."""
         self.enterContext(patch.object(service, "QUIET_SECONDS", 0))
