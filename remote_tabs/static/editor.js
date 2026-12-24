@@ -47,8 +47,8 @@ function put(el, { start, end, text, paste = false }) {
     const digits = text.replace(/[\s-]/g, '')
     if (/^\d*$/.test(digits)) return putCode(el, start, end, digits)
   }
-  // Bullets between new characters could be old ones or not.
-  if (text.includes(BULLET) && /[^•]/.test(text)) return false
+  // Bullets between new characters could be old ones or not. A paste is exact.
+  if (!paste && text.includes(BULLET) && /[^•]/.test(text)) return false
   const length = el.masked,
     added = [...text].length
   const size = length - (end - start) + added
@@ -93,28 +93,37 @@ export class Editor {
     if (ready) for (const action of this.confirm(el, ready)) this.send(action)
   }
   // What is still held back here will never leave.
-  forfeit() {
-    const el = this.el
+  forfeit(el = this.el) {
     if (!el || !(el.code?.length > 1 || el.submit || (el.rich || el).composing)) return
-    if (el.code) mask(el, (el.code = el.code[0]).length, 1)
+    if (el.code) this.filled(el)
     el.submit = el.waiting = (el.rich || el).composing = false
+    this.report(again, true)
     this.settle.lose()
   }
+  // Firefox has the first digit. Nobody needs it here any more.
+  filled(el) {
+    el.code = null
+    mask(el, 1, 1)
+  }
+  // Every way out of a field ends here, also if Firefox confirms it only later.
+  leave(el) {
+    this.forfeit(el)
+    if (!el.field.login) return
+    el.value = ''
+    el.code = null
+  }
   close() {
-    this.forfeit()
-    this.el?.rich?.close()
-    if (this.el?.field.login) {
-      this.el.value = ''
-      this.el.code = null
-    }
-    this.el?.remove()
+    if (!this.el) return
+    this.leave(this.el)
+    this.el.rich?.close()
+    this.el.remove()
     this.el = null
   }
   start(f) {
     this.flush()
     this.close()
     if (f.rich) {
-      this.el = new RichEditor(f, this.surface.y, this.send, this.report).el
+      this.el = new RichEditor(f, this.surface.y, this.send, this.report, this.settle).el
       this.keep(this.el, {})
       this.el.focus({ preventScroll: true })
       return this.el
@@ -204,6 +213,7 @@ export class Editor {
     const available = el.limit - el.value.length + el.selectionEnd - el.selectionStart
     if (insert.length > available && el.field.login !== 'otp') {
       this.report(t('Characters left in this field: ', 'Pozostałe znaki w tym polu: ') + available, true)
+      this.settle.lose()
       return
     }
     if (el.field.login)
@@ -229,8 +239,8 @@ export class Editor {
   }
   // Nobody misses one more key in a full field, as in any browser.
   refuse({ text, paste }) {
-    this.report(text.includes(BULLET) ? again : tooLong, true)
-    if (!paste && [...text].length > 1) this.settle.lose()
+    this.report(!paste && text.includes(BULLET) ? again : tooLong, true)
+    if (paste || [...text].length > 1) this.settle.lose()
   }
   open(f) {
     this.confirm(this.start(f), f)
@@ -285,7 +295,7 @@ export class Editor {
     this.flush()
     const { submit } = el,
       rest = el.code.slice(1)
-    mask(el, (el.code = el.code[0]).length, 1)
+    this.filled(el)
     el.waiting = el.submit = false
     if (reply.focus?.login === 'otp' && reply.focus.limit === 1 && !reply.focus.length) {
       this.open(reply.focus)
@@ -340,14 +350,14 @@ export class Editor {
         const at = { start: start + change.start, end: i ? start + change.end : end }
         const action = put(el, { ...change, ...at })
         if (action === false) {
-          this.report(tooLong, true)
+          this.refuse(change)
           this.settle.lose()
           break
         }
         if (action) commands.push(action)
       }
       el.changes = null
-      if (el !== this.el) el.value = ''
+      if (el !== this.el) this.leave(el)
       else if (commands.length) el.setSelectionRange(start + anchor, start + caret)
       if (el.pending) commands.push(el.pending)
       return commands

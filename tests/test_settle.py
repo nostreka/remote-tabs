@@ -149,6 +149,11 @@ BOXES = [
     ("fills in at once", "3", (0, 1, "3781", "fill"), None, "3781"),
     ("deletes", "37981", (2, 3, "", "deleteContentBackward"), None, "3781"),
 ]
+# A paste as the browser reports it.
+PASTE = """window.eval('text => {' +
+    'const paste = new Event("paste", { cancelable: true });' +
+    'paste.clipboardData = { getData: () => text };' +
+    'document.getElementById("edit").dispatchEvent(paste) }')(arguments[0])"""
 CODES = "return [...document.querySelectorAll('#code input')].map(i => i.value).join('')"
 LEFT, PLAIN, SECRET, CODE, LIST, SLIDER, RICH, BUTTON = 60, 35, 85, 135, 185, 235, 290, 365
 
@@ -562,6 +567,24 @@ class Settle(unittest.TestCase):
             self.assertFalse(v.settle(2))
             self.assertEqual((self.page(CODES), self.page(entered)), ("3781", 1))
             self.assertTrue(v.settle(3))
+            # The person leaves before Firefox has even confirmed the first box.
+            for attempt, leave in enumerate((lambda: v.click(BUTTON), "\ue007", "\ue004", "\ue00c"), 10):
+                with self.subTest(leave=leave):
+                    v.click(BUTTON)
+                    v.until(lambda: self.page("return document.activeElement.localName") == "button")
+                    self.page("for (const i of document.querySelectorAll('#code input')) i.value = ''")
+                    v.rules.clear()
+                    gate = v.rules["point"] = threading.Event()
+                    v.click(CODE)
+                    v.until(lambda: v.content("return !!document.getElementById('edit')"))
+                    v.press(*"3781")
+                    v.press(leave) if isinstance(leave, str) else leave()
+                    gate.set()
+                    v.until(lambda: self.page(CODES) == "3")
+                    self.assertFalse(v.settle(attempt * 2))
+                    self.assertIn("Enter it again", v.content("return document.getElementById('status').textContent"))
+                    self.assertTrue(v.settle(attempt * 2 + 1))
+            v.rules.clear()
             # The person has moved on to the address bar here. The rest stays behind.
             gate = type_code()
             v.content("document.getElementById('url').focus()")
@@ -704,6 +727,36 @@ class Settle(unittest.TestCase):
             self.assertFalse(v.settle(1))
             self.assertEqual(self.value("plain"), "TRANSFORMED")
             self.assertTrue(v.settle(2))
+            # A password can hold the very character that hides it, also before the click is confirmed.
+            for attempt, early in enumerate((False, True), 3):
+                with self.subTest(early=early):
+                    v.click(BUTTON)
+                    v.until(lambda: self.page("return document.activeElement.localName") == "button")
+                    self.page("document.querySelector('[name=secret]').value = ''")
+                    gate = v.rules["point"] = threading.Event()
+                    if not early:
+                        gate.set()
+                    v.click(SECRET)
+                    v.until(lambda: v.content("return !!document.querySelector(arguments[0])", "#edit" if early else "#edit.confirmed"))
+                    v.content(PASTE, "a•b")
+                    v.press("c")
+                    gate.set()
+                    self.assertTrue(v.settle(attempt))
+                    self.assertEqual(self.value("secret"), "a•bc")
+            # What doesn't fit is not there, although the person has seen why.
+            self.page("for (const name of ['plain', 'secret']) document.querySelector(`[name=${name}]`).maxLength = 5")
+            for attempt, (y, text) in enumerate(((SECRET, "sixsix"), (PLAIN, "sixsix"), (RICH, "x" * 16001)), 5):
+                with self.subTest(y=y):
+                    v.click(BUTTON)
+                    v.until(lambda: self.page("return document.activeElement.localName") == "button")
+                    self.page("for (const name of ['plain', 'secret']) document.querySelector(`[name=${name}]`).value = ''")
+                    v.click(y)
+                    v.until(lambda: v.content("return document.activeElement.id") == "edit" and self.page(
+                        "return document.activeElement.name || document.activeElement.id") in ("plain", "secret", "rich"))
+                    time.sleep(0.2)
+                    v.content(PASTE, text)
+                    self.assertFalse(v.settle(attempt * 2))
+                    self.assertTrue(v.settle(attempt * 2 + 1))
 
     def test_leaving_page(self):
         """Leaving through the page's question must not wait for the next page, like any navigation."""
