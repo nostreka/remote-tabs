@@ -23,6 +23,9 @@ from .tab import Tab
 
 SCOPES = ("thread", "shared")
 IDLE_SECONDS = 8
+# Stands in for the host of a page that belongs to a person and not to a thread.
+# No Connect peer has such an ID.
+PERSONAL = "@personal"
 
 
 def locale(value):
@@ -68,11 +71,16 @@ def select(browser, handle, tab=0, *, focus=True):
     browser.target = tab
 
 
+def container(owner):
+    # A person's own pages carry their mark, so storage that no page needs can go.
+    kind = "personal-" if owner[0] == PERSONAL else ""
+    return f"remote-tabs-{kind}" + hashlib.sha256(json_bytes(list(owner))).hexdigest()
+
+
 def open_tab(browser, owner, scope, languages, zone):
     # The reserved initial window keeps Firefox alive after the last close.
     browser.switch("content")
     before = browser.driver("WebDriver:GetWindowHandles")
-    name = "remote-tabs-" + hashlib.sha256(json_bytes(owner)).hexdigest()
     context = browser.window(
         """
         const [name, shared, languages, zone] = arguments
@@ -88,7 +96,7 @@ def open_tab(browser, owner, scope, languages, zone):
         try { if (zone) tab.linkedBrowser.browsingContext.timezoneOverride = zone } catch {}
         return id
     """,
-        name,
+        container(owner),
         scope == "shared",
         ", ".join(languages),
         zone,
