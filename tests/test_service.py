@@ -146,6 +146,9 @@ class Scripted(Service):
     def destroy(self, page):
         self.calls.append("closed")
 
+    def places(self):
+        return {}
+
     def edits(self, page):
         self.calls.append("recheck")
         if error := self.fail.pop(page.handle, None):
@@ -1204,6 +1207,227 @@ class ServiceTest(unittest.TestCase):
         peer.call("close", tab=back["tab"], **{"as": owner})
         for tab in (private, back["tab"]):
             self.assertEqual(peer.call("reopen", tab=tab, **{"as": owner})["refused"], "expired")
+
+    def restart(self, meanwhile=lambda: None):
+        self.stop(self.service)
+        self.service.shutdown()
+        self.service.server_close()
+        meanwhile()
+        self.start()
+        peer = self.peer()
+        return peer, {t["tab"]: t for t in peer.hello()["catalog"]["tabs"]}
+
+    def personal(self, peer, who, ref="phone:open", **params):
+        return peer.call("personal", url="https://example.org/", ref=ref, **{"as": who}, **params)
+
+    def test_personal(self):
+        """A personal page must open once, stay out of every thread and the shared session, and need no agent."""
+        peer = self.peer()
+        self.assertTrue(peer.hello()["personalTabs"])
+        phone, laptop = ({"role": "owner", "peer": p} for p in ("phone", "laptop"))
+        peer.call("settings", scope="shared", revision=0, **{"as": phone})
+        gate = self.service.hold["go"] = threading.Event()
+        first = self.personal(peer, phone)
+        tab, record = first["tab"], first["record"]
+        self.assertEqual((first["outcome"], record["state"], record["personal"]), ("done", "opening", True))
+        shape = dict(peer="@personal", environment="personal", controller="owner", owner="phone", private=False)
+        self.assertEqual({k: record[k] for k in shape}, shape)
+        self.assertEqual((record["partition"], record["generation"]), ("thread", 1))
+
+        # The broker goes away while the page loads. The same request finds the same page.
+        self.assertTrue(self.service.running.wait(5))
+        peer = self.peer()
+        peer.hello(wait=False)
+        gate.set()
+        (listed,) = peer.welcome()["catalog"]["tabs"]
+        self.assertEqual((listed["tab"], listed["state"]), (tab, "live"))
+        again = self.personal(peer, phone)
+        self.assertEqual((again["tab"], again["outcome"]), (tab, "done"))
+        self.assertNotIn("refused", again)
+        other = self.personal(peer, phone, "phone:second")["record"]
+        self.assertNotEqual(other["thread"], record["thread"])
+
+        # No agent can name it, and there is nobody to hand it back to.
+        agent = self.agent(peer)
+        pretend = dict(agent, peer="@personal", environment="personal", thread=record["thread"])
+        inspect = {"op": "inspect"}
+        self.assertEqual(peer.wait(self.act(peer, agent, tab, None, inspect))["refused"], "expired")
+        self.assertEqual(peer.wait(self.act(peer, pretend, tab, None, inspect))["refused"], "request")
+        run = dict(peer="@personal", environment="personal", thread=record["thread"], run="r")
+        self.assertEqual(peer.call("run", **run)["refused"], "request")
+        self.assertEqual(self.personal(peer, agent, "x")["refused"], "request")
+        back = peer.call("control", tab=tab, controller="executor", generation=1, **{"as": phone})
+        self.assertEqual((back["refused"], back["record"]["generation"]), ("unbound", 1))
+        # Its login never moves to the session that agents share.
+        self.assertEqual(peer.call("stay", tab=tab, generation=1, **{"as": phone})["refused"], "protected")
+
+        # A private sign-in ends without a handback, but only for its holder.
+        control = lambda who, **q: peer.call("control", tab=tab, controller="owner", **q, **{"as": who})["record"]
+        self.assertTrue(control(phone, private=True)["private"])
+        self.assertTrue(control(phone)["private"])
+        self.assertTrue(control(laptop, private=False)["private"])
+        self.assertFalse(control(laptop, private=False)["private"])
+
+        peer.call("close", tab=tab, **{"as": phone})
+        closed = self.personal(peer, phone)
+        self.assertEqual((closed["refused"], closed["outcome"]["disposition"]), ("duplicate", "done"))
+        self.assertEqual(self.service.calls.count("go"), 2)
+
+    def test_invite(self):
+        """An invitation must show one page to one thread without giving control, and ending it must stop that agent at once in the same document."""
+        peer = self.peer()
+        peer.hello()
+        phone, laptop = ({"role": "owner", "peer": p} for p in ("phone", "laptop"))
+        agent, other = self.agent(peer), self.agent(peer, "t2")
+        opened = self.personal(peer, phone)
+        tab, home_thread = opened["tab"], opened["record"]["thread"]
+        inspect = {"op": "inspect"}
+        thread = lambda t: dict(peer="host", environment="env", thread=t)
+
+        def invite(who, generation, target, **q):
+            return peer.call("invite", tab=tab, generation=generation, target=target, **q, **{"as": who})
+
+        self.assertEqual(peer.wait(self.act(peer, phone, tab, 1))["outcome"], "done")
+        self.assertEqual(invite(agent, 1, thread("t1"))["refused"], "request")
+        self.assertEqual(invite(phone, 1, dict(thread("t1"), peer="@personal"))["refused"], "request")
+        self.assertEqual(invite(laptop, 1, thread("t1"))["refused"], "controller")
+        peer.call("control", tab=tab, controller="owner", private=True, **{"as": phone})
+        self.assertEqual(invite(phone, 2, thread("t1"))["refused"], "private")
+        peer.call("control", tab=tab, controller="owner", private=False, **{"as": phone})
+        self.assertEqual(invite(phone, 2, thread("t1"))["refused"], "controller")
+
+        record = invite(phone, 3, thread("t1"), ref="phone:invite")["record"]
+        invited = dict(thread("t1"), personal=True, controller="owner", owner="phone", generation=4)
+        self.assertEqual({k: record[k] for k in invited}, invited)
+        self.assertEqual(invite(phone, 3, thread("t1"), ref="phone:invite")["refused"], "duplicate")
+        self.assertNotIn("refused", peer.wait(self.act(peer, agent, tab, None, inspect)))
+        self.assertEqual(peer.wait(self.act(peer, agent, tab, 4))["refused"], "controller")
+        self.assertEqual(peer.wait(self.act(peer, other, tab, None, inspect))["refused"], "expired")
+
+        back = peer.call("control", tab=tab, controller="executor", generation=4, request="q1", **{"as": phone})
+        self.assertEqual((back["record"]["controller"], back["record"]["returned"]), ("executor", "q1"))
+        self.assertEqual(peer.call("close", tab=tab, generation=5, **{"as": agent})["refused"], "protected")
+        self.assertEqual(invite(phone, 5, thread("t2"))["refused"], "controller")  # The agent holds it now.
+
+        # Another device ends it while one click runs and one waits.
+        self.service.running.clear()
+        gate = self.service.hold["point"] = threading.Event()
+        running = self.act(peer, agent, tab, 5)
+        self.assertTrue(self.service.running.wait(5))
+        queued = self.act(peer, agent, tab, 5, KEY)
+        reading = self.act(peer, agent, tab, None, inspect)
+        self.assertEqual(invite(laptop, 4, None)["refused"], "controller")
+        ending = peer.send("invite", tab=tab, generation=5, target=None, **{"as": laptop})
+        for rid in (queued, reading):
+            late = peer.wait(rid)
+            self.assertEqual((late["refused"], "record" in late), ("expired", False))
+        gate.set()
+        late = peer.wait(running)
+        self.assertEqual((late["outcome"], late["refused"]), ("done", "controller"))
+        self.assertFalse({"record", "url", "title"} & late.keys())
+        record = peer.wait(ending)["record"]
+        home = dict(peer="@personal", environment="personal", thread=home_thread, controller="owner", owner="laptop")
+        self.assertEqual({k: record[k] for k in home}, home)
+        self.assertNotIn("returned", record)
+        self.assertEqual(peer.wait(self.act(peer, agent, tab, None, inspect))["refused"], "expired")
+        self.assertEqual(peer.wait(self.act(peer, laptop, tab, 6))["outcome"], "done")
+
+        # An invitation can also move to another thread or end without changing the holder.
+        invite(laptop, 6, thread("t1"))
+        self.assertEqual(invite(laptop, 7, thread("t2"))["record"]["thread"], "t2")
+        self.assertEqual(peer.wait(self.act(peer, agent, tab, None, inspect))["refused"], "expired")
+        self.assertNotIn("refused", peer.wait(self.act(peer, other, tab, None, inspect)))
+        self.assertEqual(invite(phone, 8, None)["record"]["owner"], "laptop")
+        # The whole time it was one document in one container.
+        self.assertEqual(self.service.containers, [("@personal", "personal", home_thread)])
+        mine = self.open(peer, agent)
+        no = peer.call("invite", tab=mine, generation=1, target=None, **{"as": phone})
+        self.assertEqual(no["refused"], "protected")
+
+    def test_personal_after_update(self):
+        """An unused personal page must not hold back an update, a private or edited one must, and a lost one must come back to the person alone."""
+        self.enterContext(patch.object(service, "QUIET_SECONDS", 0))
+        peer = self.peer()
+        peer.hello()
+        phone = {"role": "owner", "peer": "phone"}
+        plain, lent = (self.personal(peer, phone, f"phone:{n}")["tab"] for n in range(2))
+        inspect, target = {"op": "inspect"}, dict(peer="host", environment="env", thread="t1")
+        peer.call("invite", tab=lent, generation=1, target=target, **{"as": phone})
+        peer.call("control", tab=lent, controller="executor", generation=2, **{"as": phone})
+        hold = lambda: self.maintain("drain", unused=True)["draining"]
+        peer.call("control", tab=plain, controller="owner", private=True, **{"as": phone})
+        self.assertFalse(hold())
+        peer.call("control", tab=plain, controller="owner", private=False, **{"as": phone})
+        self.assertTrue(peer.wait(self.act(peer, phone, plain, 3, KEY))["record"]["edited"])
+        self.assertFalse(hold())
+        with self.service.guard:
+            self.service.pages[plain].draft = self.service.records[plain]["edited"] = False
+        self.agent(peer)
+        self.assertFalse(hold())  # The run of the invited thread may use its page.
+        peer.call("run", **target, run=None)
+        self.assertTrue(hold())
+
+        # An earlier worker reads the same files and must find no thread in them.
+        def earlier():
+            saved = json.loads((self.state / "kept").read_text())["tabs"]
+            saved += json.loads((self.state / "tabs").read_text()).values()
+            self.assertEqual([t["peer"] for t in saved], ["@personal"] * 4)
+
+        peer, tabs = self.restart(earlier)
+        own = dict(peer="@personal", controller="owner", owner="phone", personal=True, private=False)
+        self.assertEqual({k: tabs[plain][k] for k in own}, own)
+        held = dict(target, controller="executor", owner=None, personal=True)
+        self.assertEqual({k: tabs[lent][k] for k in held}, held)
+        self.maintain("release")
+        self.assertEqual(self.service.calls, [])  # It loads once somebody looks.
+        agent = self.agent(peer)
+        self.assertEqual(peer.wait(self.act(peer, agent, plain, None, inspect))["refused"], "expired")
+        self.assertEqual(peer.wait(self.act(peer, agent, lent, tabs[lent]["generation"]))["outcome"], "done")
+        self.assertEqual(self.service.calls, ["go", "point"])
+        self.assertEqual(self.service.containers[0][0], "@personal")
+
+        # An earlier worker in between drops what it does not know, but no page.
+        peer.call("run", **target, run=None)
+        self.assertTrue(hold())
+
+        def older():
+            path = self.state / "kept"
+            saved = json.loads(path.read_text())
+            for item in saved["tabs"]:
+                del item["personal"]
+            path.write_text(json.dumps(saved))
+
+        peer, tabs = self.restart(older)
+        self.assertEqual({(t["peer"], t["controller"], t["owner"]) for t in tabs.values()}, {("@personal", "owner", None)})
+        self.assertEqual(set(tabs), {plain, lent})
+
+        # A crash ends the invitation. The new page belongs to whoever opens it.
+        peer, tabs = self.restart()
+        self.assertEqual(tabs, {})
+        back = peer.call("reopen", tab=lent, **{"as": phone})["record"]
+        self.assertEqual({k: back[k] for k in own}, own)
+        agent = self.agent(peer)
+        self.assertEqual(peer.wait(self.act(peer, agent, back["tab"], None, inspect))["refused"], "expired")
+
+    def test_personal_sleeps(self):
+        """A forgotten personal page must free Firefox but stay in the list and load on its next use. A private one stays."""
+        self.stop(self.service)
+        with patch.object(service, "UNUSED_SECONDS", 0.6):
+            self.start()
+            peer = self.peer()
+            peer.hello()
+            phone = {"role": "owner", "peer": "phone"}
+            tab, private = (self.personal(peer, phone, f"phone:{n}")["tab"] for n in range(2))
+            peer.call("control", tab=private, controller="owner", private=True, **{"as": phone})
+            time.sleep(1.2)
+            tabs = {t["tab"]: t for t in peer.call("catalog")["catalog"]["tabs"]}
+            self.assertEqual(set(tabs), {tab, private})
+            self.assertEqual((tabs[tab]["state"], tabs[tab]["title"]), ("live", "Fixture"))
+            self.assertEqual(self.service.calls, ["go", "go", "leave", "closed"])
+            self.assertIsNone(self.service.pages[tab].handle)
+            shown = peer.wait(self.act(peer, phone, tab, None, dict(op="attach")))
+            self.assertEqual((shown["title"], shown["data"]), ("Fixture", b"pixels"))
+            self.assertEqual(self.service.calls[4:], ["go", "attach"])
 
     def test_settings(self):
         """A stale profile edit must not overwrite a newer choice, and open tabs keep their storage partition."""
