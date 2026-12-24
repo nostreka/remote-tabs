@@ -1213,7 +1213,15 @@ view.addEventListener('click', e => {
   if (!canPoint() || !touched || down || e.target === editor.el) return
   track(e)
   const target = aim()
-  if (target) activate({ ...pointer, target, id: target.id, y: surface.y }, pointer)
+  if (!target) return
+  // A tap elsewhere ends the typing, like the press of a mouse. Otherwise the
+  // next tap on that field would stay in this screen and never reach Firefox.
+  if (!target.field && !target.rich) {
+    editor.flush()
+    editor.close()
+    view.focus({ preventScroll: true })
+  }
+  activate({ ...pointer, target, id: target.id, y: surface.y }, pointer)
 })
 // Ask Firefox what is under the pointer. A page with a menu of its own shows
 // that one. The menu here belongs to this screen, and so does its clipboard.

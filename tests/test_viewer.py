@@ -280,6 +280,44 @@ class Viewer(unittest.TestCase):
                     time.sleep(0.03)
         self.assertEqual(titles, ["Tapped 1", "Tapped 2"])
 
+    def test_tap_same_field(self):
+        """A finger must get back into a field after it has pressed something else, as when correcting a rejected code."""
+        self.show("""<!doctype html><title>-</title><body style="margin:0;height:800px">
+            <style>body > * { position: absolute; left: 100px; width: 200px; height: 40px }</style>
+            <button style="top:100px" onclick="document.title = 'Sent ' + document.querySelector('input').value">Send</button>
+            <input style="top:300px">""")
+        exchange = self.bridge.exchange
+        titles = []
+
+        def record(owner, q):
+            body = exchange(owner, q)
+            if q["op"] == "point":
+                titles.append(json.loads(body[4 : 4 + int.from_bytes(body[:4], "big")]).get("title"))
+            return body
+
+        def tap(y):
+            self.viewer.content(
+                """
+                const r = this.el('stage').getBoundingClientRect(), [y] = arguments
+                const at = { clientX: r.left + r.width * .15, clientY: r.top + r.height * y / 800, bubbles: true }
+                const target = document.elementFromPoint(at.clientX, at.clientY)
+                for (const name of ['pointerdown', 'pointerup', 'click'])
+                  target.dispatchEvent(new PointerEvent(name, { ...at, pointerType: 'touch' }))""",
+                y,
+            )
+
+        with patch.object(self.bridge, "exchange", record):
+            for text in ("ab", "cd"):
+                tap(320)
+                self.wait("this.el('edit')?.matches('.confirmed')")
+                self.press(*text)
+                tap(120)
+                self.wait("!this.el('edit')")
+            deadline = time.monotonic() + 5
+            while "Sent abcd" not in titles and time.monotonic() < deadline:
+                time.sleep(0.03)
+        self.assertEqual([title for title in titles if title], ["Sent ab", "Sent abcd"])
+
     def test_rich_text(self):
         """Keys pressed before Firefox answers must reach a rich text editor once and in order."""
         self.show("""<!doctype html><meta charset=utf-8><body style="margin:0;height:800px">
