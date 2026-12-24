@@ -155,6 +155,35 @@ class Interaction(unittest.TestCase):
         scene = self.tab.inspect("map", thread=True, desktop=True)
         self.assertEqual(len(scene["covered"]), 3)
 
+    def test_slider_in_hidden_tab(self):
+        """An agent must be able to drag a native slider while the person looks at another tab."""
+        self.browser.content("""
+            document.body.innerHTML = '<input type="range" id="across" value="10">' +
+              '<input type="range" id="up" value="10" style="writing-mode:vertical-lr;direction:rtl">'
+            for (const el of document.querySelectorAll('input'))
+              el.style.cssText += ';position:fixed;margin:0;top:20px;' +
+                (el.id === 'up' ? 'left:300px;width:20px;height:200px' : 'left:20px;width:200px;height:20px')
+            this.changes = 0
+            document.body.addEventListener('change', () => this.changes++)
+        """)
+        self.browser.chrome("tab.browsingContext.isActive = false")
+        self.addCleanup(self.browser.chrome, "tab.browsingContext.isActive = true")
+        self.assertTrue(self.browser.content("return document.hidden"))
+        rev = self.tab.inspect("map", thread=True, desktop=True)["rev"]
+        values = "return ['across', 'up'].map(id => +document.getElementById(id).value)"
+        for start, end, expected in (
+            ((42, 30), (180, 30), [83, 10]),
+            # The end of the gesture may lie outside the slider.
+            ((180, 30), (400, 45), [100, 10]),
+            ((310, 200), (310, 60), [100, 83]),
+        ):
+            place = dict(rev=rev, y=0, x=start[0], v=start[1], desktop=True)
+            place["id"] = self.tab.gecko.run("hover", **place)["hit"]["id"]
+            self.assertNotIn("refused", self.tab.gecko.run("mouseDrag", endX=end[0], endY=end[1], **place))
+            for value, wanted in zip(self.browser.content(values), expected):
+                self.assertAlmostEqual(value, wanted, delta=3)
+        self.assertEqual(self.browser.content("return this.changes"), 3)
+
     def test_color_scheme(self):
         """An agent checks both looks of a page, and the page notices the change without a reload."""
         dark = "return matchMedia('(prefers-color-scheme: dark)').matches"
