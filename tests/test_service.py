@@ -76,9 +76,23 @@ class Document:
     def __init__(self):
         self.acted = False
         self.rev = 1
+        self.shape = 0
 
     def clear(self):
         pass
+
+    def inspect(self):
+        return {"rev": 1, "url": "https://example.org/page?q=1#x"}
+
+    @property
+    def gecko(self):
+        return self
+
+    def keep(self, q, kept, live):
+        return {"field": {"details": {"label": "Street"}, "frames": []}}
+
+    def reveal(self, kept, field, live, rev, still=False):
+        return {"id": 7, "box": [1, 2, 3, 4], "y": 0}
 
 
 class Scripted(Service):
@@ -124,7 +138,7 @@ class Scripted(Service):
     def arrive(self, page, q={"metadataOnly": True}):
         if "wait" in q:
             return {"rev": 1, "unchanged": True}, b""
-        meta = {"rev": 1, "url": "https://example.org/page?q=1#x", "title": "Fixture"}
+        meta = {"rev": 1, "y": 0, "url": "https://example.org/page?q=1#x", "title": "Fixture"}
         if q.get("op") == "key":
             meta["draft"] = True
         return meta, b"" if q.get("metadataOnly") else b"pixels"
@@ -844,6 +858,286 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(self.service.calls, ["go", "point"])
         self.assertEqual(self.service.containers, [("host", "env", "t1")])
         self.assertEqual(peer.wait(self.act(peer, agent, blank, tabs[blank]["generation"]))["refused"], "empty")
+
+    def test_kept_fields(self):
+        """An agent must learn only an opaque ID, only the owner in control may use it, and it must end with its tab but survive an update."""
+        self.enterContext(patch.object(service, "QUIET_SECONDS", 0))
+        peer = self.peer()
+        self.assertTrue(peer.hello()["keptFields"])
+        agent, owner = self.agent(peer), {"role": "owner", "peer": "phone"}
+        tab = self.open(peer, agent)
+        by_id = dict(op="keep", id=1, rev=1, y=0)
+        act = lambda *args: peer.wait(self.act(peer, *args))
+        replies = [act(agent, tab, 1, cmd) for cmd in (by_id, dict(op="keep", kind="password"))]
+        for reply in replies:
+            self.assertEqual(reply["origin"], "https://example.org")
+            self.assertEqual(str(uuid.UUID(reply["kept"])), reply["kept"])
+            self.assertNotIn("Street", str(reply))
+        self.assertEqual(replies[0].keys(), replies[1].keys())
+        for bad in (dict(by_id, kind="code"), dict(op="keep"), dict(op="keep", kind="email"), dict(op="keep", id=1)):
+            self.assertEqual(act(agent, tab, 1, bad)["refused"], "request", bad)
+
+        kept = [r["kept"] for r in replies]
+        look = dict(op="reveal", kept=kept[0])
+        self.assertEqual(act(agent, tab, 1, look)["refused"], "protected")
+        self.assertEqual(act(owner, tab, 1, look)["refused"], "controller")
+        peer.call("control", tab=tab, controller="owner", private=True, **{"as": owner})
+        self.assertEqual(act(agent, tab, 2, look)["refused"], "private")
+        self.assertEqual(act(owner, tab, 2, by_id)["refused"], "request")
+        found = act(owner, tab, 2, look)
+        self.assertEqual((found["found"], found["target"], found["box"]), (True, 7, [1, 2, 3, 4]))
+        self.assertEqual(act(owner, tab, 2, dict(look, frame="x"))["refused"], "request")
+        with self.service.guard:
+            self.service.pages[tab].fields[kept[1]]["origin"] = "https://elsewhere.org"
+        for missing in (kept[1], "unknown"):
+            gone = act(owner, tab, 2, dict(op="reveal", kept=missing))
+            self.assertEqual((gone["found"], gone["reason"]), (False, "changed"))
+            self.assertNotIn("target", gone)
+
+        # The ninth takes the place of the first.
+        peer.call("control", tab=tab, controller="executor", **{"as": owner})
+        newer = [act(agent, tab, 3, by_id)["kept"] for _ in range(7)]
+        self.assertEqual(list(self.service.pages[tab].fields), [kept[1], *newer])
+
+        peer.call("run", peer="host", environment="env", thread="t1", run=None)
+        self.assertTrue(self.maintain("drain", unused=True)["draining"])
+        self.stop(self.service)
+        self.service.shutdown()
+        self.service.server_close()
+        self.start()
+        peer = self.peer()
+        generation = peer.hello()["catalog"]["tabs"][0]["generation"]
+        self.assertNotIn("Street", str(peer.call("catalog")))
+        peer.call("control", tab=tab, controller="owner", **{"as": owner})
+        self.assertTrue(act(owner, tab, generation + 1, dict(op="reveal", kept=newer[0]))["found"])
+        peer.call("close", tab=tab, **{"as": owner})
+        other = self.open(peer, self.agent(peer))
+        peer.call("control", tab=other, controller="owner", **{"as": owner})
+        self.assertFalse(act(owner, other, 2, dict(op="reveal", kept=newer[0]))["found"])
+
+    def test_open_again_keeps_fields(self):
+        """Kept fields must follow an expired or lost tab to the one that opens its address again, and go with a tab that somebody closes."""
+        owner = {"role": "owner", "peer": "phone"}
+        path = self.state / "tabs"
+
+        def again(peer, tab):
+            opened = peer.call("reopen", tab=tab, **{"as": owner})["record"]
+            peer.call("control", tab=opened["tab"], controller="owner", **{"as": owner})
+            look = lambda kept: self.act(peer, owner, opened["tab"], opened["generation"] + 1, dict(op="reveal", kept=kept))
+            return opened["tab"], lambda kept: peer.wait(look(kept))["found"]
+
+        def restart():
+            self.stop(self.service)
+            self.service.shutdown()
+            self.service.server_close()
+            self.start()
+            peer = self.peer()
+            peer.hello()
+            return peer
+
+        self.stop(self.service)
+        with patch.object(service, "UNUSED_SECONDS", 0.6):
+            self.start()
+            peer = self.peer()
+            peer.hello()
+            agent = self.agent(peer)
+            expired, closed = self.open(peer, agent), self.open(peer, agent)
+            keep = lambda tab: peer.wait(self.act(peer, agent, tab, 1, dict(op="keep", id=1, rev=1, y=0)))["kept"]
+            kept, gone = keep(expired), keep(closed)
+            self.assertIn(gone, path.read_text())
+            peer.call("close", tab=closed, **{"as": owner})
+            self.assertNotIn(gone, path.read_text())
+            time.sleep(1.5)
+            self.assertEqual(peer.call("catalog")["catalog"]["tabs"], [])
+            tab, found = again(peer, expired)
+            self.assertEqual((found(kept), found(gone)), (True, False))
+            self.assertNotIn("Street", str(peer.call("catalog")))
+        peer = restart()
+        tab, found = again(peer, tab)
+        self.assertTrue(found(kept))
+
+        # An earlier worker saved no fields, and a damaged entry costs only itself.
+        self.stop(self.service)
+        saved = json.loads(path.read_text())
+        old = {k: v for k, v in saved[tab].items() if k != "fields"}
+        path.write_text(json.dumps({tab: old, "bad": dict(old, fields=[1])}))
+        peer = restart()
+        self.assertEqual(peer.call("reopen", tab="bad", **{"as": owner})["refused"], "expired")
+        _, found = again(peer, tab)
+        self.assertFalse(found(kept))
+
+    def test_reveal_measures_again(self):
+        """A place measured in another document or shape than the picture shows must never reach the person, and a refusal is not a success."""
+        peer = self.peer()
+        peer.hello()
+        agent, owner = self.agent(peer), {"role": "owner", "peer": "phone"}
+        tab = self.open(peer, agent)
+        kept = peer.wait(self.act(peer, agent, tab, 1, dict(op="keep", kind="code")))["kept"]
+        peer.call("control", tab=tab, controller="owner", **{"as": owner})
+        layout = self.service.browser.layout
+        self.addCleanup(setattr, layout, "shape", layout.shape)
+        pictures = []
+
+        def perform(page, key, q, **_):
+            meta = {"rev": 1, "y": 0, "url": "https://example.org/", "title": ""}
+            if not q.get("metadataOnly"):
+                change = pictures.pop(0)
+                layout.shape += change.pop("shape", 0)
+                meta |= change
+            return meta, b"pixels"
+
+        def reveal(*expected):
+            pictures[:] = expected
+            reply = peer.wait(self.act(peer, owner, tab, 2, dict(op="reveal", kept=kept)))
+            self.assertEqual(pictures, [])
+            return reply
+
+        gecko = lambda page: SimpleNamespace(reveal=lambda *_: {"id": 7, "box": [1, 2, 3, 4], "y": 0})
+        with patch.object(self.service, "perform", perform), patch.object(Document, "gecko", property(gecko)):
+            self.assertEqual(reveal({})["target"], 7)
+            for change in (dict(rev=2), dict(shape=1), dict(y=300), dict(refused="moved")):
+                again = reveal(dict(change), {})
+                self.assertEqual((again["found"], again["target"], again["data"]), (True, 7, b"pixels"), change)
+            for change in (dict(rev=2), dict(shape=1), dict(y=300)):
+                gone = reveal(dict(change), dict(change))
+                self.assertEqual((gone["found"], gone["reason"], gone["data"]), (False, "changed", b""), change)
+            refused = reveal(dict(refused="render"), dict(refused="render"))
+            self.assertEqual((refused["refused"], refused["outcome"]), ("render", "refused"))
+            self.assertNotIn("found", refused)
+            # The page asks something once it scrolls.
+            questions = [None, {"id": 1}, {"id": 1}]
+            with patch.object(self.service.browser, "dialog", lambda: questions.pop(0)):
+                asked = reveal(dict(rev=2))
+            self.assertEqual((asked["refused"], asked["outcome"]), ("dialog", "refused"))
+
+    def test_returned(self):
+        """The record must say for which request a page was handed back, from the hand-back itself until another one, also after an update."""
+        self.enterContext(patch.object(service, "QUIET_SECONDS", 0))
+        peer = self.peer()
+        self.assertTrue(peer.hello()["returns"])
+        agent = self.agent(peer)
+        owner, other = ({"role": "owner", "peer": name} for name in ("phone", "laptop"))
+        tab, plain = self.open(peer, agent), self.open(peer, agent)
+
+        def control(controller, who=owner, **params):
+            return peer.call("control", tab=tab, controller=controller, **{"as": who}, **params)
+
+        def record(tab=tab):
+            return next(t for t in peer.call("catalog")["catalog"]["tabs"] if t["tab"] == tab)
+
+        control("owner")
+        self.assertNotIn("returned", control("executor")["record"])
+        # Only a hand-back answers a request, and only with a proper name.
+        generation = control("owner")["record"]["generation"]
+        for bad in ("", "x" * 129, 7, None):
+            self.assertEqual(control("executor", request=bad)["refused"], "request", bad)
+        self.assertEqual(control("owner", request="r1")["refused"], "request")
+        self.assertEqual(control("executor", who=agent, request="r1")["refused"], "request")
+        # Another device, or a view that is out of date.
+        self.assertEqual(control("executor", who=other, request="r1")["refused"], "controller")
+        self.assertEqual(control("executor", request="r1", generation=generation - 1)["refused"], "controller")
+        self.assertNotIn("returned", record())
+        self.assertEqual(record()["generation"], generation)
+
+        longest = "r" * 128
+        back = control("executor", request=longest, ref="phone:1")
+        self.assertEqual((back["outcome"], back["record"]["returned"]), ("done", longest))
+        self.assertEqual(back["record"]["controller"], "executor")
+        before = record()
+        self.assertEqual(before["returned"], longest)
+        self.assertEqual(control("executor", request=longest, ref="phone:1")["refused"], "duplicate")
+        self.assertEqual(control("executor", request=longest)["refused"], "controller")
+        self.assertEqual({**record(), "idle": 0}, {**before, "idle": 0})
+        seen = peer.wait(self.act(peer, agent, tab, None, {"op": "inspect"}))
+        self.assertEqual(seen["record"]["returned"], longest)
+
+        self.assertEqual(control("owner")["record"]["returned"], longest)
+        self.assertEqual(control("executor")["record"]["returned"], longest)
+        control("owner", private=True)
+        self.assertEqual(control("executor", request="r2")["record"]["returned"], "r2")
+        self.assertNotIn("returned", record(plain))
+
+        def update(change=lambda saved: None):
+            nonlocal peer
+            peer.call("run", peer="host", environment="env", thread="t1", run=None)
+            self.assertTrue(self.maintain("drain", unused=True)["draining"])
+            self.stop(self.service)
+            self.service.shutdown()
+            self.service.server_close()
+            path = self.state / "kept"
+            saved = json.loads(path.read_text())
+            change(saved["tabs"])
+            path.write_text(json.dumps(saved))
+            self.start()
+            peer = self.peer()
+            peer.hello()
+
+        update()
+        self.assertEqual(record()["returned"], "r2")
+        self.assertNotIn("returned", record(plain))
+        # An earlier worker wrote no such key.
+        update(lambda tabs: [item.pop("returned", None) for item in tabs])
+        self.assertNotIn("returned", record())
+        self.assertNotIn("returned", record(plain))
+
+    def test_replaces(self):
+        """A tab opened again must name the lost one for as long as it lives, so a question can follow the person through a chain and an update."""
+        self.enterContext(patch.object(service, "QUIET_SECONDS", 0))
+        owner = {"role": "owner", "peer": "phone"}
+
+        def restart(meanwhile=lambda: None):
+            self.stop(self.service)
+            self.service.shutdown()
+            self.service.server_close()
+            meanwhile()
+            self.start()
+            peer = self.peer()
+            return peer, {t["tab"]: t for t in peer.hello()["catalog"]["tabs"]}
+
+        def again(peer, lost):
+            replies = [peer.call("reopen", tab=lost, **{"as": owner}) for _ in range(2)]
+            records = [reply["record"] for reply in replies]
+            self.assertEqual([r["replaces"] for r in records], [lost, lost])
+            self.assertEqual(records[0]["tab"], records[1]["tab"])
+            return records[0]["tab"]
+
+        peer = self.peer()
+        peer.hello()
+        agent = self.agent(peer)
+        first = peer.call("open", url="https://example.org/", **{"as": agent})
+        self.assertNotIn("replaces", first["record"])
+        peer, tabs = restart()
+        self.assertEqual(tabs, {})
+        second = again(peer, first["tab"])
+        peer, _ = restart()
+        third = again(peer, second)
+        agent = self.agent(peer)
+        other = self.open(peer, agent)
+        self.assertEqual(peer.wait(self.act(peer, agent, third, 1))["record"]["replaces"], second)
+
+        finish = dict(peer="host", environment="env", thread="t1", run=None)
+        peer.call("run", **finish)
+        self.assertTrue(self.maintain("drain", unused=True)["draining"])
+        peer, tabs = restart()
+        self.assertEqual(tabs[third]["replaces"], second)
+        self.assertNotIn("replaces", tabs[other])
+        # The person's app may ask again after the update.
+        self.assertEqual(again(peer, second), third)
+        tabs = {t["tab"]: t for t in peer.call("catalog")["catalog"]["tabs"]}
+        self.assertEqual((set(tabs), tabs[third]["replaces"]), ({third, other}, second))
+
+        # An earlier worker wrote no such key.
+        self.assertTrue(self.maintain("drain", unused=True)["draining"])
+        path = self.state / "kept"
+
+        def older():
+            saved = json.loads(path.read_text())
+            self.assertEqual([tab.pop("replaces", None) for tab in saved["tabs"]], [second, None])
+            path.write_text(json.dumps(saved))
+
+        _, tabs = restart(older)
+        self.assertEqual(set(tabs), {third, other})
+        self.assertNotIn("replaces", tabs[third])
 
     def test_unused_tabs_close(self):
         """A forgotten page must not hold back updates forever, and a page still in use must survive."""

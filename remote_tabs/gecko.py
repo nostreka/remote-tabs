@@ -3,6 +3,7 @@
 
 import itertools
 import json
+import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
@@ -10,7 +11,7 @@ from .browser import BrowserError
 from .protocol import address
 
 HERE = Path(__file__).parent
-CONTROLS = "\n".join((HERE / f).read_text() for f in ("map.js", "text.js", "login.js", "menu.js", "grab.js", "controls.js"))
+CONTROLS = "\n".join((HERE / f).read_text() for f in ("map.js", "text.js", "login.js", "menu.js", "grab.js", "kept.js", "controls.js"))
 # Only an explicit cache miss can install the script and run the operation.
 # An interrupted navigation can yield null after dispatching a click.
 CALL = """if (!this.remoteTabs || this.state?.doc !== document) return false;
@@ -22,6 +23,10 @@ DOCUMENT = "return [document.documentURI, window.windowGlobalChild.innerWindowId
 # A replacement at the same position must never inherit its predecessor's refs.
 FRAME_IDS = itertools.count(1)
 FRAME_BASE = 2**32
+# A page with more frames than this could hide a second field that fits.
+SOUGHT_FRAMES = 64
+# Firefox works for one tab at a time. No page may hold up the others for longer.
+SOUGHT_SECONDS = 1
 
 
 def translate(frame, box):
@@ -139,7 +144,7 @@ class Gecko:
         if reply is False:
             if args.get("embedded"):
                 return {"refused": "changed"}
-            if "clip" in args:
+            if "clip" in args or args.get("depth"):
                 args["base"] = next(FRAME_IDS) * FRAME_BASE
             reply = self.b.content(CONTROLS, args)
         if not reply or reply == "null":
@@ -159,6 +164,107 @@ class Gecko:
                     return {"refused": "changed"}
                 q = dict(q, rev=rev, embedded=True)
             return self.content(q)
+
+    def keep(self, q, kept, live):
+        """Remember a control of the current view. The description is for this worker alone."""
+        target = q["id"]
+        route = self.routes.get(target // FRAME_BASE) if target >= FRAME_BASE else ()
+        if route is None:
+            return {"refused": "moved"}
+        args = dict(op="keep", kept=kept, live=live)
+        here = dict(rev=q["rev"], y=q["y"])
+        sites = []
+        with ExitStack() as stack:
+            for frame, rev, y in route:
+                step = self.content(dict(args, **here, frame=frame["id"]))
+                if "refused" in step:
+                    return step
+                sites.append(step["site"])
+                if not stack.enter_context(self.inside(frame)):
+                    return {"refused": "changed"}
+                here = dict(rev=rev, y=y)
+            result = self.content(dict(args, **here, id=target, embedded=bool(route)))
+        if "refused" in result:
+            return result
+        # The site of every frame around the field, without the page itself.
+        field = {"details": result["details"], "frames": [*sites, result["site"]][1:]}
+        # Two of a kind stay two of a kind, even if one is gone later.
+        if len(self.search(dict(kept="", field=field, live=live), q["rev"]) or ()) != 1:
+            field["details"] = None
+        return {"field": field}
+
+    def search(self, q, rev):
+        """The way to every field that fits, at most two. None if that is uncertain."""
+        until = time.monotonic() + SOUGHT_SECONDS
+        found = []
+        left = SOUGHT_FRAMES
+
+        def seek(rev, route=()):
+            nonlocal left
+            ms = 1000 * (until - time.monotonic())
+            if ms <= 0:
+                raise BrowserError("changed")
+            here = self.content(dict(q, op="seek", rev=rev, depth=len(route), left=left, ms=ms))
+            if "count" not in here:
+                raise BrowserError("changed")
+            found.extend([route] * here["count"])
+            left -= len(here["frames"])
+            for frame in here["frames"]:
+                if len(found) > 1:
+                    return
+                with self.inside(frame) as entered:
+                    if not entered:
+                        raise BrowserError("changed")
+                    if child := self.document():
+                        seek(child, (*route, (frame, child)))
+
+        return found if self.certain(seek, rev) else None
+
+    @staticmethod
+    def certain(work, *args):
+        """Whether the page stood still meanwhile."""
+        try:
+            work(*args)
+            return True
+        except BrowserError as exc:
+            if exc.args[0] not in ("changed", "no such frame", "stale element reference"):
+                raise
+            return False
+
+    def reveal(self, kept, field, live, rev, still=False):
+        """Scroll to the one field that fits and measure it. None if that is not certain."""
+        q = dict(kept=kept, field=field, live=live, still=still)
+        found = self.search(q, rev)
+        if not found or len(found) > 1:
+            return None
+        spot = {}
+
+        def show(rev, route):
+            if not route:
+                return self.content(dict(q, op="show", rev=rev))
+            (frame, child), *rest = route
+            with self.inside(frame) as entered:
+                inner = show(child, rest) if entered else {}
+            if "box" not in inner:
+                return inner
+            outer = self.content(dict(q, op="show", rev=rev, within=frame["id"], box=inner["box"]))
+            return dict(outer, id=inner["id"])
+
+        self.certain(lambda: spot.update(show(rev, found[0])))
+        return {k: spot[k] for k in ("id", "box", "y")} if "box" in spot else None
+
+    def document(self):
+        """The ID of the document in this frame, or None if nobody may see it."""
+        document = self.b.content(DOCUMENT)
+        if not document:
+            raise BrowserError("changed")  # The frame is still loading. Its paint brings it back.
+        url, rev = document
+        if url not in ("about:blank", "about:srcdoc"):
+            try:
+                address(url)
+            except ValueError:
+                return None
+        return rev
 
     @contextmanager
     def inside(self, frame, points=None, *, held=False):
@@ -185,15 +291,9 @@ class Gecko:
                         continue
                     # Check the real document URI before installing the sandbox.
                     # An internal Firefox error page can retain the requested URL.
-                    document = self.b.content(DOCUMENT)
-                    if not document:
-                        continue  # The frame is still loading. Its paint brings it back.
-                    url, rev = document
-                    if url not in ("about:blank", "about:srcdoc"):
-                        try:
-                            address(url)
-                        except ValueError:
-                            continue
+                    rev = self.document()
+                    if not rev:
+                        continue
                     child = self.content(
                         {
                             "op": "map",

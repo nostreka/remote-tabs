@@ -227,7 +227,7 @@ svg {
   translate: 0 calc(-1 * var(--first, 0px));
   pointer-events: none;
 }
-#paper.holding :is(#range, #hint, #edit) {
+#paper.holding :is(#range, #hint, #kept, #edit) {
   visibility: hidden;
 }
 #strips,
@@ -278,6 +278,25 @@ svg {
 #hint.down {
   background: #0d8c7333;
   outline-color: var(--teal);
+}
+/* White on both sides keeps the line visible on any page. Half of it lies over
+   the edge of the field, so a label close above stays readable. */
+#kept {
+  position: absolute;
+  z-index: 4;
+  pointer-events: none;
+  border-radius: 4px;
+  box-shadow:
+    inset 0 0 0 1px #0a7d66,
+    inset 0 0 0 2px #fff,
+    0 0 0 1px #0a7d66,
+    0 0 0 2px #fff;
+  animation: arrive 0.45s ease-out 2;
+}
+@keyframes arrive {
+  from {
+    opacity: 0;
+  }
 }
 #edit {
   z-index: 5;
@@ -743,7 +762,8 @@ footer {
   #lag span:after {
     transition: none;
   }
-  #edit.rich:focus {
+  #edit.rich:focus,
+  #kept {
     animation: none;
   }
 }

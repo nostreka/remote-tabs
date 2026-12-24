@@ -65,9 +65,16 @@ VIEW_REQUESTS = 4
 # second after a short burst. Input lifts both limits.
 STREAM_BYTES = 4_000_000
 STREAM_BURST = 3_000_000
+# How many fields a tab keeps for a person who arrives later, and the private
+# ones an agent can ask for without seeing them.
+KEPT_FIELDS = 8
+KINDS = ("code", "password", "card")
+# The longest name of a request that a page can be handed back for.
+REQUEST_NAME = 128
 # These replies bring a new frame, so a view waiting for one can stop.
 FRAMES = {
-    "go", "back", "forward", "reload", "attach", "resize", "point", "select", "key", "escape", "wheel", "dialog"
+    "go", "back", "forward", "reload", "attach", "resize", "point", "select", "key", "escape", "wheel", "dialog",
+    "reveal",
 }
 BACKLOG = 8 * 1024 * 1024
 
@@ -118,6 +125,18 @@ def reads(q):
     )
 
 
+def sight(q, rev=1):
+    """The look at a revealed field. It builds on the frames its viewer has."""
+    known = {k: q[k] for k in ("frame", "strips", "chain", "shape", "metadataOnly") if k in q}
+    return {"frame": 0, **known, "op": "sync", "rev": rev, "y": 0, "force": True}
+
+
+def keeps(item):
+    """Check the kept fields of a saved tab. Older files have none."""
+    for field in item.setdefault("fields", {}).values():
+        field["origin"], field["field"]
+
+
 def load_addresses(path):
     # Every tab listed here belonged to an earlier worker, so its page is gone.
     try:
@@ -129,7 +148,8 @@ def load_addresses(path):
     kept = {}
     for tab, item in entries:
         # One unusable entry must not cost the others.
-        with contextlib.suppress(ValueError, TypeError, KeyError):
+        with contextlib.suppress(ValueError, TypeError, KeyError, AttributeError):
+            keeps(item)
             if item["at"] > since and address(item["url"]):
                 kept[tab] = item
     return kept
@@ -149,6 +169,11 @@ def load_kept(path):
                 address(item["url"])
             binding(item), item["partition"], item["origin"], item["title"], item["generation"]
             item["opener"]
+            if "replaces" in item:
+                uuid.UUID(item["replaces"])
+            if "returned" in item:
+                name(item["returned"], REQUEST_NAME)
+            keeps(item)
             if item["size"]:
                 item["size"] = Layout(tuple(item["size"]), pinned=item["pinned"])
         return str(uuid.UUID(kept["worker"])), int(kept["revision"]), kept["tabs"], kept["closed"]
@@ -228,8 +253,6 @@ class SharedPage(Page):
         self.recheck = None
         # The size to keep while the page has no Firefox tab.
         self.layout = None
-        # The lost tab whose address this one opened again.
-        self.replaces = None
         # The page opened a tab, or one it opened is gone. The next reply says so.
         self.news = False
         # A tab that opens before this moment came from a middle click.
@@ -237,6 +260,9 @@ class SharedPage(Page):
         self.held = None
         # Who held the page before, and until when in milliseconds.
         self.holders = collections.deque(maxlen=16)
+        # Fields kept for the person by opaque ID, oldest first. An agent never
+        # sees more than the ID.
+        self.fields = {}
 
     def note_edits(self, meta):
         # The main document says whether it holds edits after every input. Edits
@@ -379,13 +405,14 @@ class Service(Home):
         self.uploads = Uploads(state)
         super().__init__(state, browser, Broker)
         for item in kept:
-            same = {k: item[k] for k in ("tab", "origin", "title", "opener")}
+            same = {k: item[k] for k in ("tab", "origin", "title", "opener", "replaces", "returned") if k in item}
             self.reserve(
                 Nobody, None, {"role": "owner", "peer": None}, {}, binding(item), item["partition"],
                 item["url"], generation=item["generation"] + 1, **same,
             )
             page = self.pages[item["tab"]]
             page.layout = item["size"]
+            page.fields = item["fields"]
             page.touched -= QUIET_SECONDS
             self.remember(item["tab"], item["url"])
         self.returning, self.jobs = self.jobs, self.returning
@@ -443,7 +470,7 @@ class Service(Home):
         if not url or url == "about:blank":
             return
         item = {k: record[k] for k in ("peer", "environment", "thread", "partition", "private")}
-        item.update(url=url, held=record["controller"] == "owner")
+        item.update(url=url, held=record["controller"] == "owner", fields=dict(self.pages[tab].fields))
         if item.items() <= self.addresses.get(tab, {}).items():
             return
         self.addresses[tab] = dict(item, at=time.time())
@@ -500,16 +527,18 @@ class Service(Home):
     def keep(self):
         # Written while nothing can use these tabs any more, and deleted before
         # the first of them loads. A crash never brings back an older list.
-        same = ("tab", "peer", "environment", "thread", "partition", "origin", "title", "generation", "opener")
+        same = ("tab", "peer", "environment", "thread", "partition", "origin", "title", "generation", "opener",
+                "replaces", "returned")
         tabs = []
         for tab, record in self.records.items():
             page = self.pages[tab]
             layout = self.browser.layouts.get(page.id) if page.handle else page.layout
             tabs.append(dict(
-                {k: record[k] for k in same},
+                {k: record[k] for k in same if k in record},
                 url=self.addresses.get(tab, {}).get("url"),
                 size=layout and layout.size,
                 pinned=bool(layout and layout.pinned),
+                fields=page.fields,
             ))
         kept = dict(worker=self.worker, revision=self.revision, tabs=tabs, closed=list(self.closed))
         store(self.kept_file, kept)
@@ -701,6 +730,8 @@ class Service(Home):
             browser={"version": self.browser.version, "platform": self.browser.platform},
             settings=self.settings(),
             keptSignIns=True,
+            keptFields=True,
+            returns=True,
             admission="held" if self.draining else "open",
             catalog=self.catalog(),
         )
@@ -902,7 +933,7 @@ class Service(Home):
         if duplicate:
             return duplicate, None
         # The first reply may have been lost. Never open a second copy.
-        opened = next((t for t, page in self.pages.items() if page.replaces == lost), None)
+        opened = next((t for t, r in self.records.items() if r.get("replaces") == lost), None)
         if opened:
             entry["tab"] = opened
             self.settle(entry, "done")
@@ -915,9 +946,9 @@ class Service(Home):
         held = dict(controller="owner", owner=who["peer"], private=saved["private"])
         job = self.reserve(
             conn, rid, who, entry, binding(saved), saved["partition"], saved["url"],
-            **(held if saved["held"] else {}),
+            replaces=lost, **(held if saved["held"] else {}),
         )
-        self.pages[job.tab].replaces = lost
+        self.pages[job.tab].fields = dict(saved["fields"])
         return None, None
 
     def op_command(self, conn, rid, q):
@@ -940,6 +971,16 @@ class Service(Home):
                 raise ValueError()
             if "drop" in inner:
                 command(dict(inner["drop"], op="hover"), None)
+        elif op == "keep":
+            if who["role"] != "executor" or ("id" in inner) == ("kind" in inner):
+                raise ValueError()
+            if "id" in inner:
+                command(dict(inner, op="hover", x=0, v=0), None)
+            elif inner["kind"] not in KINDS:
+                raise ValueError()
+        elif op == "reveal":
+            name(inner["kept"], 64)
+            command(sight(inner), None)
         elif op not in ("inspect", "snapshot"):
             # The size can still change before this runs.
             wait = command(inner, None).get("wait")
@@ -971,7 +1012,7 @@ class Service(Home):
         if not reason and op == "range" and inner.get("describe") is True:
             if who["role"] != "owner" or self.records[tab]["private"]:
                 reason = "protected"
-        if not reason and op in ("login", "passkey", "menu", "image", "grab") and who["role"] != "owner":
+        if not reason and op in ("login", "passkey", "menu", "image", "grab", "reveal") and who["role"] != "owner":
             reason = "protected"
         if not reason and op == "login" and not self.records[tab]["private"]:
             reason = "protected"
@@ -1022,8 +1063,10 @@ class Service(Home):
             raise ValueError()
         tab = name(q["tab"], 64)
         controller = q["controller"]
-        if controller not in ("owner", "executor"):
+        if controller not in ("owner", "executor") or "request" in q and controller == "owner":
             raise ValueError()
+        # The request that this answers. The person's app can be gone right afterwards.
+        returned = {"returned": name(q["request"], REQUEST_NAME)} if "request" in q else {}
         entry, duplicate = self.enter(rid, q, "control", tab)
         if duplicate:
             return duplicate, None
@@ -1053,6 +1096,7 @@ class Service(Home):
             # from the current holder can end a private sign-in.
             private=owner and (record["private"] or q.get("private") is True),
             generation=record["generation"] + 1,
+            **returned,
         )
         self.touch(record)
         self.remember(tab)
@@ -1757,6 +1801,72 @@ class Service(Home):
             return result
         return {"attached": len(paths)}
 
+    def keep_field(self, page, q):
+        """Keep a field for the person. The agent learns an opaque ID and the site."""
+        select_tab(self.browser, page.handle, page.id)
+        page.tab.acted = False
+        if self.browser.dialog():
+            return {"refused": "dialog"}
+        place = origin(page.tab.inspect()["url"])
+        if not place:
+            return {"refused": "empty"}
+        kept = str(uuid.uuid4())
+        # Nobody looks for a private field yet, so its kind says nothing about the page.
+        field = {"kind": q.get("kind")}
+        if "id" in q:
+            # A refusal must not cost the oldest field.
+            result = page.tab.gecko.keep(q, kept, [*page.fields, kept])
+            if "refused" in result:
+                return result
+            field = result["field"]
+        page.fields[kept] = {"origin": place, "field": field}
+        while len(page.fields) > KEPT_FIELDS:
+            del page.fields[next(iter(page.fields))]
+        return {"kept": kept, "origin": place}
+
+    def reveal(self, job, page):
+        """Find a kept field again, scroll to it and show the page there."""
+        base, kept = job.page, job.q["kept"]
+
+        def look(target, q):
+            q = sight(q, max(target.tab.rev, 1))
+            return self.perform(target, target.key, q, private_input=job.private_input, wait=False)
+
+        def measure(meta, still=False):
+            item = base.fields.get(kept)
+            if not item or item["origin"] != origin(meta["url"]):
+                return None
+            return base.tab.gecko.reveal(kept, item["field"], list(base.fields), meta["rev"], still)
+
+        meta, known = {}, (page.tab.rev, page.tab.shape)
+        # Scrolling can make a page load another one or change its size. Measure
+        # again in the same document, shape and place that the picture shows.
+        for _ in range(2):
+            page.tab.acted = False
+            try:
+                # A new page in a narrow view may still get another size first.
+                meta, _ = look(base, {"metadataOnly": True})
+                if self.browser.dialog():
+                    return {"refused": "dialog"}, b""
+                if "refused" in meta or not (spot := measure(meta)):
+                    break
+                seen = meta["rev"], self.browser.layout.shape
+                meta, data = look(page, job.q)
+                page.tab.acted = "refused" not in meta
+                if page.tab.acted and seen == (meta["rev"], self.browser.layout.shape):
+                    now = measure(meta, still=True)
+                    if now and now["id"] == spot["id"] and abs(now["y"] - meta["y"]) < 1:
+                        # The top level id of a reply belongs to its request.
+                        return dict(meta, found=True, target=now["id"], box=now["box"]), data
+            except BrowserError as exc:
+                if exc.args[0] not in ("changed", "no such frame"):
+                    raise
+                meta = {}
+            # The viewer never gets this picture. It still has the document and shape from before.
+            page.forget_pixels()
+            page.tab.rev, page.tab.shape = known
+        return (meta if "refused" in meta else {"found": False, "reason": "changed"}), b""
+
     def places(self):
         """The address and site of every open Firefox tab."""
         return self.browser.window("return w.remoteTabSignIns.pages()")
@@ -1912,6 +2022,13 @@ class Service(Home):
                             reply = {"refused": "dialog"}, b""
                         else:
                             reply = self.upload(job, page), b""
+                    elif job.q["op"] in ("keep", "reveal"):
+                        if not page.handle:
+                            reply = {"refused": "expired"}, b""
+                        elif job.q["op"] == "keep":
+                            reply = self.keep_field(page, job.q), b""
+                        else:
+                            reply = self.reveal(job, page)
                     elif job.q["op"] == "popups" and page.handle:
                         select_tab(self.browser, page.handle, page.id)
                         self.browser.chrome("w.remoteTabWindows.allow(tab)")
@@ -2036,7 +2153,7 @@ class Service(Home):
                 changes["edited"] = bool(job.page.draft)
                 if any(record[k] != v for k, v in changes.items()):
                     self.touch(record).update(changes)
-                if lost := job.kind == "open" and job.page.replaces:
+                if lost := job.kind == "open" and record.get("replaces"):
                     # Only a tab that exists takes over the saved address.
                     if saved := self.addresses.pop(lost, None):
                         self.addresses[job.tab] = saved

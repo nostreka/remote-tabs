@@ -136,6 +136,9 @@ class Interaction(unittest.TestCase):
         edit = dict(rev=scene["rev"], id=focus["id"], value="42", start=2, end=2)
         self.assertTrue(self.tab.gecko.run("edit", **edit, metadataOnly=True)["edited"])
 
+        # Nobody arrives later in a person's own tab, and its page must not scroll.
+        self.assertEqual(run("keep", "Count", kept="k", live=["k"])["refused"], "request")
+
         colors = next(c for c in scene["controls"] if c.get("multiple"))
         ids = [option["id"] for option in colors["options"]]
         self.assertEqual(run("select", "Colors", options=[ids[0], ids[2]])["selected"], ["Red", "Blue"])
