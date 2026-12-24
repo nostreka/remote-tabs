@@ -940,6 +940,33 @@ class Settle(unittest.TestCase):
             v.until(lambda: v.content("return document.body.dataset.ready"))
             self.assertTrue(v.settle(4))
 
+    def test_tap_before_the_answer(self):
+        """A tap counts from the question what lies there until the click, and is reported if the connection takes the question."""
+        with self.viewer() as v:
+            self.page("window.eval('taps = 0; onclick = () => taps++')")
+
+            def tap():
+                v.content("""const view = document.getElementById('view'), r = document.getElementById('stage').getBoundingClientRect()
+                    for (const type of ['pointerdown', 'pointerup', 'click']) view.dispatchEvent(new window.PointerEvent(type,
+                      { bubbles: true, isPrimary: true, pointerType: 'touch', clientX: r.x + r.width * .7, clientY: r.y + r.height * .7 }))""")
+
+            gate = v.rules["hover"] = threading.Event()
+            tap()
+            v.ask(1)
+            time.sleep(0.4)
+            self.assertEqual(len(v.said()), 1)
+            gate.set()
+            self.assertTrue(v.answer(1))
+            self.assertEqual(self.page("return window.wrappedJSObject.taps"), 1)
+            for attempt, (reason, arrived) in enumerate([("moved", True), ("busy", False), ("lost", False)], 2):
+                with self.subTest(reason):
+                    v.rules["hover"] = reason
+                    tap()
+                    self.assertEqual(v.settle(attempt), arrived)
+                    del v.rules["hover"]
+                    v.until(lambda: v.content("return document.body.dataset.ready"))
+            self.assertEqual(self.page("return window.wrappedJSObject.taps"), 1)
+
     def test_held_drag(self):
         """A drag that is still held must end where the pointer is, before the answer."""
         with self.viewer() as v:

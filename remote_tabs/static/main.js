@@ -141,6 +141,7 @@ let push = false,
   windows = false,
   menus = false,
   grabs = false,
+  taps = false,
   listening = 0,
   hovered = null,
   resuming = false // Whether to go on in the last field.
@@ -175,7 +176,6 @@ function letGo() {
   down = null
   hint.classList.remove('down')
   if (start.grab) {
-    touched = false
     settle.during(start, finishGrab(start, pointer || start, start.grab.at))
   } else activate(start, pointer)
 }
@@ -402,6 +402,7 @@ async function pump() {
         kept.answer(search)
         continue
       }
+      if (q.op === 'point' && !q.id && !(await name(q))) continue
       const command = (doing.command = { ...q, ...surface.references, chain: push })
       const result = await perform(command, true, draft)
       settle.done(doing, command)
@@ -414,6 +415,17 @@ async function pump() {
     doing = null
     schedule(0)
   }
+}
+// A tap says only where it was. As for a mouse, Firefox first names what lies
+// there, and the click counts only if that is still the target.
+async function name(q) {
+  const { x, v, y, rev, stamp, shape } = q
+  const question = { op: 'hover', x, v, y, rev, stamp, shape }
+  const hit = (await perform(question, true))?.hit
+  if (hit && !hit.blocked) return (q.id = hit.id)
+  const reply = replies.get(question)
+  settle.dropped(doing, reply ? reply.refused : 'connection')
+  if (hit) explain(hit)
 }
 // Find and keyboard jumps have a known destination. Gather the surrounding
 // pixels in one network round trip, then move locally and let Gecko correct it.
@@ -663,6 +675,7 @@ async function perform(q, foreground, draft) {
       windows = r.windows === true
       menus = r.menus === true
       grabs = r.grabs === true
+      taps = r.taps === true
       needFrame = 0
       idle = 0
       editor.close()
@@ -833,7 +846,7 @@ async function perform(q, foreground, draft) {
       if (thread && document.hidden && !r.reset) askFrame(90)
       if (!r.reset && pointer && !editor.el) hoverSoon()
     }
-    if (q.op === 'reveal') return r
+    if (q.op === 'reveal' || q.op === 'hover') return r
   } catch (e) {
     if (!current()) return
     const reason = e.message
@@ -973,6 +986,7 @@ function track(e) {
 // the drag, or it selects text as in any browser.
 function startGrab(start) {
   start.drag = hint.hidden = true
+  touched = false // The click after a drag is no tap.
   const holds = () => down === start && valid()
   const show = r => {
     if (r.rects && holds() && start.y === surface.y) paintSelection(r.rects, start.y)
@@ -1183,23 +1197,21 @@ function activate(start, end) {
     const draft = target?.field || target?.rich ? editor.start(target) : null
     enqueue({ op: 'point', x, v, y, id, draft })
   } else {
-    if (exact?.card && embedded) report(errors.privateCard, true)
-    else if (exact?.blocked) {
-      const login = embedded && exact.login
-      report(
-        login ? t('Use private sign-in to enter a password or code.', 'Użyj prywatnego logowania, żeby wpisać hasło lub kod.') : errors.protected,
-        true
-      )
-    }
+    if (exact?.blocked) explain(exact)
     hoverSoon(0)
   }
+}
+// Say why nobody can click here.
+function explain({ card, login }) {
+  if (card && embedded) return report(errors.privateCard, true)
+  const signIn = t('Use private sign-in to enter a password or code.', 'Użyj prywatnego logowania, żeby wpisać hasło lub kod.')
+  report(login && embedded ? signIn : errors.protected, true)
 }
 function lift(e) {
   const start = down
   down = null
   hint.classList.remove('down')
   if (start.grab) {
-    touched = false // The click after a drag is no tap.
     settle.during(start, finishGrab(start, surface.location(e), surface.location(e, true)))
   } else if (!start.touch) activate(start, surface.location(e))
 }
@@ -1208,20 +1220,24 @@ view.addEventListener('pointerup', e => {
 })
 // Whether the last press was a finger. WebKit on iOS calls the click of a tap a mouse's.
 let touched = false
-view.addEventListener('pointerdown', e => (touched = e.pointerType === 'touch'), true)
+// The second finger of a gesture and a finger that stops a scroll tap nothing.
+view.addEventListener('pointerdown', e => {
+  touched = e.pointerType === 'touch' && e.isPrimary && now() - quiet > 100
+}, true)
 view.addEventListener('click', e => {
   if (!canPoint() || !touched || down || e.target === editor.el) return
   track(e)
   const target = aim()
-  if (!target) return
+  if (!target && !taps) return
   // A tap elsewhere ends the typing, like the press of a mouse. Otherwise the
   // next tap on that field would stay in this screen and never reach Firefox.
-  if (!target.field && !target.rich) {
+  if (!target?.field && !target?.rich) {
     editor.flush()
     editor.close()
     view.focus({ preventScroll: true })
   }
-  activate({ ...pointer, target, id: target.id, y: surface.y }, pointer)
+  if (target) activate({ ...pointer, target, id: target.id, y: surface.y }, pointer)
+  else enqueue({ op: 'point', ...pointer, y: surface.y })
 })
 // Ask Firefox what is under the pointer. A page with a menu of its own shows
 // that one. The menu here belongs to this screen, and so does its clipboard.

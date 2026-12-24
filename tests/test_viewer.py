@@ -269,7 +269,7 @@ class Viewer(unittest.TestCase):
                 self.viewer.content(
                     """
                     const r = this.el('stage').getBoundingClientRect()
-                    const at = { clientX: r.left + r.width * .15, clientY: r.top + r.height * .15, bubbles: true }
+                    const at = { clientX: r.left + r.width * .15, clientY: r.top + r.height * .15, bubbles: true, isPrimary: true }
                     for (const [name, pointerType] of [['pointerdown', 'touch'], ['pointerup', 'touch'], ['click', '%s']])
                       this.el('view').dispatchEvent(new PointerEvent(name, { ...at, pointerType }))
                 """
@@ -299,7 +299,7 @@ class Viewer(unittest.TestCase):
             self.viewer.content(
                 """
                 const r = this.el('stage').getBoundingClientRect(), [y] = arguments
-                const at = { clientX: r.left + r.width * .15, clientY: r.top + r.height * y / 800, bubbles: true }
+                const at = { clientX: r.left + r.width * .15, clientY: r.top + r.height * y / 800, bubbles: true, isPrimary: true }
                 const target = document.elementFromPoint(at.clientX, at.clientY)
                 for (const name of ['pointerdown', 'pointerup', 'click'])
                   target.dispatchEvent(new PointerEvent(name, { ...at, pointerType: 'touch' }))""",
