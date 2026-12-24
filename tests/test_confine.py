@@ -11,12 +11,14 @@ import re
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).parent))  # For python3 -m unittest tests.test_confine.
 from test_webgl import FIREFOX, PAGE, lockable, processes
 
 from remote_tabs import browser
@@ -55,6 +57,53 @@ def with_mesa(b):
 
 def filters(status):
     return int(re.search(r"Seccomp_filters:\s*(\d+)", status)[1])
+
+
+@unittest.skipUnless(lockable(), "needs libegl1, libgles2 and Landlock ABI 8")
+class Layers(unittest.TestCase):
+    """Each layer of the lock without the other one."""
+
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        folder = Path(browser.__file__).parent
+        path = compile_library(
+            self.home / "layers.so", Path(__file__).with_name("layers.c").read_text(), "-std=gnu11", f"-I{folder}"
+        )
+        self.library = ctypes.CDLL(str(path))
+
+    def files(self, with_lock):
+        folder = self.home / f"files-{with_lock}"
+        for name in ("folder", "other"):
+            (folder / name).mkdir(parents=True)
+        for name in ("file", "old"):
+            (folder / name).write_text("x")
+        reading, writing = os.pipe()
+        with socket.socket(socket.AF_UNIX) as listener, open(reading) as names:
+            listener.bind("\0" + str(folder))
+            listener.listen()
+            status = self.library.files_alone(os.fsencode(folder), writing, listener.fileno(), with_lock)
+            os.close(writing)
+            self.assertEqual(status, 0)
+            return names.read()
+
+    def test_landlock_alone(self):
+        """Landlock must refuse every kind of access by itself, all of which works without it."""
+        self.assertEqual(self.files(1), "execute refused ")
+        self.assertEqual(
+            self.files(0),
+            "write read list truncate ioctl make directory make file make fifo make device make disk make link make socket "
+            "remove file remove directory move connect bind hidden socket signal execute ",
+        )
+
+    def test_old_calls(self):
+        """The 32-bit calls have other numbers, so the first one must end the process."""
+        if self.library.old_call(os.fsencode(self.home), 0):
+            self.skipTest("This kernel has no 32-bit calls.")
+        self.assertEqual(self.library.old_call(os.fsencode(self.home), 1) & 0x7F, signal.SIGSYS)
+
+    def test_foreign_lock(self):
+        """A process that this driver has not locked itself must get no Mesa, whatever it looks like."""
+        self.assertEqual(self.library.foreign_lock(os.fsencode(self.home)), 0)
 
 
 class Closed(unittest.TestCase):
@@ -160,9 +209,29 @@ class Lock(unittest.TestCase):
         """The driver must refuse Mesa to a process that is not Firefox's GPU process."""
         with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, HOME=home):
             driver = ctypes.CDLL(str(browser.HERE / "libconfine.so"))
+            (Path(home) / "webgl").write_bytes(browser.UNTRIED)
             self.assertEqual(driver["__egl_Main"](0, None, None, None), 0)
             self.assertEqual((Path(home) / "webgl").read_bytes(), b"0")
         self.assertFalse(has_mesa(os.getpid()))
+
+    def test_loaded_again(self):
+        """The driver must know its own locked process again after Firefox let it go, when its file is out of reach."""
+        script = """
+import ctypes, _ctypes, sys
+room = [ctypes.create_string_buffer(8192) for _ in range(3)]
+for _ in range(2):
+    driver = ctypes.CDLL(sys.argv[1])
+    print(driver["__egl_Main"](0, *room), flush=True)
+    _ctypes.dlclose(driver._handle)
+"""
+        with tempfile.TemporaryDirectory() as home:
+            (Path(home) / "webgl").write_bytes(browser.UNTRIED)
+            driver = Path(home) / "driver.so"
+            driver.write_bytes((browser.HERE / "libconfine.so").read_bytes())
+            command = [sys.executable, "-c", script, driver, "gpu"]
+            result = subprocess.run(command, env=os.environ | {"HOME": home}, capture_output=True, text=True)
+            self.assertEqual(result.stdout.split(), ["1", "1"], result.stderr)
+            self.assertEqual((Path(home) / "webgl").read_bytes(), b"1")
 
     def test_late_failure(self):
         """If the real lock or Mesa fails after a good start, nothing may go on claiming WebGL, and other pages stay."""
@@ -174,6 +243,7 @@ class Lock(unittest.TestCase):
             "filter too long": "#define STEPS 100",
             "crash": "#define prctl(...) (abort(), -1)",
             "no Mesa": "#define dlopen(...) NULL",
+            "no file": '#include <string.h>\n#define open(path, ...) (strstr(path, "/webgl") ? -1 : open(path, __VA_ARGS__))',
         }.items():
             with self.subTest(problem), tempfile.TemporaryDirectory() as directory:
                 library = compile_library(Path(directory) / "broken.so", headers + macro + "\n" + source)
@@ -194,6 +264,7 @@ class Lock(unittest.TestCase):
         """Every new GPU process must be locked again. If they keep dying, Firefox must go on without WebGL."""
         with firefox(FIREFOX) as b:
             for _ in range(2):
+                self.assertTrue(b.webgl)
                 self.assertTrue(draws(b))
                 (gpu,) = processes(b.process.pid)
                 self.assertEqual(with_mesa(b), [gpu])
@@ -208,6 +279,7 @@ class Lock(unittest.TestCase):
                     os.kill(gpu, signal.SIGKILL)
                 time.sleep(0.5)
             self.assertEqual(processes(b.process.pid), [])
+            self.assertFalse(b.webgl)
             self.assertFalse(draws(b))
             self.assertFalse(b.webgl)
             self.assertEqual(with_mesa(b), [])

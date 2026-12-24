@@ -24,6 +24,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -140,6 +141,14 @@ static void allow_with(struct program *p, int call, int argument, uint32_t mask,
   }
   answer(p, REFUSED);
 }
+// Refuse a call unless this argument has this value. Go on with it otherwise.
+static void require(struct program *p, int call, int argument, uint32_t value) {
+  skip_unless(p, BPF_JEQ, call, 4);
+  load(p, offsetof(struct seccomp_data, args[argument]));
+  add(p, BPF_JMP | BPF_JEQ | BPF_K, value, 1, 0);
+  answer(p, REFUSED);
+  load(p, offsetof(struct seccomp_data, nr));
+}
 #define ALLOW_WITH(p, call, argument, mask, ...) \
   allow_with(p, call, argument, mask, (const uint32_t[]){ __VA_ARGS__ }, COUNT(((const uint32_t[]){ __VA_ARGS__ })))
 
@@ -147,6 +156,7 @@ static int lock_calls(void) {
   struct program program = { 0 }, *p = &program;
   const uint32_t any = ~0u, self = getpid();
   load(p, offsetof(struct seccomp_data, arch));
+  // The 32-bit calls have other numbers.
   add(p, BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0);
   answer(p, SECCOMP_RET_KILL_PROCESS);
   load(p, offsetof(struct seccomp_data, nr));
@@ -167,6 +177,7 @@ static int lock_calls(void) {
   ALLOW_WITH(p, SYS_kill, 0, any, self);
   ALLOW_WITH(p, SYS_tgkill, 0, any, self);
   ALLOW_WITH(p, SYS_prlimit64, 0, any, 0, self);
+  require(p, SYS_getpriority, 0, PRIO_PROCESS);
   ALLOW_WITH(p, SYS_getpriority, 1, any, 0, self);
   ALLOW_WITH(p, SYS_sched_getscheduler, 0, any, 0, self);
   ALLOW_WITH(p, SYS_sched_getparam, 0, any, 0, self);
@@ -178,11 +189,7 @@ static int lock_calls(void) {
   ALLOW_WITH(p, SYS_ioctl, 1, any, TCGETS, FIONREAD, FIONBIO, FIOCLEX);
   // One end of a datagram pair could send to any other socket by its name. The
   // other kinds of AF_UNIX only reach their own other end.
-  skip_unless(p, BPF_JEQ, SYS_socketpair, 4);
-  load(p, offsetof(struct seccomp_data, args[0]));
-  add(p, BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 1, 0);
-  answer(p, REFUSED);
-  load(p, offsetof(struct seccomp_data, nr));
+  require(p, SYS_socketpair, 0, AF_UNIX);
   ALLOW_WITH(p, SYS_socketpair, 1, (uint32_t)~(SOCK_NONBLOCK | SOCK_CLOEXEC), SOCK_STREAM, SOCK_SEQPACKET);
   answer(p, REFUSED);
   if (p->full) return 0;
@@ -231,17 +238,30 @@ static unsigned start_mesa(uint32_t version, const void *exports, void *vendor, 
   return entry ? entry(version, exports, vendor, imports) : 0;
 }
 
+// Set once this process has been locked here. Firefox can let EGL go and load
+// it again, so this library has to stay with its answer.
+static int locked;
+
+static int stay(void) {
+  Dl_info own;
+  return dladdr(&locked, &own) && dlopen(own.dli_fname, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
+}
+
 static unsigned start(uint32_t version, const void *exports, void *vendor, void *imports) {
+  if (locked) return start_mesa(version, exports, vendor, imports);
   const char *home = getenv("HOME");
   char path[PATH_MAX];
   if (!home || snprintf(path, sizeof path, "%s/webgl", home) >= (int)sizeof path) return 0;
-  // Firefox can load this again after it let EGL go.
-  if (is_locked(home)) return start_mesa(version, exports, vendor, imports);
-  // Tell the service how it ends: empty while it lasts, then 1 or 0. The lock
-  // leaves no way to open the file again, and it is closed before a page draws.
-  int result = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-  if (result < 0) return 0;
-  unsigned works = is_gpu_process() && confine(home) && start_mesa(version, exports, vendor, imports);
+  // Tell the service how it ends: empty while it lasts, then 1 or 0, and no
+  // file at all if even that fails. The lock leaves no way to open the file
+  // again, and it is closed before a page draws.
+  int result = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC);
+  if (result < 0) {
+    unlink(path);
+    return 0;
+  }
+  locked = is_gpu_process() && stay() && confine(home);
+  unsigned works = locked && start_mesa(version, exports, vendor, imports);
   if (write(result, works ? "1" : "0", 1) != 1) works = 0;
   close(result);
   return works;

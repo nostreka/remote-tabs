@@ -32,6 +32,7 @@ WIDE = 1280
 SPILL = 8
 GL_THREADS = 2
 DRIVER_SECONDS = 2
+UNTRIED = b"?"
 
 
 def chrome_script(target, script):
@@ -130,6 +131,9 @@ def drawing(enabled):
         "layers.gpu-process.allow-headless": enabled,
         # Long drawing must not hold up the compositor of the other tabs.
         "webgl.threadsafe-gl.force-enabled": enabled,
+        # Nothing else has to use that process.
+        "gfx.canvas.accelerated": not enabled,
+        "media.hardware-video-decoding.enabled": not enabled,
     }
 
 
@@ -180,6 +184,7 @@ def software_gl(base):
 
 
 def gl_environment(base, driver):
+    (base / "webgl").write_bytes(UNTRIED)
     vendor = base / "egl.json"
     vendor.write_text(json.dumps({"file_format_version": "1.0.0", "ICD": {"library_path": str(driver)}}))
     return {
@@ -297,6 +302,7 @@ class Browser:
             raise BrowserError("changes")
         # Where the EGL driver says whether it works. None without a GPU process.
         self.driver_state = driver_state
+        self.graphics = None
         if driver_state and not self.window(
             "return Cc['@mozilla.org/gfx/info;1'].getService(Ci.nsIGfxInfo).usingGPUProcess"
         ):
@@ -392,10 +398,29 @@ class Browser:
             result = self.driver_state.read_bytes()
             age = time.time() - self.driver_state.stat().st_mtime
         except OSError:
-            return True  # No page has asked for it since the start.
+            return False
         # Locking the process and loading Mesa takes a moment. A driver that
         # crashes meanwhile never says anything.
-        return result == b"1" or not result and age < DRIVER_SECONDS
+        if result not in (UNTRIED, b"1") and (result or age > DRIVER_SECONDS):
+            return False
+        return bool(self.graphics_process())
+
+    def graphics_process(self):
+        """The ID of Firefox's own GPU process, or None."""
+        if self.graphics and self.is_graphics(self.graphics):
+            return self.graphics
+        numbers = (int(path.name) for path in Path("/proc").glob("[0-9]*"))
+        self.graphics = next(filter(self.is_graphics, numbers), None)
+        return self.graphics
+
+    def is_graphics(self, pid):
+        with contextlib.suppress(OSError, ValueError, IndexError):
+            # A later one comes from Firefox's fork server, as one string.
+            words = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").split()
+            named = words[words.index(b"-parentPid") + 1] == str(self.process.pid).encode()
+            parent = parent_of(pid)
+            return words[-1] == b"gpu" and named and self.process.pid in (parent, parent_of(parent))
+        return False
 
     def free_graphics(self):
         """End the GPU process, which Firefox replaces at once.
@@ -403,16 +428,10 @@ class Browser:
         A shader can run for hours. A capture or the end of its tab then waits
         for it, and Firefox answers nobody else.
         """
-        if not self.driver_state or not self.driver_state.exists():
-            return  # No page has used WebGL, so something else is slow.
-        for path in Path("/proc").glob("[0-9]*"):
-            with contextlib.suppress(OSError, ValueError, IndexError):
-                # A later one comes from Firefox's fork server, as one string.
-                words = (path / "cmdline").read_bytes().replace(b"\0", b" ").split()
-                named = words[words.index(b"-parentPid") + 1] == str(self.process.pid).encode()
-                parent = parent_of(int(path.name))
-                if words[-1] == b"gpu" and named and self.process.pid in (parent, parent_of(parent)):
-                    os.kill(int(path.name), signal.SIGKILL)
+        with contextlib.suppress(OSError):
+            # Before a page has used WebGL, something else is slow.
+            if self.driver_state and self.driver_state.read_bytes() != UNTRIED and (pid := self.graphics_process()):
+                os.kill(pid, signal.SIGKILL)
 
     def driver(self, cmd, **params):
         self.sequence += 1

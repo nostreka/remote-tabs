@@ -2245,7 +2245,7 @@ class Service(Home):
                     ):
                         # An agent reads these like messages of the page's console.
                         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                        meta["errors"] = [{"level": "warn", "text": NO_WEBGL, "timestamp": now}]
+                        meta.setdefault("errors", []).append({"level": "warn", "text": NO_WEBGL, "timestamp": now})
                     if job.q["op"] == "inspect" and job.q.get("includeDownloads") is True and page.handle:
                         meta["downloads"] = page.list_downloads(self.browser, job.dispatched_generation)
                     if not page.handle and meta.get("refused") == "expired":

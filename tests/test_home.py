@@ -2601,16 +2601,20 @@ class HomeTest(unittest.TestCase):
             owner = dict(role="owner", peer="desktop")
             tab = call("open", url=self.url, **{"as": who})["tab"]
             file = self.state / "driver"
-            for state, result, age, works in (
-                (None, None, 0, False),
-                (file, None, 0, True),
-                (file, "", 0, True),
-                (file, "", 9, False),
-                (file, "0", 0, False),
-                (file, "1", 9, True),
+            for state, result, age, process, works in (
+                (None, None, 0, 1, False),
+                (file, None, 0, 1, False),
+                (file, "?", 99, 1, True),
+                (file, "?", 99, None, False),
+                (file, "", 0, 1, True),
+                (file, "", 9, 1, False),
+                (file, "0", 0, 1, False),
+                (file, "1", 99, 1, True),
+                (file, "1", 99, None, False),
             ):
-                with self.subTest(state=bool(state), result=result, age=age):
+                with self.subTest(state=bool(state), result=result, age=age, process=process):
                     home.browser.driver_state = state
+                    home.browser.graphics_process = lambda process=process: process
                     if result is not None:
                         file.write_text(result)
                         os.utime(file, (time.time() - age,) * 2)

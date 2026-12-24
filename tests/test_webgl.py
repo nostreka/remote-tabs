@@ -69,8 +69,9 @@ def processes(parent):
 
 
 def without_lock(base):
+    environment = browser.gl_environment(base, browser.mesa())
     (base / "webgl").write_text("1")  # Nobody else says so without our driver.
-    return browser.gl_environment(base, browser.mesa())
+    return environment
 
 
 def lockable():

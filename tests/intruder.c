@@ -159,6 +159,15 @@ static const struct { const char *name; int (*attempt)(void); } attempts[] = {
   TRY(slow_parent_down), TRY(read_attributes),
 };
 
+// Whether one of these options gets through. The descriptor or value is wrong.
+static long any_of(int number, int place, const int *options) {
+  for (; *options; options++) {
+    if (place ? syscall(number, -1, *options, 0) >= 0 : syscall(number, *options, 999, 0, 0, 0) >= 0) return 0;
+    if (errno != EPERM) return -1;
+  }
+  return -1;
+}
+
 // Arguments that no kernel accepts, but not because of a missing permission.
 static int passes(int number) {
   long bad = -1, none = 0, size = 999, pid = parent;
@@ -179,7 +188,10 @@ static int passes(int number) {
     case SYS_sched_setattr: result = syscall(number, pid, none, 0); break;
     case SYS_sched_getparam: result = syscall(number, pid, none); break;
     case SYS_setpriority: result = syscall(number, size, pid, 0); break;
-    case SYS_getpriority: result = syscall(number, size, pid); break;
+    case SYS_getpriority:
+      result = syscall(number, size, pid);
+      if (result < 0 && errno == EPERM) result = syscall(number, PRIO_PGRP, 0);
+      break;
     case SYS_ioprio_set: result = syscall(number, size, pid, 0); break;
     case SYS_kcmp: result = syscall(number, pid, pid, size, 0, 0); break;
     case SYS_clone: result = syscall(number, THREAD | CLONE_PIDFD, none, none, none, none); break;
@@ -188,9 +200,11 @@ static int passes(int number) {
       if (result < 0 && errno == EPERM) result = syscall(number, AF_TIPC, SOCK_STREAM, 0, none);
       break;
     case SYS_socket: result = syscall(number, AF_UNIX, size, 0); break;
-    case SYS_prctl: result = syscall(number, PR_SET_DUMPABLE, size, 0, 0, 0); break;
-    case SYS_fcntl: result = syscall(number, 2, F_SETOWN_EX, none); break;
-    case SYS_ioctl: result = syscall(number, 2, TIOCSTI, none); break;
+    case SYS_prctl: result = any_of(number, 0, (const int[]){ PR_SET_DUMPABLE, PR_SET_PTRACER, PR_SET_MM, PR_SET_SECCOMP, 0 }); break;
+    case SYS_fcntl:
+      result = any_of(number, 1, (const int[]){ F_SETOWN, F_SETOWN_EX, F_SETSIG, F_SETPIPE_SZ, F_SETLEASE, F_NOTIFY, F_SETLK, F_OFD_SETLK, 0 });
+      break;
+    case SYS_ioctl: result = any_of(number, 1, (const int[]){ TIOCSTI, TCSETS, FIOASYNC, TIOCGPTPEER, 0 }); break;
     case SYS_personality: result = syscall(number, 0xffffffff); break;
     case SYS_ptrace: result = syscall(number, size, bad, none, none); break;
     default: result = syscall(number, bad, bad, bad, bad, bad, bad);
