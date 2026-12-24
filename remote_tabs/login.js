@@ -105,7 +105,7 @@ async function login(q) {
 // A form that names no address, or a script, stays with its own page.
 function destination(form, button) {
   const named = button?.hasAttribute('formaction') ? button.getAttribute('formaction') : form?.getAttribute('action')
-  if (!named?.trim()) return location.origin
+  if (!named) return location.origin
   const url = window.URL.parse(named, document.baseURI)
   if (url?.protocol === 'javascript:') return location.origin
   return url?.protocol === 'https:' ? url.origin : null
@@ -136,45 +136,68 @@ function signInForm() {
   const { form } = store.login.get(found.fields[0].id)[0]
   if (inputs.some(el => el.form === form && (cardField(el) || /new-password/.test(hint(el))))) return null
   if (found.fields.filter(field => field.kind === 'password').length > 1) return null
-  // The button that Enter presses.
-  const button = form && Array.from(form.getRootNode().querySelectorAll(':default'))
-    .find(el => el.form === form && /^(submit|image)$/.test(el.type))
-  const target = destination(form, button)
+  // Enter presses this button. Without one the only button in sight has to do.
+  const buttons = form ? Array.from(form.getRootNode().querySelectorAll(':default,button,input[type=button]')) : []
+  const own = type => buttons.filter(el => el.form === form && type.test(el.type))
+  const submit = own(/^(submit|image)$/).find(el => el.matches(':default'))
+  const plain = submit ? [] : own(/^button$/).filter(exposed)
+  const target = destination(form, submit)
   if (!target) return null
   const kinds = [...new Set(found.fields.map(field => field.kind))]
-  return { origin: location.origin, target, fields: kinds, described: found.fields, button }
+  return { origin: location.origin, target, fields: kinds, described: found.fields, button: submit ?? (plain.length === 1 ? plain[0] : null) }
 }
 const reported = form => form && { rev: revision(), origin: form.origin, target: form.target, fields: form.fields }
 
 // How often a filled form is looked at, how long a page may take to load before
 // the typing, and how long it has to stay without a form. A password often
-// follows a name only after a moment.
-const LOOK = 50, LOADED = 2000, GONE = 500, NEXT = 3000
+// follows a name only after a moment, and many pages show their form for a
+// moment longer although the password was right.
+const LOOK = 50, LOADED = 2000, GONE = 500, NEXT = 3000, AGAIN = 3000
+
+// Whether this is still the form that was filled in. A page at work can lock the
+// name alone.
+const same = (now, form) => {
+  const secrets = fields => String(fields?.filter(kind => kind !== 'username'))
+  return secrets(form.fields) === secrets(now.fields)
+}
 
 // What to do with the page now, or null while it is still at work.
 function due(now) {
   if (now.refused) return 'end'
-  if (now.stage === 'loading')
-    return document.readyState === 'complete' || Date.now() - now.since > LOADED ? 'type' : null
+  const loaded = document.readyState === 'complete'
+  if (now.stage === 'loading') return loaded || Date.now() - now.since > LOADED ? 'type' : null
   const form = signInForm()
-  const same = form && String(form.fields) === String(now.fields)
-  // A form at work often disables its fields.
-  const busy = !form && [...now.filled.keys()].some(el => el.isConnected && exposed(el))
+  // Or it disables all fields.
+  const busy = form ? same(now, form) : [...now.filled.keys()].some(el => el.isConnected && exposed(el))
   if (now.stage === 'typed') {
-    if (busy) return null
-    if (same && !now.sent) {
-      if (form.target !== now.target) now.refused = 'changed'
-      return now.refused ? 'end' : form.button?.matches(':disabled') ? null : 'press'
+    if (busy && !now.sent) {
+      if (form && form.target !== now.target) now.refused = 'changed'
+      return now.refused ? 'end' : form && !form.button?.matches(':disabled') ? 'press' : null
     }
     // The site went on by itself, as many do after the last digit of a code.
     now.stage = 'sent'
   }
-  if (form && !(same && form.target === now.target)) return 'end'
-  if (form || busy || document.readyState !== 'complete') now.gone = 0
-  else now.gone ||= Date.now()
-  return now.gone && Date.now() - now.gone > (now.secret ? GONE : NEXT) ? 'end' : null
+  const again = now.kinds.includes('password') && form?.fields.includes('password')
+  const shows = busy || (!loaded && (again || !form)) ? null : String(form?.fields ?? '')
+  if (shows !== now.shows) Object.assign(now, { shows, since: Date.now() })
+  if (shows === null) return null
+  const wait = again ? AGAIN : form ? 0 : String(now.kinds) === 'username' ? NEXT : GONE
+  return Date.now() - now.since >= wait ? 'end' : null
 }
 
+// Why a page that had all its time neither took the login nor asks for it again.
+function failure(now, sent) {
+  const next = due(now)
+  if (now.refused) return now.refused
+  const form = signInForm()
+  if (now.stage === 'typed') return form?.button?.matches(':disabled') ? 'disabled' : 'unsent'
+  if (next) return null
+  if (!form || !same(now, form)) return 'unfinished'
+  // Without a form element nobody can tell.
+  return now.last.form && !sent ? 'unsent' : null
+}
+
+const tell = message => Services.cpmm.sendAsyncMessage('RemoteTabs:Filled', { rev: revision(), ...message })
 function rest(now) {
   now.timer?.cancel()
   now.timer = null
@@ -191,18 +214,25 @@ function watch(now) {
       privateInput = false
     }
     rest(now)
-    Services.cpmm.sendAsyncMessage('RemoteTabs:Filled', { rev: revision() })
+    tell({ ready: true })
   }, LOOK, Ci.nsITimer.TYPE_REPEATING_SLACK)
 }
 
+// What of the login this field holds. The name can be the person's own data
+// anywhere but in the field it was typed into.
+function held(now, el) {
+  const { password, otp } = now.values
+  return now.filled.get(el) ?? (!el.value ? null
+    : el.value === password ? 'password'
+    : el.value === otp || (loginKind(el) === 'otp' && otp?.includes(el.value)) ? 'otp' : null)
+}
 // Empty what was typed, also where the page has put it since. The page hears of
 // it, because a script that remembers the value would bring it back. It can also
 // stop everything with a question, so all fields are empty by then.
 function emptyFields(now, name = true) {
   const emptied = []
   for (const el of new Set([...now.filled.keys(), ...everywhere('input,textarea')])) {
-    const kind = now.filled.get(el) ?? Object.keys(now.values).find(key => el.value === now.values[key] ||
-      (key === 'otp' && loginKind(el) === 'otp' && now.values.otp.includes(el.value)))
+    const kind = held(now, el)
     if (!kind || !el.value || (kind === 'username' && !name)) continue
     el.value = ''
     el.editor?.clearUndoRedo()
@@ -211,20 +241,28 @@ function emptyFields(now, name = true) {
   for (const el of emptied) el.dispatchEvent(new window.Event('input', { bubbles: true, composed: true }))
 }
 
-// Runs after all handlers of the page, before Firefox sends the form.
+// A page often sends the login itself.
 function submitted(now, event) {
-  const { target: form, submitter } = event
-  if (![...now.filled.keys()].some(el => el.form === form)) return
-  if (!event.defaultPrevented) {
-    const method = submitter?.getAttribute('formmethod') ?? form.getAttribute('method')
-    // Anything else goes into the address, which others see and the worker keeps.
-    if (!/^(post|dialog)$/i.test(method)) now.refused = 'address'
-    else if (destination(form, submitter) !== now.target) now.refused = 'changed'
-    if (now.refused) return event.preventDefault()
-  }
+  if (![...now.filled.keys()].some(el => el.form === event.target)) return
   now.sent = true
+  tell({ sent: true })
 }
 
+function begin(q) {
+  const now = store.fill = { filled: new Map(), values: {}, kinds: q.kinds, since: Date.now() }
+  now.stage = q.typed ? 'sent' : 'loading'
+  // Another document came before anything was sent.
+  if (q.typed && !q.went) now.refused = 'unsent'
+  now.submitted = event => submitted(now, event)
+  // Firefox can keep this document for a way back.
+  now.leave = () => {
+    rest(now)
+    emptyFields(now)
+    forget(now)
+  }
+  window.addEventListener('pagehide', now.leave, { mozSystemGroup: true })
+  return now
+}
 function forget(now) {
   window.removeEventListener('pagehide', now.leave, { mozSystemGroup: true })
   now.values = {}
@@ -235,13 +273,12 @@ function forget(now) {
 async function typeLogin(now, q) {
   Object.assign(now.values, q.values)
   now.target = q.target
-  now.secret = !!(q.values.password || q.values.otp)
   const fits = () => {
     const form = store.fill === now && q.rev === revision() ? signInForm() : null
     return form?.origin === q.origin && form.target === q.target ? form : null
   }
   now.fields = fits()?.fields ?? []
-  const kinds = now.fields.filter(kind => q.values[kind])
+  const kinds = now.kinds = now.fields.filter(kind => q.values[kind])
   if (!kinds.length) return { refused: 'changed' }
   for (const kind of kinds) {
     // The page had time to change since the last field.
@@ -264,10 +301,10 @@ async function fill(q) {
   if (q.step === 'look') return { form: reported(signInForm()) }
   let now = store.fill
   if (q.step === 'end') {
-    if (!now) return { form: reported(signInForm()) }
+    if (!now) return { form: null, refused: q.late ? 'unfinished' : null }
     rest(now)
-    const sent = now.stage === 'sent' && !now.refused
-    const more = () => sent && q.more && signInForm()
+    const refused = now.refused ?? (q.late ? failure(now, q.sent) : null)
+    const more = () => (refused || q.stopped ? null : signInForm())
     // The site sends the name along with the password that it asks for now.
     const kept = !!(now.values.username && more())
     emptyFields(now, !kept)
@@ -275,20 +312,11 @@ async function fill(q) {
     emptyFields(now, !kept)
     if (kept) now.values = { username: now.values.username }
     else forget(now)
-    return { form: reported(more() || null), kept, sent, refused: now.refused }
+    return { form: reported(more()), kept, refused }
   }
-  if (!now) {
-    // A document that was there before the typing, or one that came after it.
-    now = store.fill = { since: Date.now(), values: {}, filled: new Map(), secret: q.secret, stage: q.typed ? 'sent' : 'loading' }
-    now.submitted = event => submitted(now, event)
-    // Firefox can keep this document for a way back.
-    now.leave = () => {
-      rest(now)
-      emptyFields(now)
-      forget(now)
-    }
-    window.addEventListener('pagehide', now.leave, { mozSystemGroup: true })
-  } else if (!q.typed && now.stage === 'sent') Object.assign(now, { stage: 'loading', since: Date.now(), sent: false, gone: 0 })
+  now ??= begin(q)
+  // The next form in a document where the name is still in its field.
+  if (!q.typed && now.stage === 'sent') Object.assign(now, { stage: 'loading', since: Date.now(), sent: false, shows: null })
   rest(now)
   if (q.step === 'type') {
     const typed = await typeLogin(now, q)
@@ -296,9 +324,14 @@ async function fill(q) {
   }
   const next = due(now)
   if (next === 'press') {
-    now.last.focus()
-    if (activeElement() !== now.last) return { refused: 'focus' }
+    // Enter sends nothing in a form with a plain button.
+    const { button } = signInForm()
+    const plain = button?.type === 'button'
+    const el = plain ? button : now.last
+    el.focus()
+    if (activeElement() !== el) return { refused: 'focus' }
     now.stage = 'sent'
+    tell({ pressed: true, sent: plain })
     dispatchKey('Enter')
   } else if (next) return { [next]: true }
   if (store.fill === now) watch(now)

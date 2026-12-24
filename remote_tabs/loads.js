@@ -5,13 +5,41 @@ const { EventDispatcher } = ChromeUtils.importESModule(
   "chrome://remote/content/marionette/actors/MarionetteEventsParent.sys.mjs")
 const loads = new Map()
 let serial = 0
-// The page says when a login that the service typed needs its next step.
+
+// Logins that the service typed, by tab: the document, the origin it may send
+// the login to, and what became of it.
+const fills = new Map()
+const current = browser => browser?.browsingContext?.currentWindowGlobal
+function ready(browser) {
+  for (const load of loads.values()) if (load.filling && load.browser === browser) load.state = "ready"
+}
+// The page says when it needs the next step, and when the login went out.
 Services.ppmm.addMessageListener("RemoteTabs:Filled", ({ data, target }) => {
-  for (const load of loads.values()) {
-    const page = load.browser.browsingContext?.currentWindowGlobal
-    if (load.filling && page?.innerWindowId === data.rev && page.osPid === target.osPid) load.state = "ready"
+  for (const load of [...loads.values()]) {
+    const page = current(load.browser)
+    if (page?.innerWindowId !== data.rev || page.osPid !== target.osPid) continue
+    const fill = fills.get(load.browser)
+    if (fill?.rev === data.rev) for (const key of ["pressed", "sent"]) fill[key] ||= !!data[key]
+    if (data.ready) ready(load.browser)
   }
 })
+// Every form passes here after all scripts of its page, also one that a script
+// sends, and before anything leaves this computer.
+Services.obs.addObserver(channel => {
+  if (!fills.size || !(channel instanceof Ci.nsIHttpChannel)) return
+  const { isFormSubmission, redirectChain, triggeringPrincipal, targetBrowsingContext } = channel.loadInfo
+  if (!isFormSubmission || redirectChain.length) return
+  const shown = targetBrowsingContext?.top.embedderElement
+  const browser = fills.has(shown) ? shown : w.gBrowser.getTabForBrowser(shown)?.openerTab?.linkedBrowser
+  const fill = fills.get(browser)
+  if (!fill || current(browser)?.innerWindowId !== fill.rev || triggeringPrincipal.originNoSuffix !== fill.origin) return
+  // The address of a page is shown to others and kept.
+  if (channel.requestMethod !== "POST") fill.refused = "address"
+  else if (new URL(channel.URI.spec).origin !== fill.target) fill.refused = "changed"
+  else return fill.sent = true
+  channel.cancel(Cr.NS_BINDING_ABORTED)
+  ready(browser)
+}, "http-on-modify-request")
 const errorPage = uri => /^about:(certerror|[^?]*error\?)/.test(uri)
 
 EventDispatcher.on("page-load", (_, e) => {
@@ -28,6 +56,7 @@ EventDispatcher.on("page-load", (_, e) => {
 
 w.gBrowser.tabContainer.addEventListener("TabClose", ({ target }) => {
   for (const [id, load] of loads) if (load.browser === target.linkedBrowser) loads.delete(id)
+  fills.delete(target.linkedBrowser)
 })
 
 w.remoteTabLoads = {
@@ -60,6 +89,17 @@ w.remoteTabLoads = {
     load.idle ||= Date.now()
     return Date.now() - load.idle > 500 ? "ready" : "loading"
   },
+}
+
+w.remoteTabFills = {
+  begin(browser, rev, origin, target) {
+    fills.set(browser, { rev, origin, target, pressed: false, sent: false, refused: null })
+  },
+  state(browser) {
+    const { pressed, sent, refused } = fills.get(browser) ?? {}
+    return { went: !!(pressed || sent), sent: !!sent, refused: refused ?? null }
+  },
+  end: browser => fills.delete(browser),
 }
 
 // Each tab has its own size and density. The window draws at density 2, so the

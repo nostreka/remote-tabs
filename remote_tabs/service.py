@@ -73,6 +73,8 @@ KINDS = ("code", "password", "card")
 # What a login from the broker can hold, and how long a page may take with it.
 LOGIN = {"username", "password", "otp"}
 FILL_SECONDS = 15
+# After these refusals of a fill nothing of the login has left Firefox.
+NOT_SENT = ("address", "changed", "unsent", "disabled")
 # The longest name of a request that a page can be handed back for.
 REQUEST_NAME = 128
 # These replies bring a new frame, so a view waiting for one can stop.
@@ -2069,14 +2071,14 @@ class Service(Home):
     def filling(page, step, **params):
         return page.tab.gecko.content(dict(params, op="fill", step=step, privateInput=True))
 
-    def empty(self, page, more=False):
-        """Empty the fields that a login went into. With more, a name can stay for the next form."""
-        state = {"form": None}
+    def empty(self, page, stopped=True, late=False, sent=False):
+        """Empty the fields that a login went into. A name can stay for the next form unless the fill stopped."""
+        state = {"form": None, "refused": "unfinished" if late else None}
         # A document that leaves does this by itself. If the page answers with a
         # question, its fields are empty by then, and the second call says so.
         for _ in range(2):
             try:
-                state = self.filling(page, "end", more=more)
+                state = self.filling(page, "end", stopped=stopped, late=late, sent=sent)
                 break
             except BrowserError as exc:
                 if exc.args[0] != "changed":
@@ -2099,50 +2101,62 @@ class Service(Home):
             tab.acted = False
             tab.load = None
             job.until = time.monotonic() + FILL_SECONDS
+            q["opened"] = job.page.news
+        typed = "values" not in q
+        so_far = self.browser.chrome("return w.remoteTabFills.state(tab)")
         with self.guard:
-            lost = self.check(job)
-        asked = self.browser.dialog()
-        over = lost or asked or time.monotonic() >= job.until or tab.load and tab.load.failed
-        step = {}
+            reason = self.check(job)
+        reason = reason or so_far["refused"]
+        late = time.monotonic() >= job.until
+        if not reason and self.browser.dialog():
+            reason = "dialog"
+        elif not reason and tab.load and tab.load.failed:
+            reason = "unfinished"
+        elif not reason and late and typed:
+            # The answer is on its way, or in a tab that the page opened for it.
+            loading = self.browser.chrome("return tab.webProgress.isLoadingDocument")
+            reason = "unfinished" if so_far["went"] and (loading or job.page.news > q["opened"]) else None
+        elif not reason and late:
+            reason = "changed"
         try:
-            if not over:
+            if not reason and not late:
                 tab.load = self.browser.follow(job.until)
-                step = self.advance(job, page)
+                step = self.advance(job, page, so_far)
                 if "refused" not in step and "end" not in step:
                     return None
-            state = self.empty(page, more=not lost)
+                reason = step.get("refused")
+            state = self.empty(page, bool(reason), late, so_far["sent"])
         except BrowserError as exc:
             if exc.args[0] == "changed":
                 # Another document or a question came in between. Look again soon.
                 tab.load = Load(0, job.until)
                 return None
             with contextlib.suppress(BrowserError):
+                self.browser.chrome("w.remoteTabFills.end(tab)")
                 self.empty(page)
             raise
-        typed = "values" not in q
-        # A document that came after the typing knows nothing of it.
-        tab.acted = state.get("sent", typed)
-        reason = lost or step.get("refused") or state.get("refused")
-        if not reason and not tab.acted:
-            reason = "dialog" if asked else "disabled" if typed else "changed"
+        self.browser.chrome("w.remoteTabFills.end(tab)")
+        reason = reason or state.get("refused")
+        tab.acted = so_far["went"] and reason not in NOT_SENT
         if reason:
             return {"refused": reason}, b""
         form = self.sign_in(page, state["form"])
         return {"filled": True, "draft": state.get("draft", False), **({"signIn": form} if form else {})}, b""
 
-    def advance(self, job, page):
+    def advance(self, job, page, so_far):
         """The next step of a fill in the document that is there now."""
         q = job.q
-        state = dict(typed="values" not in q, secret=q.get("secret", False))
-        step = self.filling(page, "next", **state)
+        step = self.filling(page, "next", typed="values" not in q, kinds=q.get("kinds", []), went=so_far["went"])
         if "type" not in step:
             return step
         form = self.sign_in(page, look := self.filling(page, "look")["form"])
         if not form or (form["origin"], form["target"]) != (q["origin"], q["target"]):
             return {"refused": "changed"}
         page.filled = True
+        place = [look["rev"], q["origin"], q["target"]]
+        self.browser.chrome("w.remoteTabFills.begin(tab, ...arguments)", *place)
         values = q.pop("values")
-        q["secret"] = not values.keys() <= {"username"}
+        q["kinds"] = [kind for kind in form["fields"] if kind in values]
         return self.filling(page, "type", rev=look["rev"], origin=q["origin"], target=q["target"], values=values)
 
     def reveal(self, job, page):
