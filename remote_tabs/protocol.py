@@ -11,11 +11,13 @@ MAX_REPLY = 32 * 1024 * 1024
 WIDTH, HEIGHT, DPR = 1280, 800, 2
 MIN_WIDTH, MIN_HEIGHT, MAX_WIDTH, MAX_HEIGHT = 320, 240, 2560, 2560
 MAX_PIXELS = 1920 * 1080 * 2**2
+# How many older points a move of the pointer can bring along.
+MAX_TRAIL = 32
 NAVIGATION = ("go", "sample", "back", "forward", "reload")
 # Input the page cannot take while it waits for an answer to its question.
 INPUT = (
     "hover", "leave", "point", "select", "drag", "mouseDrag", "wheel", "escape", "key", "edit", "paste", "insert",
-    "menu",
+    "menu", "grab",
 )
 KEYS = (
     "Enter", "Tab", "Escape", " ", "Backspace", "Delete", "Home", "End", "PageUp", "PageDown",
@@ -126,6 +128,7 @@ def command(d, size=(WIDTH, HEIGHT)):
         "drag",
         "mouseDrag",
         "scheme",
+        "grab",
         "range",
         "find",
         "escape",
@@ -144,6 +147,27 @@ def command(d, size=(WIDTH, HEIGHT)):
     if "shape" in d:
         q["shape"] = number("shape")
     if op in NAVIGATION or op == "leave":
+        return q
+    if op == "grab":
+        # One drag of a person: a start, any number of moves, an end or a cancel.
+        # The viewer picks the number that ties them together.
+        step = q["step"] = d["step"]
+        q["hold"] = number("hold", positive=True)
+        if step == "start":
+            q.update(y=number("y", 34_000_000, fraction=True))
+            q.update((key, number(key, width - 1)) for key in ("x", "endX"))
+            q.update((key, number(key, height - 1)) for key in ("v", "endY"))
+        elif step in ("move", "end"):
+            # The pointer can leave the view. Older points lead the way to the newest.
+            points = [*d.get("path", []), [d["x"], d["v"]]]
+            if len(points) > MAX_TRAIL + 1:
+                raise ValueError()
+            for x, v in points:
+                if type(x) is not int or type(v) is not int or max(abs(x), abs(v)) > 2 * MAX_WIDTH:
+                    raise ValueError()
+            *q["path"], (q["x"], q["v"]) = points
+        elif step != "cancel":
+            raise ValueError()
         return q
     if op == "login":
         values = d["values"]

@@ -89,6 +89,8 @@ class Tab:
         self.state = {}
         self.strips = {}
         self.band = None
+        # Where a held button was in the last picture, and since then.
+        self.trail = []
         self.full_at = 0.0
         self.partial = False
         # What frames from other sites had painted in the last delivered picture.
@@ -220,6 +222,20 @@ class Tab:
 
         return self.band if outside(self.state["boxes"]) == outside(meta["boxes"]) else None
 
+    def follow(self, raw, base, density):
+        # A dragged map moves with the pointer. The page can show it one move late.
+        ways = {}
+        for new in reversed(range(len(self.trail))):
+            for old in range(min(new, 2)):
+                way = tuple(round((b - a) * density) for a, b in zip(self.trail[old], self.trail[new]))
+                if any(way):
+                    ways.setdefault(way, new)
+        if not ways:
+            return None
+        found = self.encode.follow(raw, base, list(ways)[:12])
+        self.trail = self.trail[ways[tuple(found[-2:])] if found else -2 :]
+        return found
+
     def viewport(self, q, *, reset=False):
         if q.get("metadataOnly"):
             # Agent actions do not consume the viewer's next delta. Keep its
@@ -283,6 +299,7 @@ class Tab:
                 self.shape = layout.shape
             base, source = self.reference(q, y)
             shift = 0
+            followed = None
             self.partial = bool(band) or moved
             if band:
                 a = top * density * row
@@ -297,7 +314,13 @@ class Tab:
             else:
                 if source == "frame":
                     base, shift = align(raw, base, (meta["height"] - self.state["height"]) * density, row)
+                    if not shift and (followed := self.follow(raw, base, density)):
+                        # It moved in place. The viewer still has the old picture,
+                        # so nothing may build on this one if the rest fails.
+                        self.raw = None
                 patches, data = self.encode.patches(raw, base)
+                if followed:
+                    self.raw = base
                 self.full_at = time.monotonic()
                 self.band = None
                 if patches and source == "frame":
@@ -305,7 +328,7 @@ class Tab:
                     end = min(height, (max(p[1] + p[4] for p in patches) + density - 1) // density + 12)
                     if end - first <= 128:
                         self.band = (first, end - first)
-            if "wait" in q and source == "frame" and not (patches or shift or meta["stale"]):
+            if "wait" in q and source == "frame" and not (patches or shift or followed or meta["stale"]):
                 # Firefox painted the same picture again. Keep waiting.
                 quiet = ("paint", "loads", "photos", "drawn")
                 if all(self.state.get(k) == v for k, v in meta.items() if k not in quiet):
@@ -320,6 +343,8 @@ class Tab:
             answer = dict(meta, frame=self.frame, patches=patches, base=source, shift=shift)
             if source == "frame":
                 answer["on"] = on
+            if followed:
+                answer["followed"] = followed
             if reset:
                 answer.update(reset=True, version=self.b.version, platform=self.b.platform)
             if reset or route_changed:
@@ -499,7 +524,14 @@ class Tab:
             return dict(rev=self.rev, **self.gecko.run(**q)), b""
 
         self.band = None
-        if op in ("hover", "point", "mouseDrag", "drag", "wheel", "menu", "image"):
+        if op == "grab":
+            if q["step"] == "start":
+                self.trail = [(q["x"], q["v"]), (q["endX"], q["endY"])]
+            elif q["step"] != "cancel" and self.trail[-1:] != [(q["x"], q["v"])]:
+                self.trail = [*self.trail[-15:], (q["x"], q["v"])]
+        elif op not in ("hover", "leave"):
+            self.trail = []
+        if op in ("hover", "point", "mouseDrag", "drag", "wheel", "menu", "image") or q.get("step") == "start":
             state = self.inspect()
             if state["rev"] != self.rev:
                 return {"refused": "changed"}, b""
@@ -520,7 +552,7 @@ class Tab:
             if exc.args[0] != "changed" or not self.b.dialog():
                 raise
             result = {}
-            if op == "mouseDrag" or q.get("clickCount", 1) > 1:
+            if op in ("mouseDrag", "grab") or q.get("clickCount", 1) > 1:
                 result = {"refused": "dialog", "outcome": "unknown"}
         self.acted = "refused" not in result or result.get("outcome") == "unknown"
         if file := result.pop("image", None):
@@ -533,7 +565,7 @@ class Tab:
         if (
             "refused" in result
             or "choices" in result
-            or op in ("hover", "leave", "edit", "paste", "drag", "mouseDrag", "menu")
+            or op in ("hover", "leave", "edit", "paste", "drag", "mouseDrag", "grab", "menu")
             or "length" in q
             or (result.get("focus") and not (op == "key" and q["key"] == "Tab"))
         ):

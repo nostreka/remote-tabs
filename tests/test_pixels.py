@@ -46,6 +46,32 @@ class ImageTransport(unittest.TestCase):
             self.assertTrue(target.tobytes() == image.tobytes())
             raw = data
 
+    def test_moved_part(self):
+        """A dragged map must move inside its own part only, and patches must complete it exactly."""
+        size = (1280, 800)
+        rng = random.Random(2)
+        tiles = Image.frombytes("RGB", (900, 700), rng.randbytes(900 * 700 * 3))
+        encoder = Encoder(*size)
+        page = Image.new("RGB", size, "white")
+        page.paste(tiles.crop((100, 100, 800, 600)), (200, 150))
+        moved = page.copy()
+        moved.paste(tiles.crop((140, 80, 840, 580)), (200, 150))
+        for image in (page, moved):
+            image.paste("navy", (220, 170, 300, 200))  # A button stays over the map.
+        raw, base = (bytearray(image.tobytes("raw", "BGRX")) for image in (moved, page))
+        self.assertIsNone(encoder.follow(raw, base, [(16, 8)]))
+        x, y, w, h, dx, dy = encoder.follow(raw, base, [(16, 8), (-40, 20)])
+        self.assertEqual((dx, dy), (-40, 20))
+        page.paste(page.crop((x, y, x + w, y + h)), (x + dx, y + dy))
+        self.assertTrue(page.tobytes("raw", "BGRX") == bytes(base))
+        patches, packet = encoder.patches(raw, base)
+        self.assertLess(sum(w * h for *_, w, h in patches), 700 * 500 / 2)
+        for x, y, n, _, _ in patches:
+            part = Image.open(io.BytesIO(packet[:n]))
+            page.paste(part, (x, y), part if part.mode == "RGBA" else None)
+            packet = packet[n:]
+        self.assertTrue(page.tobytes() == moved.tobytes())
+
     def test_photo_bands(self):
         """A viewer must opt in before a photographic band can use JPEG XL alongside a PNG."""
         width, height = 1281, 801

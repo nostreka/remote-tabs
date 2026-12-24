@@ -277,6 +277,8 @@ class Home(socketserver.ThreadingUnixStreamServer):
 
     def outdated(self, page, q):
         """Whether a command was made for another shape of the page."""
+        if q.get("op") == "grab" and q["step"] != "start":
+            return False  # A held button must go up whatever the page looks like now.
         layout = self.browser.layouts.get(page.id)
         return bool(layout) and q.get("shape", layout.shape) != layout.shape
 

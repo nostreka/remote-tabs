@@ -73,6 +73,19 @@ class Boundaries(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 command(q | args)
+        move = dict(op="grab", step="move", hold=7, rev=1, x=-40, v=2000)
+        self.assertEqual(command(move | dict(path=[[1, 2]])), move | dict(path=[[1, 2]]))
+        for args in (
+            dict(step="press"),
+            dict(hold=0),
+            dict(x=1.5),
+            dict(x=10**6),
+            dict(path=[[1, 2]] * 33),
+            dict(path=[[1]]),
+            dict(step="start", y=0, endX=5, endY=5),
+        ):
+            with self.assertRaises(ValueError):
+                command(move | args)
 
     def test_pipelined_replies(self):
         """Two commands can overlap, but a truncated reply must never be given to the next caller."""

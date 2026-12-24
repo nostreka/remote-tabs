@@ -4,6 +4,7 @@ import { $, view, place, Surface, H, W } from './surface.js'
 import { picker } from './point.js'
 import { Choices } from './choices.js'
 import { Editor } from './editor.js'
+import { Grab, touchAreas } from './grab.js'
 import { Finder, PageSelection, paintSelection, previewSelection } from './text.js'
 import { showBlocked, showQuestion } from './question.js'
 import { pageKey } from './rich.js'
@@ -130,18 +131,28 @@ let lastWheel = null,
 let push = false,
   windows = false,
   menus = false,
+  grabs = false,
   listening = 0,
   hovered = null
 
 if (embedded) picker(surface, report, () => {
   move++
-  pointer = exact = down = null
+  drop()
+  pointer = exact = null
   hint.hidden = true
   editor.close()
   choices.close()
   selection.clear()
   askFrame()
 })
+
+// The end of every gesture that does not come to its own end, whatever stops it.
+function drop() {
+  const start = down
+  down = null
+  hint.classList.remove('down')
+  start?.grab?.cancel()
+}
 
 function selectText(params, target) {
   const draft = target?.rich ? editor.start(target) : null
@@ -209,7 +220,8 @@ function project(scene) {
         editor.close()
         selection.clear()
         move++
-        keyboard = focused = pointer = exact = down = null
+        drop()
+        keyboard = focused = pointer = exact = null
         hint.hidden = true
         view.focus({ preventScroll: true })
         enqueue({ op: 'point', id, x, v, y: scene.y })
@@ -240,7 +252,8 @@ function stop(message) {
   $('lookup').disabled = true
   loading = false
   $('back').disabled = $('forward').disabled = $('reload').disabled = true
-  keyboard = focused = pointer = exact = down = null
+  drop()
+  keyboard = focused = pointer = exact = null
   report('')
   delete document.body.dataset.ready
   $('splash').hidden = false
@@ -257,7 +270,8 @@ function navigate(q) {
   editor.close()
   choices.close()
   queue.length = 0
-  keyboard = focused = pointer = exact = down = null
+  drop()
+  keyboard = focused = pointer = exact = null
   move++
   loading = true
   finder.reset()
@@ -385,9 +399,10 @@ function schedule(ms = 0) {
   )
 }
 // The host keeps these requests until the page paints. While one reply is on
-// its way the other already waits for the next frame of an animation.
+// its way the other already waits for the next frame of an animation. Four
+// keep a drag smooth. Without one they would only hold up what comes next.
 function listen() {
-  while (push && listening < 2 && valid() && surface.frame && !scrolling && !document.hidden) {
+  while (push && listening < (down?.taken ? 4 : 2) && valid() && surface.frame && !scrolling && !document.hidden) {
     listening++
     const q = { op: 'sync', wait: 8000, chain: true, y: surface.y, rev: surface.rev, stamp: scrollStamp }
     perform({ ...q, ...surface.references }, false).then(result => {
@@ -572,7 +587,9 @@ async function perform(q, foreground, draft) {
       inflight.clear()
       failedStrips.clear()
       scrolling = false
-      down = exact = lastWheel = null
+      // Points of the old size mean something else on the new page.
+      drop()
+      exact = lastWheel = null
       selection.reset()
       move++
     } else if (r.shape !== surface.shape && !r.reset) {
@@ -590,6 +607,7 @@ async function perform(q, foreground, draft) {
       push = r.push === true
       windows = r.windows === true
       menus = r.menus === true
+      grabs = r.grabs === true
       needFrame = 0
       idle = 0
       editor.close()
@@ -598,7 +616,8 @@ async function perform(q, foreground, draft) {
       selection.reset()
       $('lookup').disabled = !interactive
       move++
-      keyboard = focused = pointer = down = exact = null
+      drop()
+      keyboard = focused = pointer = exact = null
       hint.hidden = true
       view.style.cursor = 'default'
       failedStrips.clear()
@@ -675,6 +694,7 @@ async function perform(q, foreground, draft) {
       if (!scrolling) {
         project(r)
         highlight()
+        touchAreas(grabs ? r : {})
         if (q.scroll && pointer) hoverSoon(35)
       }
     }
@@ -826,6 +846,10 @@ function aim() {
   return { x, y, w, h, id, field, multi, login, rich }
 }
 function highlight() {
+  if (down?.taken) {
+    view.style.cursor = down.cursor
+    return
+  }
   let b = aim()
   if (keyboard) {
     const box = surface.scene?.boxes.find(entry => entry[0] === keyboard.id)
@@ -885,17 +909,96 @@ function track(e) {
   hoverSoon(push && id !== hovered ? 0 : undefined)
   hovered = id
 }
+// Press the button in the page once the pointer really moves. The page takes
+// the drag, or it selects text as in any browser.
+function startGrab(start) {
+  start.drag = hint.hidden = true
+  const holds = () => down === start && valid()
+  const show = r => {
+    if (r.rects && holds() && start.y === surface.y) paintSelection(r.rects, start.y)
+  }
+  const lost = () => down === start && interrupt()
+  start.grab = new Grab(surface.rev, start, pointer, show, lost)
+  start.grab.answer.then(r => {
+    if (!holds()) return
+    if (r.taken) {
+      start.taken = true
+      start.cursor = { auto: 'default', grab: 'grabbing' }[r.cursor] || r.cursor
+      highlight()
+      listen()
+    } else if (start.touch) drop()
+    else {
+      view.style.cursor = 'text'
+      show(r)
+    }
+  }).catch(e => {
+    // The host between this screen and the worker can be older than both.
+    if (e.message === 'request') {
+      grabs = false
+      touchAreas({})
+      if (down === start && !start.touch) {
+        start.grab = null
+        return previewTo(start)
+      }
+    }
+    if (e.message === 'dialog') report(errors.dialog, true)
+    if (down === start) drop()
+  })
+}
+function previewTo(start) {
+  view.style.cursor = 'text'
+  previewSelection(surface, start, pointer, () => start === down && start.y === surface.y && valid())
+}
+async function finishGrab(start, e) {
+  const gesture = selection.start()
+  const end = surface.location(e)
+  const result = start.grab.end(surface.location(e, true)).catch(() => null)
+  const answer = await start.grab.answer.catch(e => e)
+  if (answer.message === 'request') {
+    const { x, v, y } = start
+    if (!start.touch) enqueue({ op: 'drag', x, v, y, endX: end.x, endY: end.v, gesture, draft: null })
+    return
+  }
+  const r = await result
+  selection.finish(gesture, r, start.y, answer.taken)
+  if (!r) return paintSelection()
+  if (down || !valid()) return
+  focused = r.tabstop || null
+  if (!editor.el && document.activeElement === view) {
+    if (r.rich) editor.start({ ...r.rich, rich: true }).rich.confirm(r.rich)
+    else if (r.focus) editor.open(r.focus)
+  }
+  hoverSoon(0)
+}
+// A finger that moves the other way scrolls. It must not touch the slider on
+// which it happened to start.
+function begins({ x, v, touch }, to) {
+  const dx = Math.abs(to.x - x),
+    dv = Math.abs(to.v - v)
+  if (touch === 'pan-y') return dx > 10 && dx > dv
+  if (touch === 'pan-x') return dv > 10 && dv > dx
+  return Math.hypot(dx, dv) > (touch ? 10 : 5)
+}
+// One pointer owns a gesture from its press to its end.
+const mine = e => down?.by === e.pointerId
 view.addEventListener('pointermove', e => {
-  if (!canPoint() || e.target === editor.el) return
+  if (!canPoint() || e.target === editor.el || (down && !mine(e))) return
   activity()
+  if (down?.grab) {
+    pointer = surface.location(e)
+    // The button can go up where this window does not see it.
+    if (e.buttons & 1) down.grab.move(surface.location(e, true))
+    else lift(e)
+    return
+  }
   track(e)
-  if (down && Math.hypot(down.x - pointer.x, down.v - pointer.v) > 5) {
+  if (down && begins(down, pointer)) {
+    // The local editor of a field, or the one Firefox shows, selects by itself.
+    if (grabs && !down.drag && !down.target?.field && !down.target?.rich) return startGrab(down)
     down.drag = true
     hint.hidden = true
     view.style.cursor = 'text'
-    const start = down
-    if (!start.target?.field)
-      previewSelection(surface, start, pointer, () => start === down && start.y === surface.y && valid())
+    if (!down.target?.field) previewTo(down)
   }
 })
 view.addEventListener('pointerleave', () => {
@@ -921,6 +1024,11 @@ view.addEventListener('pointerleave', () => {
 const mac = /Mac/.test(navigator.platform)
 const elsewhere = e => e.button === 1 || (e.button === 0 && (mac ? e.metaKey : e.ctrlKey))
 view.addEventListener('pointerdown', e => {
+  if (down) {
+    // A second finger or a palm. Two fingers do not zoom a page yet.
+    if (!mine(e) && view.hasPointerCapture(down.by)) return
+    drop()
+  }
   if (elsewhere(e) && canPoint() && e.pointerType !== 'touch' && e.target !== editor.el) {
     activity()
     e.preventDefault()
@@ -930,7 +1038,16 @@ view.addEventListener('pointerdown', e => {
     else if (id) enqueue({ op: 'point', button: 'middle', x: pointer.x, v: pointer.v, y: surface.y, id })
     return
   }
-  if (e.button !== 0 || !canPoint() || e.target === editor.el || e.pointerType === 'touch') return
+  if (e.button !== 0 || !canPoint() || e.target === editor.el) return
+  if (e.pointerType === 'touch') {
+    // Everywhere else a finger scrolls. A tap arrives as a click.
+    const touch = e.target.style.touchAction
+    if (!touch) return
+    track(e)
+    view.setPointerCapture(e.pointerId)
+    down = { ...pointer, y: surface.y, touch, by: e.pointerId }
+    return
+  }
   activity()
   e.preventDefault()
   editor.close()
@@ -945,15 +1062,20 @@ view.addEventListener('pointerdown', e => {
     askFrame()
     return
   }
-  down = { ...pointer, target, id: target?.id || exact?.id, y: surface.y }
+  down = { ...pointer, target, id: target?.id || exact?.id, y: surface.y, by: e.pointerId }
   move++
   hint.classList.add('down')
 })
-view.addEventListener('pointercancel', () => {
-  down = null
+function interrupt() {
+  if (!down) return
+  drop()
   selection.clear()
-  hint.classList.remove('down')
-})
+}
+view.addEventListener('pointercancel', e => mine(e) && interrupt())
+// After an ordinary release there is nothing left to interrupt. A finger first
+// belongs to the area it touched.
+view.addEventListener('lostpointercapture', e => e.target === view && mine(e) && interrupt())
+window.addEventListener('blur', interrupt)
 function activate(start, end) {
   if (!canPoint() || Math.abs(start.y - surface.y) > 0.5) {
     paintSelection()
@@ -977,18 +1099,23 @@ function activate(start, end) {
     hoverSoon(0)
   }
 }
-view.addEventListener('pointerup', e => {
-  if (!down || e.button !== 0) return
+function lift(e) {
   const start = down
   down = null
   hint.classList.remove('down')
-  activate(start, surface.location(e))
+  if (start.grab) {
+    touched = false // The click after a drag is no tap.
+    finishGrab(start, e)
+  } else if (!start.touch) activate(start, surface.location(e))
+}
+view.addEventListener('pointerup', e => {
+  if (mine(e) && e.button === 0) lift(e)
 })
 // Whether the last press was a finger. WebKit on iOS calls the click of a tap a mouse's.
 let touched = false
 view.addEventListener('pointerdown', e => (touched = e.pointerType === 'touch'), true)
 view.addEventListener('click', e => {
-  if (!canPoint() || !touched || e.target === editor.el) return
+  if (!canPoint() || !touched || down || e.target === editor.el) return
   track(e)
   const target = aim()
   if (target) activate({ ...pointer, target, id: target.id, y: surface.y }, pointer)
@@ -1001,7 +1128,7 @@ view.addEventListener('contextmenu', async e => {
   if (!menus || !canPoint() || e.pointerType === 'touch') return
   activity()
   track(e)
-  down = null
+  drop()
   const spot = { x: pointer.x, v: pointer.v, y: surface.y }
   const gen = epoch,
     tick = ++move
@@ -1171,6 +1298,7 @@ let trimTimer
 document.addEventListener('visibilitychange', () => {
   clearTimeout(trimTimer)
   if (document.hidden) {
+    drop()
     trimTimer = setTimeout(() => surface.trim(), 3000)
   } else {
     if (empty) return wake()
