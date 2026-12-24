@@ -371,8 +371,10 @@ function append(list, q) {
       return
     }
   }
-  if (['edit', 'wheel', 'sync'].includes(q.op) && previous?.op === q.op && previous.id === q.id)
+  if (['edit', 'wheel', 'sync'].includes(q.op) && previous?.op === q.op && previous.id === q.id) {
+    if (previous.from !== undefined) q.from = previous.from
     list.pop()
+  }
   list.push(q)
 }
 function enqueue(q) {
@@ -1146,9 +1148,9 @@ window.addEventListener('blur', leave)
 // After a failed answer the application makes this frame usable again and gives
 // it the focus, but the focus inside is gone. No event says when. An inert frame
 // keeps no focus, so wait until this view holds it. Then ask Firefox whether it
-// still is in the person's field.
-function goOn() {
-  if (!settle.failed || !editor.last) return
+// still is in the person's field. After a minute they have to tap it.
+function goOn(until = now() + 60000) {
+  if (!settle.failed || !editor.last || now() > until) return
   const { activeElement } = document
   if (document.hasFocus() && activeElement === view) {
     settle.failed = false
@@ -1157,13 +1159,14 @@ function goOn() {
     return
   }
   if (document.hasFocus() && activeElement === document.body) view.focus({ preventScroll: true })
-  setTimeout(goOn, 50)
+  setTimeout(goOn, 100, until)
 }
 function resume(r) {
   resuming = false
   if (document.activeElement === view) editor.resume(r)
 }
-// Whatever the person touches first wins.
+// Whatever the person does first wins.
+document.addEventListener('keydown', () => (resuming = settle.failed = false), true)
 document.addEventListener('pointerdown', e => {
   resuming = settle.failed = false
   if (e.target !== editor.el) editor.last = null

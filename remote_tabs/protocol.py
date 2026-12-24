@@ -315,6 +315,10 @@ def command(d, size=(WIDTH, HEIGHT)):
             if not isinstance(text, str) or not text or len(text.encode("utf-16-le")) > 32000:
                 raise ValueError()
             q["text"] = text
+        elif "from" in d:
+            if not isinstance(d["from"], str) or len(d["from"]) > 16000:
+                raise ValueError()
+            q["from"] = d["from"]
     if op == "key":
         ctrl = d.get("ctrl") is True
         if d["key"] not in KEYS and not (ctrl and d["key"] in SHORTCUTS):

@@ -362,6 +362,8 @@ function field(bind) {
 function edit(q) {
   const focus = field(false)
   if (focus?.id !== q.id || focus.login || q.value.length > focus.limit) return false
+  // A viewer that opened the field from memory says what it expects there.
+  if (q.from !== undefined && q.from !== focus.value) return false
   const { el } = store.editing
   const before = el.value,
     after = q.value

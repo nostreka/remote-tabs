@@ -93,6 +93,14 @@ class Boundaries(unittest.TestCase):
             with self.assertRaises(ValueError):
                 command(q)
 
+    def test_edit_from(self):
+        q = dict(op="edit", rev=1, id=1, value="ab", start=2, end=2)
+        self.assertNotIn("from", command(q))
+        self.assertEqual(command(q | {"from": ""})["from"], "")
+        for bad in (None, 1, "a" * 16001):
+            with self.assertRaises(ValueError):
+                command(q | {"from": bad})
+
     def test_pipelined_replies(self):
         """Two commands can overlap, but a truncated reply must never be given to the next caller."""
         with ThreadPoolExecutor(2) as pool:

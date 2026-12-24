@@ -54,6 +54,7 @@ PAGE = STYLE + """<title>Form</title><style>body > * { position: absolute; left:
   <input type=range name=slider max=200 value=0 style="top:220px;width:200px">
   <div id=rich contenteditable style="top:270px;width:300px;height:60px;outline:1px solid"></div>
   <button style="top:350px;width:120px;height:30px">Press</button>
+  <input name=one maxlength=6 autocomplete=one-time-code style="left:400px;top:20px">
   <input type=file name=files style="top:400px"><p style="top:3000px">End</p>
   <script>
     clicks = 0
@@ -92,6 +93,62 @@ COMPOSE_LIKE_CHROME = """const [text] = arguments, el = document.getElementById(
     el.dispatchEvent(new window.CompositionEvent('compositionend', { data: text }))"""
 # The keyboard has not finished the word yet.
 UNFINISHED = COMPOSE_LIKE_CHROME[: COMPOSE_LIKE_CHROME.rindex("el.dispatchEvent")]
+# What a keyboard does to the field, with the events of one engine around it.
+KEYBOARD = """const [engine, from, to, text, kind] = arguments, el = document.getElementById('edit')
+    const fire = (type, isComposing, data, inputType) =>
+      el.dispatchEvent(new window.InputEvent(type, { isComposing, data, inputType, bubbles: true }))
+    const put = (from, to, text) => {
+      const old = [...el.value]
+      el.value = old.slice(0, from).join('') + text + old.slice(to).join('')
+      el.setSelectionRange(from + text.length, from + text.length)
+    }
+    const change = (composing, from, to, text, type) => {
+      if (kind !== 'fill') fire('beforeinput', composing, text, type)
+      put(from, to, text)
+      fire('input', composing, text, type)
+    }
+    if (kind !== 'compose') return change(false, from, to, text, kind)
+    const word = (type, data) => el.dispatchEvent(new window.CompositionEvent(type, { data }))
+    word('compositionstart', '')
+    let end = to
+    for (let n = 1; n <= text.length; n++, end = from + n - 1) {
+      word('compositionupdate', text.slice(0, n))
+      change(true, from, end, text.slice(0, n), 'insertCompositionText')
+    }
+    if (engine === 'Safari') {
+      change(true, from, end, '', 'deleteCompositionText')
+      change(false, from, from, text, 'insertFromComposition')
+    }
+    word('compositionend', text)
+    if (engine === 'Firefox') fire('input', false, text, 'insertCompositionText')"""
+WORDS = [
+    # what the keyboard does, what is there before, the change, and the result with one more key
+    ("types", "", None, "abć", "abć!"),
+    ("composes a word", "ab", (2, 2, "zażółć", "compose"), None, "abzażółć!"),
+    ("composes a code", "", (0, 0, "3781", "compose"), None, "3781!"),
+    ("corrects an earlier word", "helo wo", (0, 4, "hello", "insertReplacementText"), None, "hello! wo"),
+    ("composes again further left", "abcdef", (1, 3, "XYZ", "compose"), None, "aXYZ!def"),
+    ("fills in at once", "ab", (0, 2, "s3cret", "fill"), None, "s3cret!"),
+    ("deletes", "abcd", (1, 2, "", "deleteContentBackward"), None, "a!cd"),
+]
+ONE_BOX = [
+    ("types", "", None, "378", "3789"),
+    ("composes a word", "12", (2, 2, "34", "compose"), None, "12349"),
+    ("composes a code", "", (0, 0, "3781", "compose"), None, "37819"),
+    ("corrects an earlier word", "1235", (0, 4, "1234", "insertReplacementText"), None, "12349"),
+    ("composes again further left", "12345", (1, 3, "99", "compose"), None, "199945"),
+    ("fills in at once", "12", (0, 2, "37812", "fill"), None, "378129"),
+    ("deletes", "1234", (1, 2, "", "deleteContentBackward"), None, "1934"),
+]
+BOXES = [
+    ("types", "", None, "3781", "3781"),
+    ("composes a word", "37", (2, 2, "81", "compose"), None, "3781"),
+    ("composes a code", "", (0, 0, "3781", "compose"), None, "3781"),
+    ("corrects an earlier word", "378", (0, 3, "3781", "insertReplacementText"), None, "3781"),
+    ("composes again further left", "3991", (1, 3, "78", "compose"), None, "3781"),
+    ("fills in at once", "3", (0, 1, "3781", "fill"), None, "3781"),
+    ("deletes", "37981", (2, 3, "", "deleteContentBackward"), None, "3781"),
+]
 CODES = "return [...document.querySelectorAll('#code input')].map(i => i.value).join('')"
 LEFT, PLAIN, SECRET, CODE, LIST, SLIDER, RICH, BUTTON = 60, 35, 85, 135, 185, 235, 290, 365
 
@@ -112,13 +169,17 @@ class Settle(unittest.TestCase):
         self.enterContext(patch.object(Site, "pages", {"/page": PAGE}))
 
     @contextmanager
-    def viewer(self, settles=True, limit=None, private=True):
+    def viewer(self, settles=True, limit=None, private=True, patience=None):
         """The viewer in an application. rules can hold back, refuse or lose the reply to any command."""
         Site.pages["/parent"] = PARENT.replace("SETTLE", "settle: true" if settles else "other: true")
         if limit:
             source = (STATIC / "settle.js").read_text()
             assert "LIMIT = 19000" in source
             Site.pages["/settle.js"] = source.replace("LIMIT = 19000", f"LIMIT = {limit}")
+        if patience:
+            source = (STATIC / "main.js").read_text()
+            assert "until = now() + 60000" in source
+            Site.pages["/main.js"] = source.replace("until = now() + 60000", f"until = now() + {patience}")
         turn, state = threading.Condition(), SimpleNamespace(n=1)
         rules, sent = {}, []
 
@@ -242,6 +303,132 @@ class Settle(unittest.TestCase):
             self.assertTrue(v.settle(9))
             self.assertEqual(self.value("plain"), "かな")
 
+    def table(self, engine):
+        """Everything a keyboard does must arrive exactly once and at its place, in every kind of field."""
+        with self.viewer() as v:
+            fields = [
+                ("plain", PLAIN, LEFT, WORDS, "!", lambda: self.value("plain")),
+                ("password", SECRET, LEFT, WORDS, "!", lambda: self.value("secret")),
+                ("one box", PLAIN, 420, ONE_BOX, "9", lambda: self.value("one")),
+                ("several boxes", CODE, LEFT, BOXES, "", lambda: self.page(CODES)),
+            ]
+            attempt = 0
+            for field, y, x, rows, more, read in fields:
+                for does, before, change, typed, expected in rows:
+                    with self.subTest(field=field, does=does):
+                        attempt += 1
+                        v.click(BUTTON)
+                        v.until(lambda: self.page("return document.activeElement.localName") == "button")
+                        self.page("for (const i of document.querySelectorAll('input:not([type=range],[type=file])')) i.value = ''")
+                        v.click(y, x)
+                        v.until(lambda: v.content("return !!document.querySelector('#edit.confirmed')"))
+                        self.assertNotEqual(v.content("return document.getElementById('edit').maxLength"), 1)
+                        gate = threading.Event()
+                        if field == "several boxes":
+                            v.rules["insert"] = gate
+                        v.press(*before, *(typed or ""))
+                        if change:
+                            start, end, text, kind = change
+                            if engine == "Firefox" and kind == "compose":
+                                v.content("document.getElementById('edit').setSelectionRange(...arguments)", start, end)
+                                v.content(COMPOSE, text, True)
+                            else:
+                                v.content(KEYBOARD, engine, start, end, text, kind)
+                        v.press(*more)
+                        gate.set()
+                        ok = v.settle(attempt)
+                        v.rules.clear()
+                        self.assertEqual((read(), ok), (expected, True))
+
+    def test_keyboard_like_chrome(self):
+        self.table("Chrome")
+
+    def test_keyboard_like_safari(self):
+        self.table("Safari")
+
+    def test_keyboard_in_firefox(self):
+        self.table("Firefox")
+
+    def test_never_overwrites(self):
+        """Going on must not open a field that the page has changed, and never write over what the page has put there."""
+        with self.viewer() as v:
+            attempts = iter(range(1, 100))
+            state = "return document.activeElement.id"
+
+            def edit(y, text):
+                v.click(BUTTON)
+                v.until(lambda: self.page("return document.activeElement.localName") == "button")
+                self.page("for (const name of ['plain', 'secret']) document.querySelector(`[name=${name}]`).value = ''")
+                v.click(y)
+                v.until(lambda: v.content("return !!document.querySelector('#edit.confirmed')"))
+                v.press(*text)
+                v.until(lambda: self.value("plain" if y == PLAIN else "secret") == text)
+
+            def fails():
+                self.assertFalse(v.settle(next(attempts)))
+                v.outside("document.querySelector('iframe').focus()")
+
+            # Firefox itself refuses it, because the page has emptied the field.
+            edit(SECRET, "abc")
+            self.page("document.querySelector('[name=secret]').value = ''")
+            v.press("d")
+            fails()
+            time.sleep(0.5)
+            self.assertNotEqual(v.content(state), "edit")
+            # Nobody knows whether this one arrived.
+            for rule in ("lost", {"refused": "render", "outcome": "unknown"}):
+                edit(PLAIN, "abc")
+                v.rules["edit"] = rule
+                v.press("d")
+                v.until(lambda: any(q["op"] == "edit" and q["value"] == "abcd" for q in v.sent))
+                v.rules.clear()
+                v.until(lambda: v.content("return document.body.dataset.ready"))
+                fails()
+                time.sleep(0.5)
+                self.assertNotEqual(v.content(state), "edit")
+                v.sent.clear()
+            # Here the field opens again, but the page changes it before the next key.
+            for y, name in ((PLAIN, "plain"), (SECRET, "secret")):
+                edit(y, "abc")
+                op = "edit" if name == "plain" else "insert"
+                v.rules[op] = "busy"
+                v.press("d")
+                self.assertFalse(v.settle(next(attempts)))
+                v.rules.clear()
+                self.page(f"document.querySelector('[name={name}]').value = 'from the page'")
+                v.outside("document.querySelector('iframe').focus()")
+                v.until(lambda: v.content(state) == "edit")
+                v.press("e", "f")
+                fails()
+                self.assertEqual(self.value(name), "from the page")
+                time.sleep(0.5)
+                self.assertNotEqual(v.content(state), "edit")
+            # A key that the person presses first wins, too.
+            edit(PLAIN, "abc")
+            v.rules["edit"] = "busy"
+            v.press("d")
+            v.outside("document.querySelector('button').focus()")
+            self.assertFalse(v.settle(next(attempts)))
+            v.rules.clear()
+            v.content("document.body.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Shift', bubbles: true }))")
+            v.outside("document.querySelector('iframe').focus()")
+            time.sleep(0.5)
+            self.assertNotEqual(v.content(state), "edit")
+
+    def test_waiting_for_the_focus_ends(self):
+        """The viewer must not wait forever for a focus that the application never gives back."""
+        with self.viewer(patience=300) as v:
+            v.click(PLAIN)
+            v.until(lambda: v.content("return !!document.querySelector('#edit.confirmed')"))
+            v.rules["edit"] = "busy"
+            v.press("d")
+            v.outside("document.querySelector('button').focus()")
+            self.assertFalse(v.settle(1))
+            time.sleep(0.8)
+            v.outside("document.querySelector('iframe').focus()")
+            time.sleep(0.5)
+            self.assertNotEqual(v.content("return document.activeElement.id"), "edit")
+
     def test_composed_secret(self):
         """Text that a phone composes must reach a password or a code once, finished or not, whatever the browser's order of events."""
         with self.viewer() as v:
@@ -318,6 +505,23 @@ class Settle(unittest.TestCase):
                 el.dispatchEvent(new window.CompositionEvent('compositionend', { data: 'Zoë' }))""")
             self.assertTrue(v.settle(94))
             self.assertEqual(self.value("secret"), "Zoë")
+            # The cursor stays behind a word that ends only after it was sent.
+            edit(SECRET)
+            v.press(*"abcd")
+            v.content("document.getElementById('edit').setSelectionRange(2, 2)")
+            v.content(UNFINISHED, "Zo")
+            self.assertTrue(v.settle(95))
+            v.content("document.getElementById('edit').dispatchEvent(new window.CompositionEvent('compositionend', { data: 'Zo' }))")
+            self.assertEqual(v.content("return document.getElementById('edit').selectionEnd"), 4)
+            self.assertEqual(self.value("secret"), "abZocd")
+            # A plain field sends such a word once as well.
+            v.click(PLAIN)
+            v.until(lambda: v.content("return !!document.querySelector('#edit.confirmed')"))
+            v.sent.clear()
+            v.content(COMPOSE, "zaż", False)
+            v.click(BUTTON)
+            self.assertTrue(v.settle(96))
+            self.assertEqual([q["value"] for q in v.sent if q["op"] == "edit"], ["zaż"])
             # Leaving the field in the middle of a word keeps the word.
             edit(SECRET)
             v.content(UNFINISHED, "Zoë")
@@ -338,7 +542,7 @@ class Settle(unittest.TestCase):
                 v.until(lambda: self.page("return document.activeElement.localName") == "button")
                 self.page("for (const i of document.querySelectorAll('#code input')) i.value = ''")
                 v.click(CODE)
-                v.until(lambda: v.content("return document.querySelector('#edit.confirmed')?.maxLength === 1"))
+                v.until(lambda: v.content("return document.querySelector('#edit.confirmed')?.ariaLabel === 'One-time code'"))
                 gate = v.rules["insert"] = threading.Event()
                 v.press(*"3781", "\ue007")
                 return gate
@@ -460,12 +664,13 @@ class Settle(unittest.TestCase):
             v.click(BUTTON)
             time.sleep(0.4)
             self.assertNotEqual(v.content(focused), "edit")
-            # The application never took the focus away, because the answer came at once.
+            # The answer came at once. The application gives the focus back all the same.
             typing()
             v.rules["edit"] = "busy"
             v.press("d")
             self.assertFalse(v.settle(next(attempts)))
             del v.rules["edit"]
+            refocus()
             v.until(lambda: v.content(focused) == "edit")
             # The page has moved the focus, or removed the field.
             for change in ("document.querySelector('[name=secret]').focus()", "document.querySelector('[name=plain]').remove()"):
