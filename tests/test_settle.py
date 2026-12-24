@@ -806,6 +806,11 @@ class Settle(unittest.TestCase):
                 v.until(lambda: self.page("return window.wrappedJSObject.clicks") == 1, 5)
                 pointing = lambda: [q["op"] for q in v.sent if q["op"] in ("hover", "leave", "point")]
                 self.assertEqual(pointing(), ["hover", "leave", "point"])
+                # On a slow connection a pointer that goes in and out must not pile up requests.
+                v.content("""for (let n = 0; n < 10; n++)
+                    document.getElementById('view').dispatchEvent(new window.PointerEvent('pointerleave'))""")
+                time.sleep(0.3)
+                self.assertEqual(pointing().count("leave"), 2)
                 # The question about a point that the view does not list is part of the click.
                 v.content(tap, 900, BUTTON)
                 v.until(lambda: pointing()[3:] == ["leave", "hover"], 5)
