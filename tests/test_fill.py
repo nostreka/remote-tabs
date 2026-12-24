@@ -101,6 +101,11 @@ PAGES = {
     "/frame": "<iframe src=/plain style='width:600px;height:400px'></iframe>",
     "/button": f"""<form method=post action=/check>{USER}{SECRET}
       <button formaction="https://www.two.test/in">Sign in</button></form>""",
+    # Two ways to sign in, far apart. Only one of them is in view.
+    "/apart": f"""<form method=post action=/second>{USER}<button>Next</button></form><div style="height:3000px"></div>
+      <form method=post action=/check>{SECRET}<button>Sign in</button></form>""",
+    "/apart-formless": f"""{USER}<div style="height:3000px"></div>{SECRET}""",
+    "/below": f'<input name=q><div style="height:3000px"></div>{FORM}',
     # A trap for robots, and a second form further down.
     "/trap": f"""<form method=post action=/check>{USER}
       <input name=website style="position:absolute;left:-9999px"><input name=off type=password hidden>{SECRET}
@@ -320,6 +325,30 @@ class Fill(unittest.TestCase):
             self.assertIsNone(self.look())
             self.assertEqual(self.fill(form, generation=3)["refused"], "protected")
             self.assertEqual(Site.got, [])
+
+    def test_only_in_view(self):
+        """Only a form in view may be reported, another one further away must not hide it, and scripts that nobody asked must say nothing."""
+        with self.session():
+            for path, above, below in (
+                ("/apart", ["username"], ["password"]),
+                ("/apart-formless", ["username"], ["password"]),
+                ("/below", None, ["username", "password"]),
+            ):
+                with self.subTest(path):
+                    form = self.open(path)
+                    self.assertEqual(form and form["fields"], above)
+                    self.page("scrollTo(0, 1500)")
+                    self.assertIsNone(self.look())
+                    self.page("scrollTo(0, 9999)")
+                    self.assertEqual(self.look()["fields"], below)
+            # The desktop browser packs the same scripts for tabs on a person's own computer.
+            self.assertTrue(self.open("/plain"))
+            with self.home.lock:
+                gecko = self.home.pages[self.tab].tab.gecko
+                for params in ({}, {"desktop": True}, {"privateInput": True}, {"signIn": True}):
+                    for op in ("map", "state"):
+                        reply = gecko.content(dict(params, op=op, thread=True))
+                        self.assertFalse({"signIn", "form", "target"} & reply.keys(), (op, params))
 
     def test_storage_of_a_thread(self):
         """A tab with storage of its own must never be offered, because its login would stay with one thread."""

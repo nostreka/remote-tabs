@@ -112,7 +112,8 @@ function destination(form, button) {
 }
 
 // A form in view that surely signs in. A broker may fill this one in while no
-// person looks, so the rules are stricter than above.
+// person looks, so the rules are stricter than above. Only the service asks for
+// it. A tab on a person's own desktop runs the same scripts and never does.
 function signInForm() {
   if (desktop || location.protocol !== 'https:') return null
   const shown = Array.from(utils.nodesFromRect(0, 0, 0, innerWidth, innerHeight, 0, false, true, false))
@@ -121,16 +122,18 @@ function signInForm() {
   const inputs = [...trees].flatMap(tree => Array.from(tree.querySelectorAll('input')))
   // Most pages with fields end here.
   if (!inputs.some(el => loginKind(el) || named(el))) return null
+  // A form in view counts as a whole. Without one only the fields in view do.
+  const forms = new Set(shown.map(el => el.form))
+  const near = el => (el.form ? forms.has(el.form) : shown.includes(el) || store.fill?.filled.has(el))
   // Sites hide traps for robots, and the fields of a later step, beside the page.
   const placed = inputs.filter(el => {
+    if (!near(el)) return false
     const r = el.getBoundingClientRect()
     return r.width > 1 && r.height > 1 && r.right + scrollX > 0 && r.bottom + scrollY > 0
   })
   const found = placed.length ? signInFields(placed) : null
   if (!found?.sure) return null
-  const boxes = found.fields.flatMap(field => store.login.get(field.id))
-  const { form } = boxes[0]
-  if (!boxes.some(el => shown.includes(el))) return null
+  const { form } = store.login.get(found.fields[0].id)[0]
   if (inputs.some(el => el.form === form && (cardField(el) || /new-password/.test(hint(el))))) return null
   if (found.fields.filter(field => field.kind === 'password').length > 1) return null
   // The button that Enter presses.
