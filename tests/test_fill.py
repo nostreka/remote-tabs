@@ -1,0 +1,434 @@
+# SPDX-License-Identifier: MPL-2.0
+"""A login from the broker goes only into the form it was asked for, and nothing of it stays behind."""
+
+import json
+import ssl
+import subprocess
+import threading
+import time
+import unittest
+from contextlib import contextmanager
+from http.server import ThreadingHTTPServer
+from unittest.mock import patch
+from urllib.parse import parse_qs
+
+import test_home
+from remote_tabs import browser, gecko, protocol, service, tab
+from remote_tabs.home import select
+
+NAME, PASSWORD, CODE = "ala@example.test", "zażółć 🔑 made up", "481516"
+LOGIN = {"username": NAME, "password": PASSWORD}
+STYLE = "<!doctype html><meta charset=utf-8><style>input,button{display:block;margin:5px;height:30px}</style>"
+USER = "<input name=user autocomplete=username>"
+SECRET = "<input name=pw type=password>"
+FORM = f"<form method=post action=/check>{USER}{SECRET}<button>Sign in</button></form>"
+CODES = "<input class=code maxlength=1 autocomplete=one-time-code style='width:30px'>" * 6
+# Sends what the fields hold without leaving the page, as an application does.
+SEND = """const send = () => fetch('/api', { method: 'POST', body: new URLSearchParams(
+  [...document.querySelectorAll('input')].map(i => [i.name || i.className, i.value])) })
+  const one = selector => document.querySelector(selector)
+  const listen = (el, name, act) => el.addEventListener(name, e => { e.preventDefault(); act(e) })"""
+SCRIPT = f"<script>{SEND}\n"
+
+PAGES = {
+    "/plain": FORM,
+    "/home": "<title>Home</title><h1>Welcome</h1>",
+    "/prefilled": FORM.replace("name=user", "name=user value=somebody@else.test"),
+    # The name first, then the password on another page.
+    "/first": f"<form method=post action=/second>{USER}<button>Next</button></form>",
+    "/second": f"<form method=post action=/check><input name=known type=hidden value='{NAME}'>{SECRET}<button>Sign in</button></form>",
+    # The same in one document, which sends both together.
+    "/steps": f"""<form>{USER}<button>Next</button></form>{SCRIPT}
+      listen(one('form'), 'submit', () => {{
+        if (one('[name=pw]')) return send().then(() => {{ document.body.innerHTML = '<h1>Welcome</h1>' }})
+        setTimeout(() => one('button').insertAdjacentHTML('beforebegin', "{SECRET}"), 700)
+      }})</script>""",
+    "/late": f"""<form method=post action=/check>{USER}{SECRET}<button disabled>Sign in</button></form><script>
+      document.querySelector('[type=password]').oninput = () =>
+        setTimeout(() => {{ document.querySelector('button').disabled = false }}, 600)</script>""",
+    "/never": f"<form method=post action=/check>{USER}{SECRET}<button disabled>Sign in</button></form>",
+    "/formless": f"""<div>{USER}{SECRET}<button>Sign in</button></div>{SCRIPT}
+      listen(one('[name=pw]'), 'change', () => {{}})
+      one('[name=pw]').onkeydown = e => {{ if (e.key === 'Enter') send().then(() => {{ location = '/home' }}) }}</script>""",
+    "/shadow": f"""<main></main>{SCRIPT}
+      const root = one('main').attachShadow({{ mode: 'open' }})
+      root.innerHTML = '{FORM}'</script>""",
+    "/code": f"""<form method=post action=/check>{CODES}</form>{SCRIPT}
+      const boxes = [...document.querySelectorAll('.code')]
+      boxes.forEach((box, i) => box.oninput = () => {{
+        if (box.value) boxes[i + 1]?.focus()
+        if (boxes.every(b => b.value) && !window.done) window.done = send().then(() => {{ location = '/home' }})
+      }})</script>""",
+    # Refuses the password and keeps the page, as many applications do.
+    "/wrong": f"""<form>{USER}{SECRET}<button>Sign in</button></form><p></p>{SCRIPT}
+      listen(one('form'), 'submit', () => send().then(() => {{ one('p').textContent = 'Wrong password' }}))</script>""",
+    "/elsewhere": FORM.replace("/check", "/away"),
+    "/question": f"""{FORM}<script>document.querySelector('form').onsubmit = e => {{
+      e.preventDefault(); alert('Really?') }}</script>""",
+    "/interrupts": f"""{FORM}<script>document.querySelector('[name=pw]').oninput = () => alert('Caps lock?')</script>""",
+    "/busy": f"""{FORM}{SCRIPT}listen(one('form'), 'submit', () => {{
+      let n = 0
+      setInterval(() => {{ one('button').textContent = n++ }}, 20)
+    }})</script>""",
+    # Everything a page may do with a value it was given.
+    "/copies": f"""{FORM}<input name=copy><textarea></textarea>{SCRIPT}
+      one('[name=pw]').oninput = e => {{ one('[name=copy]').value = one('textarea').value = e.target.value }}
+      listen(one('form'), 'submit', () => {{
+        one('[name=pw]').type = 'text'
+        const other = one('[name=user]').cloneNode()
+        other.value = one('[name=user]').value
+        one('[name=user]').replaceWith(other)
+        send()
+      }})</script>""",
+    # Its script remembers the value and draws the field from that.
+    "/remembers": f"""{FORM}<a>Show</a>{SCRIPT}
+      const state = {{}}
+      const draw = () => {{ for (const i of document.querySelectorAll('input')) if (i.value !== (state[i.name] ?? '')) i.value = state[i.name] ?? '' }}
+      for (const i of document.querySelectorAll('input')) i.oninput = () => {{ state[i.name] = i.value; setTimeout(draw) }}
+      show = () => {{ one('[name=pw]').type = 'text'; draw() }}
+      listen(one('form'), 'submit', send)</script>""",
+    "/address": f"<form action=/home>{USER}{SECRET}<button>Sign in</button></form>",
+    "/swaps": f"""{FORM}<script>document.querySelector('[name=pw]').oninput = e => {{
+      e.target.form.action = 'https://www.two.test/' }}</script>""",
+    "/typed-swap": f"""{FORM}<script>document.querySelector('form').onsubmit = e => {{
+      e.target.action = 'https://www.two.test/' }}</script>""",
+    # Never a sign-in.
+    "/new": f"<form method=post>{USER}<input type=password autocomplete=new-password><button>Join</button></form>",
+    "/change": f"<form method=post>{SECRET}<input type=password><button>Change</button></form>",
+    "/card": f"<form method=post>{USER}<input autocomplete=cc-number>{SECRET}<button>Pay</button></form>",
+    "/insecure": f"<form method=post action=http://app.one.test/>{USER}{SECRET}<button>Go</button></form>",
+    "/letter": "<form method=post><input type=email name=email><button>Subscribe</button></form>",
+    "/frame": "<iframe src=/plain style='width:600px;height:400px'></iframe>",
+    "/button": f"""<form method=post action=/check>{USER}{SECRET}
+      <button formaction="https://www.two.test/in">Sign in</button></form>""",
+    # A trap for robots, and a second form further down.
+    "/trap": f"""<form method=post action=/check>{USER}
+      <input name=website style="position:absolute;left:-9999px"><input name=off type=password hidden>{SECRET}
+      <button>Sign in</button></form><div style="height:3000px"></div><form>{SECRET}</form>""",
+}
+
+
+class Site(test_home.Site):
+    got = []
+
+    def do_GET(self):
+        if self.path not in PAGES:
+            return super().do_GET()
+        self.page(PAGES[self.path])
+
+    def page(self, body):
+        body = (STYLE + body).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+        if "=" in body:
+            form = {k: "".join(v) for k, v in parse_qs(body).items()}
+            self.got.append((self.path, form))
+        if self.path == "/second":
+            return self.page(PAGES["/second"])
+        if self.path == "/api":
+            time.sleep(0.2)
+            return self.page("")
+        away = self.server.away if self.path == "/away" else "/home"
+        self.send_response(303)
+        self.send_header("Location", away)
+        self.end_headers()
+
+
+class Fill(unittest.TestCase):
+    only_fixture, broker = (getattr(test_home.HomeTest, name) for name in ("only_fixture", "broker"))
+    owner = {"role": "owner", "peer": "phone"}
+
+    def site(self, host):
+        return self.url.replace("app.one.test", host)
+
+    def setUp(self):
+        with patch.object(test_home, "Site", Site):
+            test_home.HomeTest.setUp(self)
+        self.enterContext(patch.object(gecko, "address", self.only_fixture))
+        self.enterContext(patch.object(Site, "got", []))
+        self.http = self.url
+        # Firefox only reports a sign-in on a page that came over HTTPS.
+        server = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Site))
+        cert, key = self.state / "cert.pem", self.state / "key.pem"
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+             "-days", "2", "-subj", "/CN=fixture", "-keyout", key, "-out", cert],
+            check=True, capture_output=True,
+        )
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.url = f"https://app.one.test:{server.server_port}/"
+        server.away = self.site("www.two.test") + "home"
+
+    def only_fixture(self, url):
+        insecure = self.http.replace("127.0.0.1", "app.one.test")
+        if not url.startswith((insecure, *map(self.site, ("app.one.test", "www.two.test", "github.io")))):
+            raise ValueError()
+        return url
+
+    @contextmanager
+    def session(self, scope="shared"):
+        with self.broker() as (home, call, agent, command):
+            home.browser.window("""Cc["@mozilla.org/security/certoverride;1"].getService(Ci.nsICertOverrideService)
+                .setDisableAllSecurityChecksAndLetAttackersInterceptMyData(true)""")
+            settings = home.settings()
+            call("settings", revision=settings["revision"], scope=scope, **{"as": self.owner})
+            self.home, self.call, self.command = home, call, command
+            self.start = lambda: agent("host", "a")
+            self.agent = self.start()
+            yield
+
+    def open(self, path, host="app.one.test"):
+        reply = self.call("open", url=self.site(host) + path[1:], **{"as": self.agent})
+        self.assertEqual(reply["outcome"], "done", reply)
+        self.tab = reply["tab"]
+        return self.look()
+
+    def look(self, op="inspect"):
+        return self.command(self.agent, self.tab, op=op).get("signIn")
+
+    def ask(self, form, values, **params):
+        asked = {k: form[k] for k in ("origin", "target")}
+        q = dict(tab=self.tab, generation=1, values=values, **{"as": self.agent}) | asked | params
+        return self.send("fill", **q)
+
+    def fill(self, form, values=LOGIN, **params):
+        return self.receive(self.ask(form, values, **params))
+
+    def page(self, script, *args):
+        with self.home.lock:
+            page = self.home.pages[self.tab]
+            select(self.home.browser, page.handle, page.id)
+            return self.home.browser.content(script, *args)
+
+    def left(self):
+        """What any field of the page still holds, seen by the page itself."""
+        return self.page("""const all = tree => [...tree.querySelectorAll('*')].flatMap(el =>
+              [...(el.localName === 'input' || el.localName === 'textarea' ? [el.value] : []),
+               ...(el.openOrClosedShadowRoot && !el.matches('input,textarea') ? all(el.openOrClosedShadowRoot) : [])])
+            return all(document).filter(Boolean)""")
+
+    def clean(self, reply, *values):
+        for value in values or (NAME, PASSWORD, CODE):
+            self.assertNotIn(value, json.dumps(reply, ensure_ascii=False))
+            self.assertNotIn(value, "".join(self.left()))
+
+    def test_kinds_of_sites(self):
+        """A login must arrive once and as typed on every kind of page that is supported, and the reply must name what the page wants next."""
+        with self.session():
+            for path, asked, host in (
+                ("/plain", ["username", "password"], "app.one.test"),
+                ("/prefilled", ["username", "password"], "github.io"),
+                ("/late", ["username", "password"], "app.one.test"),
+                ("/formless", ["username", "password"], "app.one.test"),
+                ("/shadow", ["username", "password"], "app.one.test"),
+                ("/trap", ["username", "password"], "app.one.test"),
+                ("/elsewhere", ["username", "password"], "app.one.test"),
+            ):
+                with self.subTest(path):
+                    Site.got.clear()
+                    form = self.open(path, host)
+                    origin = self.site(host).rstrip("/")
+                    site = None if host == "github.io" else "one.test"
+                    self.assertEqual(form, dict(origin=origin, site=site, target=origin, targetSite=site, fields=asked))
+                    reply = self.fill(form)
+                    self.assertEqual((reply.get("filled"), reply["outcome"], reply.get("signIn")), (True, "done", None), reply)
+                    ((_, got),) = Site.got
+                    self.assertEqual((got["user"], got["pw"]), (NAME, PASSWORD))
+                    self.assertFalse(got.get("website"))
+                    self.clean(reply)
+            self.assertEqual(self.command(self.agent, self.tab, op="inspect")["url"], self.site("www.two.test") + "home")
+
+    def test_steps(self):
+        """The password after the name, on another page or in the same document, must get both to the site, and a split code must be sent once."""
+        with self.session():
+            first = self.open("/first")
+            self.assertEqual(first["fields"], ["username"])
+            second = self.fill(first)["signIn"]
+            self.assertEqual(second["fields"], ["password"])
+            self.assertNotIn("signIn", self.fill(second, {"password": PASSWORD}))
+            self.assertEqual(Site.got, [("/second", {"user": NAME}), ("/check", {"known": NAME, "pw": PASSWORD})])
+
+            for values in ({"password": PASSWORD}, LOGIN):
+                Site.got.clear()
+                reply = self.fill(self.open("/steps"), {"username": NAME})
+                self.assertEqual(reply["signIn"]["fields"], ["username", "password"])
+                # The site sends the name with the password.
+                self.assertEqual(self.left(), [NAME])
+                self.assertNotIn("signIn", self.fill(reply["signIn"], values))
+                self.assertEqual(Site.got, [("/api", {"user": NAME, "pw": PASSWORD})])
+            # Without a second fill nobody finds the name there.
+            self.fill(self.open("/steps"), {"username": NAME})
+            self.assertEqual(self.look()["fields"], ["username", "password"])
+            self.assertEqual(self.left(), [])
+
+            Site.got.clear()
+            code = self.open("/code")
+            self.assertEqual(code["fields"], ["otp"])
+            self.assertTrue(self.fill(code, {"otp": CODE})["filled"])
+            self.assertEqual(Site.got, [("/api", {"code": CODE})])
+
+    def test_never_a_sign_in(self):
+        """Anything that is not surely a sign-in must neither be reported nor filled, nor may anybody but the agent in control hear of one."""
+        with self.session():
+            for path in ("/new", "/change", "/card", "/insecure", "/letter", "/frame", "/home"):
+                with self.subTest(path):
+                    self.assertIsNone(self.open(path))
+                    origin = self.site("app.one.test").rstrip("/")
+                    reply = self.fill(dict(origin=origin, target=origin))
+                    self.assertEqual((reply["refused"], reply["outcome"]), ("changed", "refused"))
+            self.assertEqual(self.open("/button")["targetSite"], "two.test")
+            plain = self.call("open", url=self.http.replace("127.0.0.1", "app.one.test") + "plain", **{"as": self.agent})
+            self.assertNotIn("signIn", self.command(self.agent, plain["tab"], op="inspect"))
+            form = self.open("/plain")
+            self.assertEqual(self.look("snapshot"), form)
+            # The same scripts serve tabs on a person's own computer.
+            with self.home.lock:
+                look = dict(op="fill", step="look", privateInput=True)
+                gecko = self.home.pages[self.tab].tab.gecko
+                self.assertTrue(gecko.content(look)["form"])
+                self.assertIsNone(gecko.content(look | {"desktop": True})["form"])
+            self.assertNotIn("signIn", self.command(self.owner, self.tab, op="inspect"))
+            for asked in (dict(origin=self.site("www.two.test").rstrip("/")), dict(target="https://www.two.test")):
+                self.assertEqual(self.fill(form, **asked)["refused"], "changed")
+            # Another page of the same site came in between.
+            with self.home.lock:
+                self.home.browser.content("location = '/home'")
+            self.assertEqual(self.fill(form)["refused"], "changed")
+            # The person took over, and later in private. An invited agent never signs in either.
+            form = self.open("/plain")
+            self.call("control", tab=self.tab, controller="owner", **{"as": self.owner})
+            self.assertIsNone(self.look())
+            self.assertEqual(self.fill(form, generation=2)["refused"], "controller")
+            self.call("control", tab=self.tab, controller="owner", private=True, **{"as": self.owner})
+            self.assertEqual(self.command(self.agent, self.tab, op="inspect")["refused"], "private")
+            self.assertEqual(self.fill(form, generation=3)["refused"], "private")
+            self.tab = self.call("personal", url=self.url + "plain", **{"as": self.owner})["tab"]
+            thread = {k: self.agent[k] for k in ("peer", "environment", "thread")}
+            self.call("invite", tab=self.tab, generation=1, target=thread, **{"as": self.owner})
+            self.call("control", tab=self.tab, controller="executor", **{"as": self.owner})
+            self.assertIn("Sign in", json.dumps(self.command(self.agent, self.tab, op="inspect")["controls"]))
+            self.assertIsNone(self.look())
+            self.assertEqual(self.fill(form, generation=3)["refused"], "protected")
+            self.assertEqual(Site.got, [])
+
+    def test_storage_of_a_thread(self):
+        """A tab with storage of its own must never be offered, because its login would stay with one thread."""
+        with self.session("thread"):
+            self.assertIsNone(self.open("/plain"))
+            origin = self.url.rstrip("/")
+            self.assertEqual(self.fill(dict(origin=origin, target=origin))["refused"], "protected")
+
+    def test_stopped_before_sending(self):
+        """A login must stay on this computer if the page would send it elsewhere or into an address."""
+        with self.session():
+            for path, reason in (("/address", "address"), ("/swaps", "changed"), ("/typed-swap", "changed"),
+                                 ("/interrupts", "dialog")):
+                with self.subTest(path):
+                    reply = self.fill(self.open(path))
+                    self.assertEqual((reply["refused"], reply["outcome"]), (reason, "refused"))
+                    self.assertEqual(self.page("return location.pathname + location.search"), path)
+                    self.clean(reply)
+            self.assertEqual(Site.got, [])
+            for file in ("tabs", "kept"):
+                if (self.state / file).exists():
+                    self.assertNotIn(NAME, (self.state / file).read_text())
+
+    def test_nothing_stays_behind(self):
+        """Whatever a page did with the fields, no agent may find the login there afterwards, also not on the way back or by undoing."""
+        self.enterContext(patch.object(service, "FILL_SECONDS", 3))
+        with self.session():
+            for path in ("/wrong", "/copies", "/remembers", "/never", "/question", "/busy"):
+                with self.subTest(path):
+                    reply = self.fill(self.open(path))
+                    self.clean(reply, PASSWORD)
+                    if path == "/never":
+                        self.assertEqual((reply["refused"], reply["outcome"]), ("disabled", "refused"))
+                    else:
+                        # The same form asks for a password again. The broker takes that for a refusal.
+                        self.assertEqual((reply["filled"], reply["signIn"]["fields"]), (True, ["username", "password"]))
+                    self.assertEqual(reply.get("dialog", {}).get("message"), "Really?" if path == "/question" else None)
+                    self.clean(self.command(self.agent, self.tab, op="snapshot"))
+                    if path == "/remembers":
+                        self.page("window.wrappedJSObject.show()")
+                        self.assertEqual(self.left(), [])
+                    if path == "/question":
+                        question = dict(rev=1, id=reply["dialog"]["id"], accept=True, text=None, frame=0)
+                        scene = self.command(self.agent, self.tab, op="inspect")
+                        self.command(self.agent, self.tab, 1, op="dialog", **question | {"rev": scene["rev"]})
+                        self.assertEqual(self.left(), [])
+
+            scene = self.command(self.agent, self.tab, op="inspect")
+            user = next(c for c in scene["controls"] if c["field"])
+            point = dict(rev=scene["rev"], y=0, frame=0, metadataOnly=True)
+            focus = self.command(self.agent, self.tab, 1, op="point", **{k: user[k] for k in ("id", "x", "v")}, **point)["focus"]
+            self.command(self.agent, self.tab, 1, op="key", key="z", ctrl=True, id=focus["id"], **point)
+            self.assertEqual(self.left(), [])
+
+            self.assertTrue(self.fill(self.open("/plain"))["filled"])
+            scene = self.command(self.agent, self.tab, op="inspect")
+            self.command(self.agent, self.tab, 1, op="back", rev=scene["rev"], metadataOnly=True)
+            self.assertEqual(self.page("return location.pathname"), "/plain")
+            self.assertEqual(self.left(), [])
+
+            for held in (self.home.ledger, [vars(page) for page in self.home.pages.values()], self.home.catalog()):
+                self.clean(repr(held))
+            for file in self.state.iterdir():
+                if file.is_file() and file.name != "gecko.sock":
+                    self.assertNotIn(PASSWORD, file.read_bytes().decode(errors="replace"))
+
+    def test_a_page_at_work(self):
+        """While a page works on a login, other tabs must stay usable, its own commands wait, and whoever takes over gets it at once and empty."""
+        with self.session():
+            self.open("/plain")
+            other = self.tab
+            for end in ("takeover", "run", "sign out", "broker"):
+                with self.subTest(end):
+                    form = self.open("/busy")
+                    filling = self.ask(form, LOGIN)
+                    deadline = time.monotonic() + 5
+                    while not self.home.loading and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertTrue(self.home.loading)
+                    began = time.monotonic()
+                    for _ in range(3):
+                        self.assertEqual(self.command(self.agent, other, op="snapshot")["title"], "")
+                    self.assertLess(time.monotonic() - began, 3)
+                    waiting = self.send("command", tab=self.tab, command={"op": "inspect"}, **{"as": self.agent})
+                    self.assertFalse(self.arrived(waiting))
+                    began = time.monotonic()
+                    if end == "takeover":
+                        self.call("control", tab=self.tab, controller="owner", **{"as": self.owner})
+                        reply = self.receive(filling)
+                        self.assertEqual(reply["refused"], "controller")
+                        self.assertNotIn("signIn", self.receive(waiting))
+                    elif end == "run":
+                        self.agent = self.start()
+                        reply = self.receive(filling)
+                        self.assertEqual((reply["refused"], self.receive(waiting)["refused"]), ("revoked", "revoked"))
+                    elif end == "sign out":
+                        signing_out = self.send("signout", site="one.test", **{"as": self.owner})
+                        reply = self.receive(filling)
+                        self.assertEqual((reply["refused"], reply["outcome"]), ("changed", "unknown"))
+                    else:
+                        with self.home.guard:
+                            broker, self.home.broker = self.home.broker, None
+                        while self.home.pages[self.tab].filled and time.monotonic() < began + 5:
+                            time.sleep(0.01)
+                        self.home.broker = broker
+                        reply = {}
+                    self.assertLess(time.monotonic() - began, 3)
+                    if end == "sign out":
+                        self.receive(signing_out)
+                        self.receive(waiting)
+                    self.assertNotIn("filled", reply)
+                    self.clean(reply)

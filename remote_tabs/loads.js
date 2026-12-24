@@ -5,12 +5,19 @@ const { EventDispatcher } = ChromeUtils.importESModule(
   "chrome://remote/content/marionette/actors/MarionetteEventsParent.sys.mjs")
 const loads = new Map()
 let serial = 0
+// The page says when a login that the service typed needs its next step.
+Services.ppmm.addMessageListener("RemoteTabs:Filled", ({ data, target }) => {
+  for (const load of loads.values()) {
+    const page = load.browser.browsingContext?.currentWindowGlobal
+    if (load.filling && page?.innerWindowId === data.rev && page.osPid === target.osPid) load.state = "ready"
+  }
+})
 const errorPage = uri => /^about:(certerror|[^?]*error\?)/.test(uri)
 
 EventDispatcher.on("page-load", (_, e) => {
   for (const load of loads.values()) {
     if (e.browsingContext !== load.browser.browsingContext) continue
-    if (e.type === "hashchange" || e.type === "popstate") load.state = "ready"
+    if (!load.filling && (e.type === "hashchange" || e.type === "popstate")) load.state = "ready"
     // The previous document can still finish loading after the navigation starts.
     if (!["DOMContentLoaded", "pageshow"].includes(e.type) || e.windowId === load.before) continue
     // A new content process starts with a temporary about:blank.
@@ -24,11 +31,11 @@ w.gBrowser.tabContainer.addEventListener("TabClose", ({ target }) => {
 })
 
 w.remoteTabLoads = {
-  start() {
+  start(filling) {
     const browser = w.gBrowser.selectedBrowser
     for (const [id, load] of loads) if (load.browser === browser) loads.delete(id)
     const before = browser.browsingContext.currentWindowGlobal?.innerWindowId
-    loads.set(++serial, { browser, before, state: "loading", idle: 0 })
+    loads.set(++serial, { browser, before, state: "loading", idle: 0, filling })
     return serial
   },
   state(id) {
@@ -47,6 +54,7 @@ w.remoteTabLoads = {
     const page = browser.browsingContext.currentWindowGlobal
     if (page && page.innerWindowId !== load.before && !page.isInitialDocument)
       return errorPage(page.documentURI.spec) ? "failed" : "ready"
+    if (load.filling) return "loading"
     // A download or an empty response keeps the old document. Firefox can also
     // take a moment to start, so do not conclude that from a single look.
     load.idle ||= Date.now()

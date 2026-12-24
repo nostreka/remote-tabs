@@ -505,8 +505,10 @@ class Browser:
     def answer(self, question, accept, text=None):
         self.chrome("w.remoteTabDialogs.answer(...arguments)", question["id"], accept, text)
 
-    def follow(self):
-        return Load(self.chrome("return w.remoteTabLoads.start()"), time.monotonic() + LOAD_SECONDS)
+    def follow(self, filling_until=None):
+        """Follow a navigation, or a page in which a login is typed until this time."""
+        load = self.chrome("return w.remoteTabLoads.start(arguments[0])", filling_until is not None)
+        return Load(load, filling_until or time.monotonic() + LOAD_SECONDS)
 
     def start(self, action, url=None):
         """Start a navigation in the selected tab. loaded() tells when its page can be read."""

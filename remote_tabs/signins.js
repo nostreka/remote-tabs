@@ -63,4 +63,13 @@ w.remoteTabSignIns = {
       [browserId, [uri.spec, site(uri)]]))
   },
   site: url => site(Services.io.newURI(url)),
+  // A sign-in form as its page describes it, with the sites it belongs to. Null
+  // if this process knows another document there, or no HTTPS one.
+  form(browser, { rev, origin, target, fields }) {
+    const page = browser.browsingContext.currentWindowGlobal
+    const owner = page?.documentPrincipal
+    if (page?.innerWindowId !== rev || !page.documentURI.schemeIs("https") || owner.originNoSuffix !== origin) return null
+    const [here, there] = [origin, target].map(url => registrable(new URL(url).hostname))
+    return { origin, site: here, target, targetSite: there, fields }
+  },
 }

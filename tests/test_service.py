@@ -296,6 +296,30 @@ class ServiceTest(unittest.TestCase):
             "command", tab=tab, generation=generation, command=cmd, **{"as": who}, **params
         )
 
+    def test_fill_is_for_the_broker(self):
+        """Nobody but the broker may ask for a login to be typed, only for an agent's shared tab, and the ledger must not learn a value."""
+        peer = self.peer()
+        self.assertTrue(peer.hello()["fill"])
+        agent = self.agent(peer)
+        owner = {"role": "owner", "peer": "phone"}
+        tab = self.open(peer, agent)
+        place = dict(origin="https://example.org", target="https://example.org")
+        login = dict(values={"username": "ala", "password": "made up"}, **place)
+        for who in (agent, owner):
+            inner = dict(login, op="fill", rev=1)
+            self.assertEqual(peer.wait(self.act(peer, who, tab, 1, inner))["refused"], "request")
+        fill = lambda who=agent, **q: peer.call("fill", tab=tab, generation=1, **{"as": who}, **login | q)
+        self.assertEqual(fill(owner)["refused"], "request")
+        for values in ({}, None, {"card": "1"}, {"password": 1}, {"password": ""}, {"password": "a\nb"}, {"otp": "1" * 4097}):
+            self.assertEqual(fill(values=values)["refused"], "request", values)
+        refused = fill(ref="once")
+        self.assertEqual((refused["refused"], refused["outcome"]), ("protected", "refused"))
+        again = fill(ref="once")
+        self.assertEqual((again["refused"], again["outcome"]["op"]), ("duplicate", "fill"))
+        self.assertEqual(fill(dict(agent, generation=99))["refused"], "revoked")
+        self.assertNotIn("made up", repr(self.service.ledger) + json.dumps(again, default=str))
+        self.assertNotIn("fill", self.service.calls)
+
     def test_takeover(self):
         """A takeover must stop queued agent input at once and be acknowledged only after Gecko finishes the input it is running."""
         peer = self.peer()
