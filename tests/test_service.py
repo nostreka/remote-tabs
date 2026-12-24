@@ -24,6 +24,7 @@ KEY = dict(op="key", key="Enter", rev=1, id=1, frame=0)
 
 class Browser:
     version, platform = "test", "test"
+    webgl = False
     layouts = {}
     layout = Layout()
 
