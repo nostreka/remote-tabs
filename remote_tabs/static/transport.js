@@ -38,6 +38,8 @@ export let settled = () => {}
 export let settles = false
 // What the host said to each command, also if nobody waits for it any more.
 export const replies = new WeakMap()
+// The commands that have left this view.
+export const left = new WeakSet()
 // Every resize of the page gets a new number. The host refuses a position
 // that was read from another shape.
 let shape
@@ -166,6 +168,7 @@ async function request(q, valid, before) {
 }
 async function send(q) {
   const sent = performance.now()
+  left.add(q)
   const raw = await (await transport)(q)
   return { raw, elapsed: performance.now() - sent }
 }

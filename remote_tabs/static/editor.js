@@ -2,6 +2,7 @@
 import { t } from './lang.js'
 import { RichEditor } from './rich.js'
 import { $, place, view } from './surface.js'
+import { settles } from './transport.js'
 
 const tooLong = t('That text is too long for this field.', 'Wpisany tekst przekracza limit pola.')
 
@@ -23,6 +24,13 @@ function loginEdit(el, text, start, end, paste) {
   return { op: 'insert', id: el.remoteId, length, start, end, text, paste }
 }
 
+// Digits that arrive while Firefox still looks for the next box of a code.
+function hold(el, text) {
+  if (el.digits == null || el.masked !== 1 || !/^\d+$/.test(text)) return false
+  el.digits += text
+  return true
+}
+
 // The OS handles IME, shortcuts and selection in a real local form control.
 // Only send text once Gecko has acknowledged the intended, editable field.
 export class Editor {
@@ -35,9 +43,24 @@ export class Editor {
     if (!editor?.composing) return
     editor.composing = false
     editor.changed()
+    this.settled(editor)
+  }
+  // Firefox confirmed this field in the middle of a word.
+  settled(el) {
+    const { ready } = el
+    el.ready = null
+    if (ready) for (const action of this.confirm(el, ready)) this.send(action)
+  }
+  // What is still held back here will never leave.
+  forfeit() {
+    const el = this.el
+    if (!el || !(el.digits || el.submit || (el.rich || el).composing)) return
+    if (el.digits) el.digits = ''
+    el.submit = (el.rich || el).composing = false
+    this.settle.lose()
   }
   close() {
-    if (this.el?.digits) this.settle.lose()
+    this.forfeit()
     this.el?.rich?.close()
     if (this.el?.field.login) {
       this.el.value = ''
@@ -47,9 +70,11 @@ export class Editor {
     this.el = null
   }
   start(f) {
+    this.flush()
     this.close()
     if (f.rich) {
       this.el = new RichEditor(f, this.surface.y, this.send, this.report).el
+      this.keep(this.el)
       this.el.focus({ preventScroll: true })
       return this.el
     }
@@ -62,8 +87,11 @@ export class Editor {
       if (f.login === 'otp') el.inputMode = 'numeric'
       el.masked = 0
       el.changes = []
-      el.onbeforeinput = () => {
-        if (!el.composing) el.range = [el.selectionStart, el.selectionEnd]
+      el.onbeforeinput = e => {
+        if (el.composing || e.isComposing) return
+        // A phone names no key for the next digit, and the box is full.
+        if (el.selectionStart === 1 && el.selectionEnd === 1 && hold(el, e.data ?? '')) e.preventDefault()
+        else el.range = [el.selectionStart, el.selectionEnd]
       }
     }
     el.autocomplete = 'off'
@@ -76,28 +104,43 @@ export class Editor {
         if (el.confirmed) this.send(this.edit(el))
         return
       }
+      // The input that some browsers add after a composition has only bullets.
+      if (!el.range && el.value === '•'.repeat(el.masked)) return
       // Include deletes that started with a collapsed selection. A committed
       // IME composition is one change, not a series of intermediate drafts.
       const [from, to] = el.range || [0, el.masked]
+      const { composed } = el
+      el.composed = null
+      if (from === 1 && to === 1 && hold(el, composed ?? '')) {
+        el.range = null
+        return mask(el, 1, 1)
+      }
       const start = Math.min(from, el.selectionStart)
       const tail = Math.min(el.masked - to, el.value.length - el.selectionEnd)
       const text = el.value.slice(start, el.value.length - tail)
       el.range = null
-      this.login(el, text, start, el.masked - tail, false)
+      if (text || start < el.masked - tail) this.login(el, text, start, el.masked - tail, false)
     }
     el.changed = changed
     el.oninput = e => {
       if (!e.isComposing && !el.composing) changed()
     }
-    // Chrome sends no input event after a composition. A masked field would
-    // read its own bullets in the one that Firefox adds, so leave it out.
-    if (!f.login) {
-      el.addEventListener('compositionstart', () => (el.composing = true))
-      el.addEventListener('compositionend', () => {
-        el.composing = false
-        changed()
-      })
-    }
+    // Firefox adds an input event after a composition, and Chrome does not.
+    // Send the text at once in both.
+    el.addEventListener('compositionstart', () => {
+      el.composing = true
+      if (f.login) el.range = [el.selectionStart, el.selectionEnd]
+    })
+    el.addEventListener('compositionupdate', e => (el.composed = e.data))
+    el.addEventListener('compositionend', e => {
+      const { composing } = el
+      el.composing = false
+      el.composed = e.data
+      // A masked field that was flushed meanwhile has sent this already.
+      if (f.login && !composing) mask(el, el.masked, el.masked)
+      else changed()
+      this.settled(el)
+    })
     el.onpaste = e => {
       e.preventDefault()
       this.paste(el, e.clipboardData.getData('text/plain'))
@@ -128,6 +171,7 @@ export class Editor {
       ) {
         e.preventDefault()
         const action = this.key(el, e.key, e.shiftKey)
+        if (e.key === 'Escape') this.last = null
         if (el.confirmed) this.send(action)
         else el.pending = action
       }
@@ -166,19 +210,57 @@ export class Editor {
     if (!action) {
       mask(el, el.masked, start, end)
       this.report(tooLong, true)
+      if (!paste) this.settle.lose()
     } else if (el.confirmed) this.send(action)
     else el.changes.push(action)
   }
   open(f) {
     this.confirm(this.start(f), f)
   }
+  // The last field the person typed in, and what Firefox has there.
+  keep(el, known) {
+    this.last = { el, rev: this.surface.rev, known }
+  }
+  heard(q, r) {
+    const { last } = this
+    if (!last || last.el.remoteId !== q.id) return
+    if (!r || r.refused) {
+      // Commands are merged, so only the lost one says where the person was.
+      const { known } = last
+      if (q.op === 'insert' && known?.length === q.length) last.known = { ...known, start: q.start, end: q.end }
+      else if (q.op === 'edit' && known) {
+        const at = q.start - q.value.length + known.value.length
+        if (at >= 0 && at <= known.value.length) last.known = { ...known, start: at, end: at }
+      }
+    } else if (r.focus?.id === q.id) last.known = r.focus
+    else if (q.op === 'edit') last.known = { value: q.value, start: q.start, end: q.end }
+    else if (q.op === 'paste') last.known = { value: r.value, start: r.start, end: r.end }
+    else if (q.op === 'insert' && q.length !== undefined) {
+      const added = [...q.text].length,
+        at = q.start + added
+      last.known = r.changed ? null : { length: q.length - (q.end - q.start) + added, start: at, end: at }
+    }
+  }
+  // Go on in that field if Firefox still has its focus there. This sends nothing.
+  resume({ rev, field, rich }) {
+    if (!this.last) return
+    const { el, rev: known } = this.last
+    const there = rev === known && (el.rich ? rich : field)?.id === el.remoteId
+    if (this.el && this.el !== el) return
+    if (!there) return this.close()
+    if (this.el) el.focus({ preventScroll: true })
+    else if (el.rich) this.start({ ...rich, rich: true }).rich.confirm(rich)
+    else if (this.last.known) this.open({ ...el.field, ...this.last.known, ...field })
+  }
   advance(id, reply) {
     const el = this.el
     if (el?.remoteId !== id || el.digits == null) return
     // The application takes the focus away while it waits for the last input.
-    if (document.activeElement !== el && !this.settle.asked) return
+    const inert = settles && document.activeElement === document.body
+    if (document.activeElement !== el && !this.settle.asked && !inert) return
     const { digits, submit } = el
     el.digits = null
+    el.submit = false
     if (reply.focus?.login === 'otp' && reply.focus.limit === 1 && !reply.focus.length) {
       this.open(reply.focus)
       if (digits) {
@@ -188,7 +270,8 @@ export class Editor {
         return
       }
     } else if (reply.changed || digits) {
-      if (digits) this.settle.lose()
+      // Without a focused field the page takes neither digits nor Enter.
+      if (digits || submit) this.settle.lose()
       return
     }
     if (submit) this.send(this.key(this.el, 'Enter', false))
@@ -196,6 +279,11 @@ export class Editor {
   // The next field can already own focus. Finish this specific draft even
   // if its local element was removed before Firefox answered the click.
   confirm(el, f) {
+    // The bullets would break up the word, and the keyboard could send it again.
+    if (f.login && el.composing) {
+      el.ready = f
+      return []
+    }
     const commands = []
     const typed = el.value,
       anchor = el.selectionStart,
@@ -206,6 +294,7 @@ export class Editor {
     el.confirmed = true
     el.field = f
     if (el === this.el) {
+      this.keep(el, f)
       el.classList.add('confirmed')
       el.style.backgroundColor = f.background || 'white'
       el.style.color = f.color
@@ -220,7 +309,12 @@ export class Editor {
       // Input can arrive before the click reply, even Tab or another click.
       // Replay the local offsets against the acknowledged selection exactly
       // once, keeping a native paste distinct from subsequent keystrokes.
-      for (const change of el.changes) {
+      const boxed = f.login === 'otp' && f.limit === 1
+      const single = change =>
+        boxed && !change.paste && /^\d{2,}$/.test(change.text)
+          ? [...change.text].map((text, i) => ({ ...change, text, start: change.start + i, end: change.start + i }))
+          : [change]
+      for (const change of el.changes.flatMap(single)) {
         if (el.digits != null && !change.paste && /^\d$/.test(change.text) && change.start > 0) {
           el.digits += change.text
           continue
@@ -302,7 +396,7 @@ export class Editor {
         next.value = r.value.slice(0, r.start) + extra + r.value.slice(r.end)
         next.start = next.end = r.start + extra.length
         result = next
-      } else queue.shift()
+      } else this.settle.dropped(queue.shift())
     }
     this.update(q.id, result)
     this.report(t('The page changed the pasted text.', 'Strona zmieniła wklejony tekst.'))

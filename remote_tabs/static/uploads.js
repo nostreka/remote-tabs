@@ -26,6 +26,8 @@ const reasons = {
 const final = ['files', 'size', 'multiple', 'drop', 'moved', 'picker', 'changed', 'stale']
 const card = $('upload'),
   input = $('files')
+// Failed tries that a new question of the page took off the card.
+const replaced = new Set()
 let picker = null,
   job = null,
   refresh
@@ -67,6 +69,11 @@ function render() {
 // The files on their way to the page, or those that did not get there. Every
 // try is a turn of its own.
 export const transfer = () => job && { turn: job.turn, failed: job.failed }
+export const failures = () => {
+  const turns = [...replaced, ...(job?.failed ? [job.turn] : [])]
+  replaced.clear()
+  return turns
+}
 
 async function run(current) {
   const { files, target } = current
@@ -107,6 +114,7 @@ async function run(current) {
     if (failure) throw failure
     if (!live()) return
     await upload({ op: 'upload', step: 'attach', upload: current.id })
+    replaced.delete(current.turn)
     if (job !== current) return
     job = picker = null
     render()
@@ -137,7 +145,10 @@ export function showPicker(next = null) {
   if (!interactive || next?.id === picker?.id) return
   picker = next
   if (job?.target.picker && !job.failed) job.failed = 'picker'
-  if (picker && job?.failed) job = null
+  if (picker && job?.failed) {
+    replaced.add(job.turn)
+    job = null
+  }
   render()
   if (!picker) return
   input.multiple = picker.multiple

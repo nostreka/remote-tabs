@@ -32,7 +32,7 @@ PARENT = """<!doctype html><style>html,body{margin:0;height:100%}iframe{border:0
         port1.postMessage({ type: 'settle', attempt })
       }
       port1.onmessage = async ({ data }) => {
-        if (data.type === 'settled') frame.inert = false
+        if (data.type === 'settled') frame.inert = !!globalThis.keep
         if (data.type) return said.push(data)
         const command = { ...data.command, n: ++n }
         if (data.bytes) command.data = btoa(String.fromCharCode(...new Uint8Array(data.bytes)))
@@ -44,6 +44,7 @@ PARENT = """<!doctype html><style>html,body{margin:0;height:100%}iframe{border:0
         { type: 'remote-tabs', interactive: true, uploads: true, SETTLE }, '*', [port2])
     }
     document.body.append(frame)
+    document.body.insertAdjacentHTML('beforeend', '<button style="position:fixed;right:0;bottom:0">Back</button>')
   })
 </script>"""
 PAGE = STYLE + """<title>Form</title><style>body > * { position: absolute; left: 40px }</style>
@@ -59,10 +60,39 @@ PAGE = STYLE + """<title>Form</title><style>body > * { position: absolute; left:
     document.querySelector('button').onclick = () => clicks++
     const boxes = [...document.querySelectorAll('#code input')]
     boxes.forEach((box, i) => (box.oninput = () => box.value && boxes[i + 1]?.focus()))
+    entered = 0
+    boxes[3].onkeydown = e => (entered += e.key === 'Enter')
   </script>"""
 # The first key comes right behind the click, before any reply can.
 TYPE_AT_ONCE = """document.getElementById('view')
     .addEventListener('pointerup', () => document.execCommand('insertText', false, 'x'), { once: true })"""
+# A word composed by the system, in the order of this Firefox. With done it is finished.
+COMPOSE = """const [text, done] = arguments
+    const tip = (this.tip ??= Cc['@mozilla.org/text-input-processor;1'].createInstance(Ci.nsITextInputProcessor))
+    if (!tip.beginInputTransactionForTests(window)) throw Error('no input')
+    for (let n = 1; n <= text.length; n++) {
+      tip.setPendingCompositionString(text.slice(0, n))
+      tip.appendClauseToPendingComposition(n, tip.ATTR_RAW_CLAUSE)
+      tip.setCaretInPendingComposition(n)
+      tip.flushPendingComposition()
+    }
+    if (done) tip.commitComposition()"""
+# The same in the order of Chrome, where nothing follows compositionend.
+COMPOSE_LIKE_CHROME = """const [text] = arguments, el = document.getElementById('edit')
+    el.dispatchEvent(new window.CompositionEvent('compositionstart', { data: '' }))
+    const before = el.value.slice(0, el.selectionStart), after = el.value.slice(el.selectionEnd)
+    for (let n = 1; n <= text.length; n++) {
+      const data = text.slice(0, n), more = { data, inputType: 'insertCompositionText', isComposing: true }
+      el.dispatchEvent(new window.InputEvent('beforeinput', more))
+      el.dispatchEvent(new window.CompositionEvent('compositionupdate', { data }))
+      el.value = before + data + after
+      el.setSelectionRange(before.length + n, before.length + n)
+      el.dispatchEvent(new window.InputEvent('input', more))
+    }
+    el.dispatchEvent(new window.CompositionEvent('compositionend', { data: text }))"""
+# The keyboard has not finished the word yet.
+UNFINISHED = COMPOSE_LIKE_CHROME[: COMPOSE_LIKE_CHROME.rindex("el.dispatchEvent")]
+CODES = "return [...document.querySelectorAll('#code input')].map(i => i.value).join('')"
 LEFT, PLAIN, SECRET, CODE, LIST, SLIDER, RICH, BUTTON = 60, 35, 85, 135, 185, 235, 290, 365
 
 
@@ -98,13 +128,14 @@ class Settle(unittest.TestCase):
                 turn.wait_for(lambda: state.n == n, 20)
                 rule = rules.get(q["op"])
                 sent.append(q)
-                refused = isinstance(rule, str) and rule
+                refused = isinstance(rule, (str, dict)) and rule
                 caller = {"tab": self.tab, "generation": self.generation, "as": self.owner}
                 rid = None if refused else self.send("command", command=q, **caller)
                 state.n += 1
                 turn.notify_all()
             if refused:
-                return b"" if refused == "lost" else protocol.packet({"refused": refused})[4:]
+                answer = refused if isinstance(refused, dict) else {"refused": refused}
+                return b"" if refused == "lost" else protocol.packet(answer)[4:]
             reply = self.fetch(rid)
             if rule:
                 rule.wait(30)
@@ -210,6 +241,297 @@ class Settle(unittest.TestCase):
                 el.value = 'かな'""")
             self.assertTrue(v.settle(9))
             self.assertEqual(self.value("plain"), "かな")
+
+    def test_composed_secret(self):
+        """Text that a phone composes must reach a password or a code once, finished or not, whatever the browser's order of events."""
+        with self.viewer() as v:
+            def clear():
+                v.click(BUTTON)
+                v.until(lambda: self.page("return document.activeElement.localName") == "button")
+                self.page("for (const i of document.querySelectorAll('[name=secret], #code input')) i.value = ''")
+
+            def edit(y):
+                clear()
+                v.click(y)
+                v.until(lambda: v.content("return !!document.querySelector('#edit.confirmed')"))
+
+            for attempt, (name, compose) in enumerate([
+                ("finished", lambda text: v.content(COMPOSE, text, True)),
+                ("unfinished", lambda text: v.content(COMPOSE, text, False)),
+                ("like Chrome", lambda text: v.content(COMPOSE_LIKE_CHROME, text)),
+            ], 1):
+                with self.subTest(name):
+                    edit(SECRET)
+                    v.press("a", "b")
+                    compose("zażółć")
+                    self.assertTrue(v.settle(attempt * 10))
+                    self.assertEqual(self.value("secret"), "abzażółć")
+                    edit(SECRET)
+                    v.press("a")
+                    compose("ób")
+                    if name != "unfinished":
+                        v.press("c")
+                    v.until(lambda: self.value("secret").startswith("a"))
+                    self.assertTrue(v.settle(attempt * 10 + 1))
+                    self.assertEqual(self.value("secret"), "aób" + ("" if name == "unfinished" else "c"))
+                    clear()
+                    # The whole code as one word, before the box is even there.
+                    gate = v.rules["point"] = threading.Event()
+                    v.click(CODE)
+                    v.until(lambda: v.content("return !!document.getElementById('edit')"))
+                    compose("3781")
+                    v.ask(attempt * 10 + 2)
+                    gate.set()
+                    self.assertTrue(v.answer(attempt * 10 + 2))
+                    self.assertEqual(self.page(CODES), "3781")
+                    del v.rules["point"]
+            # A phone names no keys. The next digits come while Firefox looks for the box.
+            edit(CODE)
+            gate = v.rules["insert"] = threading.Event()
+            v.press("3")
+            v.content("document.execCommand('insertText', false, '7')")
+            v.content(COMPOSE_LIKE_CHROME, "81")
+            gate.set()
+            self.assertTrue(v.settle(90))
+            self.assertEqual(self.page(CODES), "3781")
+            # The click is confirmed in the middle of a word. Replacing it there would break it up.
+            clear()
+            gate = v.rules["point"] = threading.Event()
+            v.click(SECRET)
+            v.until(lambda: v.content("return !!document.getElementById('edit')"))
+            v.content(COMPOSE, "Zo", False)
+            gate.set()
+            v.until(lambda: self.page("return document.activeElement.name") == "secret")
+            time.sleep(0.4)
+            self.assertEqual(v.content("return document.getElementById('edit').value"), "Zo")
+            v.content(COMPOSE, "Zoë", True)
+            v.press("!")
+            self.assertTrue(v.settle(89))
+            self.assertEqual(self.value("secret"), "Zoë!")
+            del v.rules["point"]
+            # A keyboard finishes the word only after it was sent.
+            edit(SECRET)
+            v.content(UNFINISHED, "Zoë")
+            self.assertTrue(v.settle(93))
+            v.content("""const el = document.getElementById('edit')
+                el.value += 'Zoë'
+                el.dispatchEvent(new window.CompositionEvent('compositionend', { data: 'Zoë' }))""")
+            self.assertTrue(v.settle(94))
+            self.assertEqual(self.value("secret"), "Zoë")
+            # Leaving the field in the middle of a word keeps the word.
+            edit(SECRET)
+            v.content(UNFINISHED, "Zoë")
+            v.click(PLAIN)
+            self.assertTrue(v.settle(91))
+            self.assertEqual(self.value("secret"), "Zoë")
+            # There is no room for this one, and nobody looks any more.
+            self.page("document.querySelector('[name=secret]').maxLength = 4")
+            edit(SECRET)
+            v.content(COMPOSE_LIKE_CHROME, "abcdef")
+            self.assertFalse(v.settle(92))
+
+    def test_split_code(self):
+        """The rest of a code and its Enter must arrive although the frame lost the focus early, or be reported."""
+        with self.viewer() as v:
+            def type_code():
+                v.click(BUTTON)
+                v.until(lambda: self.page("return document.activeElement.localName") == "button")
+                self.page("for (const i of document.querySelectorAll('#code input')) i.value = ''")
+                v.click(CODE)
+                v.until(lambda: v.content("return document.querySelector('#edit.confirmed')?.maxLength === 1"))
+                gate = v.rules["insert"] = threading.Event()
+                v.press(*"3781", "\ue007")
+                return gate
+
+            entered = "return window.wrappedJSObject.entered"
+            gate = type_code()
+            v.outside("document.querySelector('iframe').inert = true")
+            v.until(lambda: v.content("return document.activeElement === document.body"))
+            gate.set()
+            v.until(lambda: self.page(CODES) == "3781")
+            self.assertTrue(v.settle(1))
+            self.assertEqual(self.page(entered), 1)
+            # The last box lets go by itself, so nothing is left that takes Enter.
+            self.page("const boxes = [...document.querySelectorAll('#code input')]; boxes[3].oninput = null"
+                      "; boxes[3].addEventListener('input', () => boxes[3].blur())")
+            type_code().set()
+            self.assertFalse(v.settle(2))
+            self.assertEqual((self.page(CODES), self.page(entered)), ("3781", 1))
+            self.assertTrue(v.settle(3))
+            # The person has moved on to the address bar here. The rest stays behind.
+            gate = type_code()
+            v.content("document.getElementById('url').focus()")
+            gate.set()
+            v.until(lambda: self.page(CODES) == "3")
+            time.sleep(0.3)
+            self.assertFalse(v.settle(4))
+            self.assertTrue(v.settle(5))
+            # The same if the page does not even move on by itself.
+            self.page("document.querySelector('#code input').oninput = null")
+            gate = type_code()
+            v.content("document.getElementById('url').focus()")
+            gate.set()
+            v.until(lambda: self.page(CODES) == "3")
+            time.sleep(0.3)
+            self.assertFalse(v.settle(6))
+            self.assertTrue(v.settle(7))
+
+    def test_go_on_typing(self):
+        """After a failed answer the person must go on in the same field at the same place, unless it is gone or they touch something else."""
+        with self.viewer() as v:
+            focused = "return document.activeElement.id"
+            attempts = iter(range(1, 100))
+
+            def fail(op):
+                v.rules[op] = "busy"
+                v.press("d")
+                # What hands the page back takes the focus, as a button does.
+                v.outside("document.querySelector('button').focus()")
+                self.assertFalse(v.settle(next(attempts)))
+                del v.rules[op]
+                v.sent.clear()
+                time.sleep(0.3)
+                self.assertNotEqual(v.content(focused), "edit")
+
+            def refocus():
+                v.outside("document.querySelector('iframe').focus()")
+
+            def ops():
+                return {q["op"] for q in v.sent} - {"sync", "strip", "hover", "leave"}
+
+            text = "return document.querySelector('#rich').textContent"
+            for y, op, read in [
+                (PLAIN, "edit", lambda: self.value("plain")),
+                (SECRET, "insert", lambda: self.value("secret")),
+                (RICH, "insert", lambda: self.page(text)),
+            ]:
+                with self.subTest(op, y=y):
+                    v.click(y)
+                    v.until(lambda: v.content("return !!document.querySelector('#edit.confirmed')")
+                            or y == RICH and v.content("return !!document.getElementById('edit')"))
+                    v.press("a", "b", "c", "\ue012", "X")
+                    v.until(lambda: read() == "abXc")
+                    fail(op)
+                    refocus()
+                    v.until(lambda: v.content(focused) == "edit")
+                    self.assertEqual(ops(), set())
+                    if y == SECRET:
+                        self.assertEqual(v.content("return document.getElementById('edit').value"), "••••")
+                    v.press("e")
+                    self.assertTrue(v.settle(next(attempts)))
+                    self.assertEqual(read(), "abXec")
+                    # A good answer brings nothing back by itself.
+                    refocus()
+                    time.sleep(0.4)
+                    self.assertEqual(v.content(focused), "")
+                    self.assertEqual(ops(), {op})
+
+            def typing():
+                v.click(BUTTON)
+                v.click(PLAIN)
+                v.until(lambda: v.content("return !!document.querySelector('#edit.confirmed')"))
+
+            # Only once per answer.
+            typing()
+            fail("edit")
+            refocus()
+            v.until(lambda: v.content(focused) == "edit")
+            v.outside("const f = document.querySelector('iframe'); f.inert = true")
+            v.until(lambda: v.content(focused) == "")
+            v.outside("const f = document.querySelector('iframe'); f.inert = false")
+            refocus()
+            time.sleep(0.4)
+            self.assertEqual(v.content(focused), "")
+            # The frame stays inert for a while. Nothing may be used up meanwhile.
+            typing()
+            v.rules["edit"] = "busy"
+            v.press("d")
+            v.outside("window.wrappedJSObject.keep = true")
+            self.assertFalse(v.settle(next(attempts)))
+            del v.rules["edit"]
+            time.sleep(0.4)
+            self.assertNotEqual(v.content(focused), "edit")
+            v.outside("window.wrappedJSObject.keep = false; document.querySelector('iframe').inert = false")
+            refocus()
+            v.until(lambda: v.content(focused) == "edit")
+            # The person taps something else first.
+            typing()
+            fail("edit")
+            v.click(BUTTON)
+            time.sleep(0.4)
+            self.assertNotEqual(v.content(focused), "edit")
+            # The application never took the focus away, because the answer came at once.
+            typing()
+            v.rules["edit"] = "busy"
+            v.press("d")
+            self.assertFalse(v.settle(next(attempts)))
+            del v.rules["edit"]
+            v.until(lambda: v.content(focused) == "edit")
+            # The page has moved the focus, or removed the field.
+            for change in ("document.querySelector('[name=secret]').focus()", "document.querySelector('[name=plain]').remove()"):
+                with self.subTest(change):
+                    typing()
+                    fail("edit")
+                    self.page(change)
+                    refocus()
+                    time.sleep(0.5)
+                    self.assertNotEqual(v.content(focused), "edit")
+                    self.assertEqual(ops(), set())
+
+    def test_changed_paste(self):
+        """An edit that waited behind a paste must be reported if the page's own version of the text replaced it."""
+        with self.viewer() as v:
+            self.page("""document.querySelector('[name=plain]').addEventListener('paste', e => {
+                e.preventDefault()
+                e.target.value = 'TRANSFORMED'
+            })""")
+            v.click(PLAIN)
+            v.until(lambda: v.content("return !!document.querySelector('#edit.confirmed')"))
+            gate = v.rules["paste"] = threading.Event()
+            v.content("""window.eval(`{
+                const el = document.getElementById('edit'), paste = new Event('paste', { cancelable: true })
+                paste.clipboardData = { getData: () => 'given' }
+                el.dispatchEvent(paste)
+                el.value = 'something else'
+                el.dispatchEvent(new InputEvent('input'))
+            }`)""")
+            gate.set()
+            self.assertFalse(v.settle(1))
+            self.assertEqual(self.value("plain"), "TRANSFORMED")
+            self.assertTrue(v.settle(2))
+
+    def test_leaving_page(self):
+        """Leaving through the page's question must not wait for the next page, like any navigation."""
+        with self.viewer() as v:
+            slow = threading.Event()
+            self.addCleanup(slow.set)
+            Site.pages["/next"] = STYLE + "<title>Next</title><p>Next</p>"
+            self.enterContext(patch.object(Site, "slow", {"/next": slow}))
+            v.click(PLAIN)
+            v.until(lambda: v.content("return !!document.querySelector('#edit.confirmed')"))
+            v.press("a")
+            self.assertTrue(v.settle(1))
+            self.page("""window.addEventListener('beforeunload', e => e.preventDefault())
+                setTimeout(() => (location.href = '/next'), 0)""")
+            v.until(lambda: v.content("return !document.getElementById('question').hidden"))
+            v.content("document.getElementById('accept').click()")
+            v.until(lambda: any(q["op"] == "dialog" for q in v.sent))
+            began = time.monotonic()
+            self.assertTrue(v.settle(2))
+            self.assertLess(time.monotonic() - began, 1)
+            slow.set()
+            v.until(lambda: self.page("return document.title") == "Next")
+
+    def test_done_without_picture(self):
+        """Input that Browser carried out is not lost if only the picture afterwards failed."""
+        with self.viewer() as v:
+            v.click(BUTTON)
+            for attempt, outcome in enumerate(("done", "unknown", None), 1):
+                v.rules["key"] = {"refused": "moved", **({"outcome": outcome} if outcome else {})}
+                v.content("""document.getElementById('view')
+                    .dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Tab', bubbles: true }))""")
+                self.assertEqual(v.settle(attempt), outcome == "done", outcome)
+                self.assertEqual(len([q for q in v.sent if q["op"] == "key"]), attempt)
 
     def test_nothing_to_wait_for(self):
         """An empty queue is settled at once, also while the view waits for the page to change or a question stays open."""
@@ -319,6 +641,18 @@ class Settle(unittest.TestCase):
             self.assertTrue(v.settle(4))
             gate.set()
             self.assertTrue(v.settle(5))
+            # The field stays open meanwhile. The person goes on once Firefox answers again.
+            v.click(PLAIN)
+            v.until(lambda: v.content("return document.activeElement.id") == "edit")
+            gate = v.rules["edit"] = threading.Event()
+            v.press("c")
+            self.assertFalse(v.settle(6))
+            gate.set()
+            v.outside("document.querySelector('iframe').focus()")
+            v.until(lambda: v.content("return document.activeElement.id") == "edit")
+            v.press("d")
+            self.assertTrue(v.settle(7))
+            self.assertEqual(self.value("plain"), "abcd")
 
     def test_lost_connection(self):
         """Input lost with the connection must be reported, also what was still queued behind it, and nothing else."""
@@ -370,6 +704,12 @@ class Settle(unittest.TestCase):
             self.assertAlmostEqual(int(self.value("slider")), 100, delta=6)
             self.assertEqual([q["step"] for q in v.sent if q["op"] == "grab" and q["step"] != "move"], ["start", "end"] * 2)
             v.pointer("pointerUp")
+            # Tab takes the pointer away in the middle of a drag that only selects text.
+            v.pointer((42, PLAIN), "pointerDown", (90, PLAIN))
+            v.content("""document.getElementById('view')
+                .dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Tab', bubbles: true }))""")
+            self.assertTrue(v.settle(5))
+            v.pointer("pointerUp")
             # Its end is lost.
             v.pointer((190, SLIDER), "pointerDown", (150, SLIDER), (120, SLIDER))
             v.until(lambda: int(self.value("slider")) < 100)
@@ -413,6 +753,16 @@ class Settle(unittest.TestCase):
             v.content("document.getElementById('choose').click()")
             self.assertTrue(v.settle(4))
             self.assertEqual(self.page(names), "two.txt")
+            # The page asks for another file meanwhile. The first one never arrives.
+            self.page("document.body.insertAdjacentHTML('beforeend', '<input type=file id=other style=\"left:400px;top:400px\">')")
+            gate = v.rules["upload"] = threading.Event()
+            choose("three.txt")
+            v.click(410, 440)
+            v.until(lambda: v.content("return !document.getElementById('choose').hidden"))
+            gate.set()
+            self.assertFalse(v.settle(5))
+            self.assertEqual(self.page(names), "two.txt")
+            self.assertTrue(v.settle(6))
 
     def test_not_asked_for(self):
         """Without the option the viewer neither announces nor answers anything."""
