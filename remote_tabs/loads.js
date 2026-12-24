@@ -7,7 +7,8 @@ const loads = new Map()
 let serial = 0
 
 // Logins that the service typed, by tab: the document, the origin it may send
-// the login to, and what became of it.
+// the login to, and what became of it. "sent" can be the word of the page. "out"
+// is what Firefox itself saw.
 const fills = new Map()
 const current = browser => browser?.browsingContext?.currentWindowGlobal
 function ready(browser) {
@@ -24,21 +25,29 @@ Services.ppmm.addMessageListener("RemoteTabs:Filled", ({ data, target }) => {
   }
 })
 // Every form passes here after all scripts of its page, also one that a script
-// sends, and before anything leaves this computer.
+// sends, and before anything leaves this computer. A redirect passes again.
 Services.obs.addObserver(channel => {
   if (!fills.size || !(channel instanceof Ci.nsIHttpChannel)) return
-  const { isFormSubmission, redirectChain, triggeringPrincipal, targetBrowsingContext } = channel.loadInfo
-  if (!isFormSubmission || redirectChain.length) return
-  const shown = targetBrowsingContext?.top.embedderElement
-  const browser = fills.has(shown) ? shown : w.gBrowser.getTabForBrowser(shown)?.openerTab?.linkedBrowser
-  const fill = fills.get(browser)
-  if (!fill || current(browser)?.innerWindowId !== fill.rev || triggeringPrincipal.originNoSuffix !== fill.origin) return
-  // The address of a page is shown to others and kept.
-  if (channel.requestMethod !== "POST") fill.refused = "address"
-  else if (new URL(channel.URI.spec).origin !== fill.target) fill.refused = "changed"
-  else return fill.sent = true
-  channel.cancel(Cr.NS_BINDING_ABORTED)
-  ready(browser)
+  const { isFormSubmission, redirectChain, triggeringWindowId, innerWindowID } = channel.loadInfo
+  const post = channel.requestMethod === "POST"
+  for (const [browser, fill] of fills) {
+    // Many pages send the login from a script.
+    if (!isFormSubmission && post && innerWindowID === fill.rev && fill.pressed) fill.out = true
+    if (!isFormSubmission || triggeringWindowId !== fill.rev) continue
+    const again = redirectChain.length > 0
+    const refused = again ? (post && !channel.URI.schemeIs("https") ? "unfinished" : null)
+      // The address of a page is shown to others and kept.
+      : !post ? "address" : new URL(channel.URI.spec).origin !== fill.target ? "changed" : null
+    if (!refused) {
+      if (!again) Object.assign(fill, { sent: true, out: true, refused: null })
+      return
+    }
+    channel.cancel(Cr.NS_BINDING_ABORTED)
+    // Before the login goes out, or after it, another form says nothing about it.
+    if (!again && (fill.out || !(fill.pressed || fill.sent))) return
+    fill.refused = refused
+    return ready(browser)
+  }
 }, "http-on-modify-request")
 const errorPage = uri => /^about:(certerror|[^?]*error\?)/.test(uri)
 
@@ -92,12 +101,12 @@ w.remoteTabLoads = {
 }
 
 w.remoteTabFills = {
-  begin(browser, rev, origin, target) {
-    fills.set(browser, { rev, origin, target, pressed: false, sent: false, refused: null })
+  begin(browser, rev, target) {
+    fills.set(browser, { rev, target, pressed: false, sent: false, out: false, refused: null })
   },
   state(browser) {
-    const { pressed, sent, refused } = fills.get(browser) ?? {}
-    return { went: !!(pressed || sent), sent: !!sent, refused: refused ?? null }
+    const { pressed, sent, out, refused } = fills.get(browser) ?? {}
+    return { went: !!(pressed || sent), sent: !!sent, out: !!out, refused: refused ?? null }
   },
   end: browser => fills.delete(browser),
 }

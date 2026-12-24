@@ -74,7 +74,7 @@ KINDS = ("code", "password", "card")
 LOGIN = {"username", "password", "otp"}
 FILL_SECONDS = 15
 # After these refusals of a fill nothing of the login has left Firefox.
-NOT_SENT = ("address", "changed", "unsent", "disabled")
+NOT_SENT = ("address", "changed", "disabled")
 # The longest name of a request that a page can be handed back for.
 REQUEST_NAME = 128
 # These replies bring a new frame, so a view waiting for one can stop.
@@ -2137,7 +2137,10 @@ class Service(Home):
             raise
         self.browser.chrome("w.remoteTabFills.end(tab)")
         reason = reason or state.get("refused")
-        tab.acted = so_far["went"] and reason not in NOT_SENT
+        tab.acted = so_far["out"] or so_far["went"] and reason not in NOT_SENT
+        if reason == "unsent":
+            # Firefox saw no form, but a script can send the values by itself.
+            return {"refused": reason, "outcome": "unknown"}, b""
         if reason:
             return {"refused": reason}, b""
         form = self.sign_in(page, state["form"])
@@ -2153,8 +2156,7 @@ class Service(Home):
         if not form or (form["origin"], form["target"]) != (q["origin"], q["target"]):
             return {"refused": "changed"}
         page.filled = True
-        place = [look["rev"], q["origin"], q["target"]]
-        self.browser.chrome("w.remoteTabFills.begin(tab, ...arguments)", *place)
+        self.browser.chrome("w.remoteTabFills.begin(tab, ...arguments)", look["rev"], q["target"])
         values = q.pop("values")
         q["kinds"] = [kind for kind in form["fields"] if kind in values]
         return self.filling(page, "type", rev=look["rev"], origin=q["origin"], target=q["target"], values=values)

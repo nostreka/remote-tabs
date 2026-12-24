@@ -29,6 +29,8 @@ SEND = """const send = () => fetch('/api', { method: 'POST', body: new URLSearch
   const one = selector => document.querySelector(selector)
   const listen = (el, name, act) => el.addEventListener(name, e => { e.preventDefault(); act(e) })"""
 SCRIPT = f"<script>{SEND}\n"
+PING = """<iframe name=quiet hidden></iframe><form id=ping action=/pinged target=quiet><input name=session value=1 type=hidden></form>
+  <script>const ping = () => document.querySelector('#ping').submit()\n"""
 
 PAGES = {
     "/plain": FORM,
@@ -83,6 +85,26 @@ PAGES = {
     "/never-answers": FORM.replace("/check", "/hold"),
     "/new-tab": FORM.replace("<form", "<form target=_blank"),
     "/new-tab-address": f"<form target=_blank action=/home>{USER}{SECRET}<button>Sign in</button></form>",
+    "/frame-address": f"<form target=inner action=/home>{USER}{SECRET}<button>Sign in</button></form><iframe name=inner></iframe>",
+    # A window of the page searches while the login is on its way.
+    "/helper": f"""{FORM}{SCRIPT}listen(one('form'), 'submit', () => {{
+      window.open('/search')
+      send().then(() => setTimeout(() => {{ document.body.innerHTML = '<h1>Welcome</h1>' }}, 1500)) }})</script>""",
+    "/search": "<form action=/found><input name=q value=shoes></form><script>document.querySelector('form').submit()</script>",
+    # A hidden frame keeps the session alive, after a form or a script sent the login.
+    "/ping": f"""{FORM.replace("/check", "/slowly")}{PING}
+      document.querySelector('form').onsubmit = () => setTimeout(ping, 100)</script>""",
+    "/ping-app": f"""{FORM}{PING}{SEND}
+      listen(one('form'), 'submit', () => {{
+        send().then(() => setTimeout(() => {{ document.body.innerHTML = '<h1>Welcome</h1>' }}, 500))
+        setTimeout(ping, 100) }})</script>""",
+    # Tells another site about the device while the password is typed.
+    "/device": f"""{FORM}<iframe name=quiet hidden></iframe><form id=d method=post action="https://www.two.test/" target=quiet></form>
+      <script>document.querySelector('[name=pw]').oninput = () => document.querySelector('#d').submit()</script>""",
+    "/to-http": FORM.replace("/check", "/repeat-http"),
+    "/to-https": FORM.replace("/check", "/repeat-https"),
+    # Sends the login without any form.
+    "/returns-false": f"""{FORM}{SCRIPT}one('button').onclick = () => {{ send(); return false }}</script>""",
     # The person's own data on the page after the sign-in.
     "/profile": f"""{FORM}{SCRIPT}listen(one('form'), 'submit', () => send().then(() => {{
       document.body.innerHTML = '<h1>Welcome</h1><input name=email value={NAME}>'
@@ -180,6 +202,14 @@ class Site(test_home.Site):
         if self.path == "/api":
             time.sleep(0.2)
             return self.page("")
+        if self.path == "/slowly":
+            time.sleep(0.7)
+        if self.path.startswith("/repeat-"):
+            # The browser has to send the same again.
+            self.send_response(308)
+            self.send_header("Location", self.server.repeat[self.path] + "check")
+            self.send_header("Content-Length", "0")
+            return self.end_headers()
         away = {"/away": self.server.away, "/entered": "/entering", "/second-try": "/again"}.get(self.path, "/home")
         self.send_response(303)
         self.send_header("Location", away)
@@ -213,6 +243,8 @@ class Fill(unittest.TestCase):
         threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
         self.addCleanup(server.shutdown)
         self.url = f"https://app.one.test:{server.server_port}/"
+        insecure = self.http.replace("127.0.0.1", "app.one.test")
+        server.repeat = {"/repeat-http": insecure, "/repeat-https": self.site("www.two.test")}
         server.release = threading.Event()
         self.addCleanup(server.release.set)
         server.away = self.site("www.two.test") + "home"
@@ -333,9 +365,10 @@ class Fill(unittest.TestCase):
         self.enterContext(patch.object(service, "FILL_SECONDS", 5))
         with self.session():
             for path, reason, outcome in (
-                ("/required", "unsent", "refused"),
-                ("/two-buttons", "unsent", "refused"),
-                ("/leaves", "unsent", "refused"),
+                ("/required", "unsent", "unknown"),
+                ("/two-buttons", "unsent", "unknown"),
+                ("/returns-false", "unsent", "unknown"),
+                ("/leaves", "unsent", "unknown"),
                 ("/dies", "unfinished", "done"),
                 ("/stuck", "unfinished", "done"),
                 ("/never-answers", "unfinished", "done"),
@@ -355,6 +388,32 @@ class Fill(unittest.TestCase):
             self.assertEqual(seen["title"], "Home")
             self.clean([seen, self.home.catalog()])
             self.assertNotIn(NAME, (self.state / "tabs").read_text())
+
+    def test_other_forms(self):
+        """Only forms of the page itself may be stopped, and once the login is out none of them may decide how it ended."""
+        with self.session():
+            with self.subTest("/helper"):
+                before = set(self.home.records)
+                self.assertNotIn("signIn", reply := self.fill(self.open("/helper")))
+                self.assertTrue(reply.get("filled"), reply)
+                (new,) = set(self.home.records) - before - {self.tab}
+                self.assertTrue(self.command(self.agent, new, op="inspect")["url"].endswith("/found?q=shoes"))
+            for path in ("/ping", "/ping-app", "/device"):
+                with self.subTest(path):
+                    self.enterContext(patch.object(Site, "accept_languages", {}))
+                    self.assertNotIn("signIn", reply := self.fill(self.open(path)))
+                    self.assertTrue(reply.get("filled"), reply)
+                    self.assertFalse([p for p in Site.accept_languages if p.startswith("/pinged")])
+
+    def test_repeated_by_a_redirect(self):
+        """A server may pass the login on to another HTTPS site, but nothing may repeat it over plain HTTP."""
+        with self.session():
+            reply = self.fill(self.open("/to-http"))
+            self.assertEqual((reply.get("refused"), reply["outcome"]), ("unfinished", "done"))
+            self.assertEqual([path for path, _ in Site.got], ["/repeat-http"])
+            Site.got.clear()
+            self.assertTrue(self.fill(self.open("/to-https"))["filled"])
+            self.assertEqual([path for path, _ in Site.got], ["/repeat-https", "/check"])
 
     def test_what_follows_a_password(self):
         """A form for a code must come at once, a wrong password only when its form has stayed, and the person's own data must survive."""
@@ -454,7 +513,7 @@ class Fill(unittest.TestCase):
             for path, reason in (("/address", "address"), ("/swaps", "changed"), ("/typed-swap", "changed"),
                                  ("/interrupts", "dialog"), ("/script-address", "address"),
                                  ("/script-swap", "changed"), ("/script-typing", "address"),
-                                 ("/new-tab-address", "address"), ("/hidden-copy", "address")):
+                                 ("/new-tab-address", "address"), ("/frame-address", "address"), ("/hidden-copy", "address")):
                 with self.subTest(path):
                     reply = self.fill(self.open(path))
                     self.assertEqual((reply["refused"], reply["outcome"]), (reason, "refused"))
