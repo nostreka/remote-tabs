@@ -67,6 +67,11 @@ PAGE = STYLE + """<title>Form</title><style>body > * { position: absolute; left:
 # The first key comes right behind the click, before any reply can.
 TYPE_AT_ONCE = """document.getElementById('view')
     .addEventListener('pointerup', () => document.execCommand('insertText', false, 'x'), { once: true })"""
+# A tap, with the events of a finger in their order.
+TAP = """const view = document.getElementById('view'), r = document.getElementById('stage').getBoundingClientRect()
+    const at = { clientX: r.x + r.width * arguments[0] / 1280, clientY: r.y + r.width * arguments[1] / 1280, bubbles: true }
+    for (const type of ['pointerdown', 'pointerup', 'pointerleave', 'click'])
+      view.dispatchEvent(new window.PointerEvent(type, { ...at, isPrimary: true, pointerType: 'touch' }))"""
 # A word composed by the system, in the order of this Firefox. With done it is finished.
 COMPOSE = """const [text, done] = arguments
     const tip = (this.tip ??= Cc['@mozilla.org/text-input-processor;1'].createInstance(Ci.nsITextInputProcessor))
@@ -798,24 +803,71 @@ class Settle(unittest.TestCase):
             try:
                 v.pointer((LEFT, PLAIN))
                 v.until(lambda: any(q["op"] == "hover" for q in v.sent))
-                tap = """const view = document.getElementById('view'), r = document.getElementById('stage').getBoundingClientRect()
-                    const at = { clientX: r.x + r.width * arguments[0] / 1280, clientY: r.y + r.width * arguments[1] / 1280, bubbles: true }
-                    for (const type of ['pointerdown', 'pointerup', 'pointerleave', 'click'])
-                      view.dispatchEvent(new window.PointerEvent(type, { ...at, isPrimary: true, pointerType: 'touch' }))"""
-                v.content(tap, LEFT, BUTTON)
+                v.content(TAP, LEFT, BUTTON)
                 v.until(lambda: self.page("return window.wrappedJSObject.clicks") == 1, 5)
                 pointing = lambda: [q["op"] for q in v.sent if q["op"] in ("hover", "leave", "point")]
                 self.assertEqual(pointing(), ["hover", "leave", "point"])
                 # On a slow connection a pointer that goes in and out must not pile up requests.
-                v.content("""for (let n = 0; n < 10; n++)
-                    document.getElementById('view').dispatchEvent(new window.PointerEvent('pointerleave'))""")
+                leave = """for (let n = 0; n < 10; n++)
+                    document.getElementById('view').dispatchEvent(new window.PointerEvent('pointerleave'))"""
+                # The view sends none before it has the answer to the click.
+                v.until(lambda: v.content(leave) or pointing().count("leave") > 1)
+                v.content(leave)
                 time.sleep(0.3)
                 self.assertEqual(pointing().count("leave"), 2)
                 # The question about a point that the view does not list is part of the click.
-                v.content(tap, 900, BUTTON)
+                v.content(TAP, 900, BUTTON)
                 v.until(lambda: pointing()[3:] == ["leave", "hover"], 5)
             finally:
                 gate.set()
+
+    def test_click_after_a_waiting_scroll(self):
+        """A click must not overtake a scroll that waits behind pictures, or a button in a frame refuses it."""
+        inside = self.site("app.one.test") + "inside"
+        Site.pages["/inside"] = """<!doctype html><body style="margin:0"><button style="width:200px;height:60px"
+            onclick="parent.postMessage('clicked', '*')">Press</button>"""
+        Site.pages["/page"] = STYLE + f"""<title>Long</title><body style="height:20000px">
+            <iframe src="{inside}" style="position:absolute;left:40px;top:300px;border:0;width:300px;height:100px"></iframe>
+            <script>clicks = 0; onmessage = e => (clicks += e.data === 'clicked')</script>"""
+        with self.viewer() as v:
+            time.sleep(1)  # Everything near the top has arrived.
+            gate = v.rules["strip"] = threading.Event()
+            began = len(v.sent)
+            order = lambda: [q["op"] for q in v.sent[began:] if q["op"] in ("strip", "point") or q.get("scroll")]
+            try:
+                # Down until two pictures are on their way, then back. For the viewer 16 ms pass
+                # from one scroll to the next, so that it sees no rest on a slow machine either.
+                v.content("""const script = document.createElement('script')
+                    script.textContent = `{
+                      const view = document.getElementById('view'), real = performance.now.bind(performance)
+                      let n = 0, time = real()
+                      performance.now = () => time
+                      const step = () => {
+                        time += 16
+                        view.scrollTop = ++n > 25 ? 100 : view.scrollTop + view.clientHeight / 14
+                      }
+                      view.addEventListener('scroll', function next() {
+                        if (n <= 25) return setTimeout(step, 16)
+                        view.removeEventListener('scroll', next)
+                        const rest = time - real()
+                        performance.now = () => real() + rest
+                        setTimeout(() => {
+                          (function () { ${arguments[0]} })(140, 230)
+                          view.dataset.tapped = true
+                        }, 400)
+                      })
+                      step()
+                    }`
+                    document.head.append(script)""", TAP)
+                v.until(lambda: v.content("return document.getElementById('view').dataset.tapped"))
+                time.sleep(0.2)
+                self.assertEqual(order()[:2], ["strip", "strip"])
+            finally:
+                gate.set()
+            v.until(lambda: {"sync", "point"} <= {*order()})
+            self.assertGreaterEqual(next(q["id"] for q in v.sent if q["op"] == "point"), gecko.FRAME_BASE)
+            self.assertLess(order().index("sync"), order().index("point"), order())
+            v.until(lambda: self.page("return window.wrappedJSObject.clicks") == 1)
 
     def test_nothing_to_wait_for(self):
         """An empty queue is settled at once, also while the view waits for the page to change or a question stays open."""
