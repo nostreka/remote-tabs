@@ -481,6 +481,7 @@ class HomeTest(unittest.TestCase):
                 return receive(send(op, **params))
 
             self.send, self.receive, self.fetch = send, receive, fetch
+            self.arrived = replies.__contains__
             reader = threading.Thread(target=read, daemon=True)
             reader.start()
             stack.callback(reader.join, 5)

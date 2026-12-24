@@ -45,14 +45,14 @@ function exposed(el) {
   return el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
 }
 
-function cardNumberInputs(root = document, depth = 0, out = []) {
+// All matching elements, also inside shadow roots.
+function everywhere(selector, root = document, depth = 0, out = []) {
   if (depth > 16) return out
-  for (const el of root.querySelectorAll(':is(input,textarea,select)[autocomplete*="cc-number" i]'))
-    out.push(el)
+  for (const el of root.querySelectorAll(selector)) out.push(el)
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT)
   for (let el; (el = walker.nextNode());) {
     const sr = shadowRoot(el)
-    if (sr) cardNumberInputs(sr, depth + 1, out)
+    if (sr) everywhere(selector, sr, depth + 1, out)
   }
   return out
 }
@@ -61,7 +61,7 @@ function cardNumberInputs(root = document, depth = 0, out = []) {
 // focus values back to the page and must receive them verbatim.
 function maskCardNumbers(text) {
   if (privateInput || !/\d(?:[\s-]*\d){11}/.test(text)) return text
-  cardFields ??= cardNumberInputs()
+  cardFields ??= everywhere(':is(input,textarea,select)[autocomplete*="cc-number" i]')
   for (const el of cardFields) {
     const digits = el.value.replace(/[\s-]/g, '')
     if (digits.length > text.length || !/^\d{12,}$/.test(digits)) continue

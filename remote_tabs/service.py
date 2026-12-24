@@ -24,11 +24,11 @@ from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlsplit
 
-from .browser import LOAD_POLL, BrowserError, Layout
+from .browser import LOAD_POLL, BrowserError, Layout, Load
 from .gecko import Gecko
 from .home import IDLE_SECONDS, PERSONAL, SCOPES, Client, Home, Page, container, locale, open_tab
 from .home import select as select_tab
-from .protocol import MAX_TRAIL, address, command, packet
+from .protocol import MAX_TRAIL, NAVIGATION, address, command, packet
 from .tab import Tab
 from .uploads import Uploads
 
@@ -70,6 +70,11 @@ STREAM_BURST = 3_000_000
 # ones an agent can ask for without seeing them.
 KEPT_FIELDS = 8
 KINDS = ("code", "password", "card")
+# What a login from the broker can hold, and how long a page may take with it.
+LOGIN = {"username", "password", "otp"}
+FILL_SECONDS = 15
+# After these refusals of a fill nothing of the login has left Firefox.
+NOT_SENT = ("address", "changed", "disabled")
 # The longest name of a request that a page can be handed back for.
 REQUEST_NAME = 128
 # These replies bring a new frame, so a view waiting for one can stop.
@@ -124,6 +129,12 @@ def binding(item):
 def reserved(record):
     """Whether the owner keeps this page. On a personal one only private control says so."""
     return record["controller"] == "owner" and (record["private"] or not record.get("personal"))
+
+
+def fillable(record):
+    """Whether the broker may sign in on this page for the agent."""
+    private = record["private"] or record.get("personal")
+    return record["controller"] == "executor" and record["partition"] == "shared" and not private
 
 
 def reads(q):
@@ -283,6 +294,8 @@ class SharedPage(Page):
         self.person = None
         # The address of a personal page that left Firefox until its next use.
         self.asleep = None
+        # A login that the broker gave may still stand in its fields.
+        self.filled = False
 
     def note_edits(self, meta):
         # The main document says whether it holds edits after every input. Edits
@@ -769,6 +782,7 @@ class Service(Home):
             keptFields=True,
             returns=True,
             personalTabs=True,
+            fill=True,
             admission="held" if self.draining else "open",
             catalog=self.catalog(),
         )
@@ -1116,6 +1130,35 @@ class Service(Home):
         self.guard.notify_all()
         return None, None
 
+    def op_fill(self, conn, rid, q):
+        # Type a login that the broker has for the page of an agent. It is not a
+        # command, so that nobody else can ask for it.
+        who = caller(q)
+        tab = name(q["tab"], 64)
+        values = q["values"]
+        if who["role"] != "executor" or type(values) is not dict or not values or values.keys() - LOGIN:
+            raise ValueError()
+        if any(ord(c) < 32 for text in values.values() for c in name(text, 4096)):
+            raise ValueError()
+        inner = dict(op="fill", origin=name(q["origin"]), target=name(q["target"]), values=dict(values))
+        entry, duplicate = self.enter(rid, q, "fill", tab)
+        if duplicate:
+            return duplicate, None
+        job = Job(conn, rid, "command", tab, who=who, q=inner, entry=entry, control=True)
+        job.generation = q.get("generation")
+        reason = self.deny(who, tab, True, job.generation)
+        if not reason and not fillable(self.records[tab]):
+            reason = "protected"
+        if not reason and self.keeping:
+            reason = "updating"
+        if not reason and len(self.jobs) >= MAX_QUEUE:
+            reason = "busy"
+        if reason:
+            self.settle(entry, "refused", reason)
+            return self.finish(job, {"refused": reason}), None
+        self.jobs.append(job)
+        return None, None
+
     def merge(self, conn, rid, who, tab, move):
         """Put a move in the place of one that still waits, so that they never queue up."""
         last = next((job for job in reversed(self.jobs) if job.tab == tab), None)
@@ -1359,6 +1402,7 @@ class Service(Home):
         "invite": op_invite,
         "reopen": op_reopen,
         "command": op_command,
+        "fill": op_fill,
         "control": op_control,
         "close": op_close,
         "settings": op_settings,
@@ -1809,6 +1853,12 @@ class Service(Home):
                 if self.stopping or self.failed or job.tab not in self.records:
                     return job
                 try:
+                    if job.q["op"] == "fill":
+                        with self.guard:
+                            lost = self.check(job)
+                        if lost:
+                            return job
+                        self.visit(job.page)  # A hidden page would take longer.
                     if job.view.tab.loaded():
                         return job
                 except BrowserError:
@@ -1832,9 +1882,10 @@ class Service(Home):
                     with self.guard:
                         del self.loading[job.tab]
                         self.active = job.tab
-                    job.conn.send(*self.execute(job))
+                    if reply := self.execute(job):
+                        job.conn.send(*reply)
                     idle_at = time.monotonic() + IDLE_SECONDS
-                    del job
+                    del job, reply
                 look_at = time.monotonic() + LOAD_POLL
             if self.news:
                 with self.lock, contextlib.suppress(BrowserError):
@@ -2002,6 +2053,114 @@ class Service(Home):
             del page.fields[next(iter(page.fields))]
         return {"kept": kept, "origin": place}
 
+    def sign_in(self, page, form):
+        """Add what Firefox itself knows about a sign-in form in the document of this page."""
+        return form and self.browser.chrome("return w.remoteTabSignIns.form(tab, arguments[0])", form)
+
+    def offer(self, job):
+        """The sign-in form on an agent's page that the broker may fill in."""
+        with self.guard:
+            record = self.records.get(job.tab)
+            if not record or not fillable(record):
+                return None
+        # The agent gets its page in any case.
+        with contextlib.suppress(BrowserError):
+            return self.sign_in(job.page, self.filling(job.page, "look")["form"])
+
+    @staticmethod
+    def filling(page, step, **params):
+        return page.tab.gecko.content(dict(params, op="fill", step=step, privateInput=True))
+
+    def empty(self, page, stopped=True, late=False, sent=False):
+        """Empty the fields that a login went into. A name can stay for the next form unless the fill stopped."""
+        state = {"form": None, "refused": "unfinished" if late else None}
+        # A document that leaves does this by itself. If the page answers with a
+        # question, its fields are empty by then, and the second call says so.
+        for _ in range(2):
+            try:
+                state = self.filling(page, "end", stopped=stopped, late=late, sent=sent)
+                break
+            except BrowserError as exc:
+                if exc.args[0] != "changed":
+                    raise
+                if not self.browser.dialog():
+                    break
+        page.filled = state.get("kept", bool(self.browser.dialog()))
+        return state
+
+    def fill(self, job, page):
+        """Type a login and wait for what the page shows next. None while the page is at work.
+
+        The values leave the job right before the typing, so it happens at most once.
+        """
+        q, tab = job.q, page.tab
+        if not page.handle:
+            return {"refused": "expired"}, b""
+        select_tab(self.browser, page.handle, page.id)
+        if not job.view:
+            tab.acted = False
+            tab.load = None
+            job.until = time.monotonic() + FILL_SECONDS
+            q["opened"] = job.page.news
+        typed = "values" not in q
+        so_far = self.browser.chrome("return w.remoteTabFills.state(tab)")
+        with self.guard:
+            reason = self.check(job)
+        reason = reason or so_far["refused"]
+        late = time.monotonic() >= job.until
+        if not reason and self.browser.dialog():
+            reason = "dialog"
+        elif not reason and tab.load and tab.load.failed:
+            reason = "unfinished"
+        elif not reason and late and typed:
+            # The answer is on its way, or in a tab that the page opened for it.
+            loading = self.browser.chrome("return tab.webProgress.isLoadingDocument")
+            reason = "unfinished" if so_far["went"] and (loading or job.page.news > q["opened"]) else None
+        elif not reason and late:
+            reason = "changed"
+        try:
+            if not reason and not late:
+                tab.load = self.browser.follow(job.until)
+                step = self.advance(job, page, so_far)
+                if "refused" not in step and "end" not in step:
+                    return None
+                reason = step.get("refused")
+            state = self.empty(page, bool(reason), late, so_far["sent"])
+        except BrowserError as exc:
+            if exc.args[0] == "changed":
+                # Another document or a question came in between. Look again soon.
+                tab.load = Load(0, job.until)
+                return None
+            with contextlib.suppress(BrowserError):
+                self.browser.chrome("w.remoteTabFills.end(tab)")
+                self.empty(page)
+            raise
+        self.browser.chrome("w.remoteTabFills.end(tab)")
+        reason = reason or state.get("refused")
+        tab.acted = so_far["out"] or so_far["went"] and reason not in NOT_SENT
+        if reason == "unsent":
+            # Firefox saw no form, but a script can send the values by itself.
+            return {"refused": reason, "outcome": "unknown"}, b""
+        if reason:
+            return {"refused": reason}, b""
+        form = self.sign_in(page, state["form"])
+        return {"filled": True, "draft": state.get("draft", False), **({"signIn": form} if form else {})}, b""
+
+    def advance(self, job, page, so_far):
+        """The next step of a fill in the document that is there now."""
+        q = job.q
+        step = self.filling(page, "next", typed="values" not in q, kinds=q.get("kinds", []), went=so_far["went"])
+        if "type" not in step:
+            return step
+        form = self.sign_in(page, look := self.filling(page, "look")["form"])
+        if not form or (form["origin"], form["target"]) != (q["origin"], q["target"]):
+            return {"refused": "changed"}
+        page.filled = True
+        self.browser.chrome("w.remoteTabFills.begin(tab, ...arguments)", look["rev"], q["target"])
+        values = q.pop("values")
+        q["kinds"] = [kind for kind in form["fields"] if kind in values]
+        return self.filling(page, "type", rev=look["rev"], origin=q["origin"], target=q["target"], values=values)
+
     def reveal(self, job, page):
         """Find a kept field again, scroll to it and show the page there."""
         base, kept = job.page, job.q["kept"]
@@ -2145,6 +2304,10 @@ class Service(Home):
             view, job.view = job.view, None
             if job.kind != "command":
                 return job  # An open, which creates its tab anyway.
+            if job.q["op"] == "fill":
+                self.settle(job.entry, "unknown")
+                job.conn.send(self.finish(job, {"refused": "changed"}))
+                return self.renewal(job.tab, q)
             # The page opens again whoever controls it by then. The caller
             # reads it afterwards like any other viewer or agent.
             if job.who["role"] == "owner":
@@ -2171,7 +2334,7 @@ class Service(Home):
                     raise BrowserError("stopping")
                 if job.kind == "renew" and not job.q:
                     job.q = self.vacate(job.tab, page)
-                if job.view:
+                if job.view and job.q["op"] != "fill":
                     self.shown(job.page)
                     meta, data = self.arrive(page)
                 elif job.kind == "close":
@@ -2196,7 +2359,12 @@ class Service(Home):
                         job.page.behind = time.monotonic() + BEHIND_SECONDS if middle else 0
                     if job.wait is not None:
                         seen = self.paints(page)
-                    if job.q["op"] == "upload" and page.handle:
+                    if job.page.filled and job.q["op"] not in ("fill", *NAVIGATION):
+                        select_tab(self.browser, page.handle, page.id, focus=False)
+                        self.empty(job.page)
+                    if job.q["op"] == "fill":
+                        reply = self.fill(job, page)
+                    elif job.q["op"] == "upload" and page.handle:
                         page.tab.acted = False
                         select_tab(self.browser, page.handle, page.id)
                         if self.browser.dialog():
@@ -2237,15 +2405,14 @@ class Service(Home):
                             self.loading[job.tab] = job
                         return None
                     meta, data = reply
-                    if (
-                        job.who["role"] == "executor"
-                        and job.q["op"] in ("inspect", "snapshot")
-                        and "refused" not in meta
-                        and not self.browser.webgl
-                    ):
-                        # An agent reads these like messages of the page's console.
-                        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                        meta.setdefault("errors", []).append({"level": "warn", "text": NO_WEBGL, "timestamp": now})
+                    read = job.q["op"] in ("inspect", "snapshot") and "refused" not in meta
+                    if job.who["role"] == "executor" and read:
+                        if not self.browser.webgl:
+                            # An agent reads these like messages of the page's console.
+                            now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                            meta.setdefault("errors", []).append({"level": "warn", "text": NO_WEBGL, "timestamp": now})
+                        if meta["url"].startswith("https:") and (form := self.offer(job)):
+                            meta["signIn"] = form
                     if job.q["op"] == "inspect" and job.q.get("includeDownloads") is True and page.handle:
                         meta["downloads"] = page.list_downloads(self.browser, job.dispatched_generation)
                     if not page.handle and meta.get("refused") == "expired":

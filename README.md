@@ -59,6 +59,8 @@ In the [Nostreka desktop browser](https://github.com/nostreka/nostreka/blob/main
 
 **Password managers.** Under private control, Firefox describes the [sign-in fields](remote_tabs/login.js) without their values. Nostreka builds a local form at the site’s address so an extension like 1Password can recognize the site and autofill it. When you submit, the values go to remote Firefox to complete the sign-in.
 
+**Without you.** An integration can also [fill in a login itself](docs/integration.md#browser-service) when an agent’s page asks for one. The login goes only to the exact site that was asked for, and neither the agent nor a viewer sees it.
+
 Private control hides the tab from agents and other viewers. Check the site address before signing in and review what’s visible before handing the tab back. Only submit passwords or codes to a host you trust.
 
 ## Run over SSH
@@ -73,7 +75,7 @@ SSH must work without prompting. Keep remote stdout reserved for the binary chan
 
 ## Tests and benchmarks
 
-The tests need Pillow with WebP support. For optional JPEG XL support, install `pkg-config` and `libjxl-dev` (libjxl 0.11+) before building. With `djxl` installed, the tests also decode a JPEG XL band independently.
+The tests need Pillow with WebP support and the `openssl` command. For optional JPEG XL support, install `pkg-config` and `libjxl-dev` (libjxl 0.11+) before building. With `djxl` installed, the tests also decode a JPEG XL band independently.
 
 ```sh
 make test

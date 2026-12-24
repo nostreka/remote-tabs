@@ -809,6 +809,7 @@ async function mouseDrag(q) {
 }
 
 async function interact(q) {
+  if (q.op === 'fill') return fill(q)
   if (q.rev !== revision()) return { refused: 'changed' }
   if (q.embedded && ['edit', 'paste', 'insert', 'key'].includes(q.op) && !focused())
     return { refused: 'focus' }
