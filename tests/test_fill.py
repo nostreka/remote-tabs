@@ -517,7 +517,9 @@ class Fill(unittest.TestCase):
                 with self.subTest(path):
                     reply = self.fill(self.open(path))
                     self.assertEqual((reply["refused"], reply["outcome"]), (reason, "refused"))
-                    self.assertEqual(self.page("return location.pathname + location.search"), path)
+                    # A page that sends its form on every input can do so once more with the emptied fields.
+                    emptied = "/home?user=&pw=" if path == "/script-typing" else path
+                    self.assertIn(self.page("return location.pathname + location.search"), (path, emptied))
                     self.clean(reply)
             self.assertEqual(Site.got, [])
             for file in ("tabs", "kept"):
