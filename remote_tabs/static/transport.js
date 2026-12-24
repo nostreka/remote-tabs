@@ -57,10 +57,12 @@ function channel() {
       if (interactive && event.data.describe) port.postMessage({ type: 'pickerReady' })
       picked = (token, item) => port.postMessage({ type: 'picked', token, item })
       if (interactive && event.data.reveal) port.postMessage({ type: 'revealReady' })
-      revealed = (kept, found) => port.postMessage({ type: 'revealed', kept, found })
+      // The application numbers its requests, so it can tell a late answer apart.
+      revealed = ({ kept, attempt }, found) =>
+        port.postMessage({ type: 'revealed', kept, found, ...(attempt === undefined ? {} : { attempt }) })
       port.onmessage = ({ data }) => {
         if (interactive && data?.type === 'reveal') {
-          updates.dispatchEvent(new CustomEvent('reveal', { detail: data.kept }))
+          updates.dispatchEvent(new CustomEvent('reveal', { detail: { kept: data.kept, attempt: data.attempt } }))
           return
         }
         if (interactive && data?.type === 'pick') {

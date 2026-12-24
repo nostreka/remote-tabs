@@ -52,7 +52,7 @@ PARENT = """<!doctype html><style>html,body{margin:0;height:100%}iframe{border:0
     frame.src = '/embedded.html'
     frame.onload = () => {
       const { port1, port2 } = new MessageChannel()
-      ask = kept => port1.postMessage({ type: 'reveal', kept })
+      ask = (kept, attempt) => port1.postMessage({ type: 'reveal', kept, ...(attempt && { attempt }) })
       port1.onmessage = async ({ data }) => {
         if (data.type) return said.push(data)
         const reply = await fetch('/call', { method: 'POST', body: JSON.stringify(data.command) })
@@ -125,6 +125,8 @@ class KeptFields(unittest.TestCase):
         self.agent = agent("host", "a")
         self.tab = call("open", url=self.url + path, **{"as": self.agent})["tab"]
         self.generation = 1
+        # A frame that is still arriving makes a search uncertain.
+        self.settle("document.readyState === 'complete'")
 
     def control(self, who="owner", **params):
         reply = self.call("control", tab=self.tab, controller=who, **{"as": self.owner}, **params)
@@ -213,12 +215,12 @@ class KeptFields(unittest.TestCase):
             def said():
                 return json.loads(outside("return JSON.stringify(window.wrappedJSObject.said)"))
 
-            def ask(field, answers=1, seconds=15):
+            def ask(field, attempt=None, seconds=15):
                 before = len(said())
                 if field:
-                    outside("window.wrappedJSObject.ask(arguments[0])", field)
+                    outside("window.wrappedJSObject.ask(...arguments)", field, attempt)
                 until = time.monotonic() + seconds
-                while len(said()) < before + answers:
+                while len(said()) == before:
                     self.assertLess(time.monotonic(), until, "No answer")
                     time.sleep(0.05)
                 return said()[before:]
@@ -761,26 +763,28 @@ class KeptFields(unittest.TestCase):
 
             # Asking twice starts one new search. The field is there a second later.
             before = len(viewer.said())
-            for _ in range(2):
-                viewer.tell("window.wrappedJSObject.ask(arguments[0])", kept)
+            for attempt in (1, 2):
+                viewer.tell("window.wrappedJSObject.ask(...arguments)", kept, attempt)
             time.sleep(1)
             self.assertEqual(len(viewer.said()), before)
             self.page("document.body.insertAdjacentHTML('afterbegin', '<input type=password>')")
-            self.assertEqual(viewer.ask(None), [{"type": "revealed", "kept": kept, "found": True}])
+            self.assertEqual(viewer.ask(None), [{"type": "revealed", "kept": kept, "found": True, "attempt": 2}])
             time.sleep(1)
             self.assertEqual(len(viewer.said()), before + 1)
 
-            # Another field takes over, and the first request still hears about it.
-            viewer.tell("window.wrappedJSObject.ask(arguments[0])", other)
-            self.assertEqual(
-                [(a["kept"], a["found"]) for a in viewer.ask(kept, 2)], [(other, False), (kept, True)]
-            )
+            # Another field takes over, and only that one gets an answer, with no number of its own.
+            viewer.tell("window.wrappedJSObject.ask(...arguments)", other, 3)
+            self.assertEqual(viewer.ask(kept), [{"type": "revealed", "kept": kept, "found": True}])
+            time.sleep(4)
+            self.assertEqual(len(viewer.said()), before + 2)
 
             Site.pages["/restless"] = STYLE + "<p>Again</p><script>setTimeout(() => location.reload(), 900)</script>"
             self.load("go", self.url + "restless")
             viewer.wait("document.getElementById('url').value.endsWith('/restless')")
             began = time.monotonic()
-            self.assertFalse(viewer.ask(kept, seconds=9)[0]["found"])
+            self.assertEqual(
+                viewer.ask(kept, 4, seconds=9), [{"type": "revealed", "kept": kept, "found": False, "attempt": 4}]
+            )
             self.assertGreater(time.monotonic() - began, 3)
 
             self.load("go", self.url + "form")

@@ -21,11 +21,11 @@ export class KeptField {
     el.id = 'kept'
     el.hidden = true
     $('hint').before(el)
-    updates.addEventListener('reveal', ({ detail: id }) => {
-      if (this.wanted && this.wanted.id !== id) this.end(false)
+    updates.addEventListener('reveal', ({ detail }) => {
+      // A newer request ends the one before it, which needs no answer then.
       this.clear()
       clearTimeout(this.limit)
-      this.wanted = { id }
+      this.wanted = { ...detail }
       this.limit = setTimeout(() => this.end(false), LIMIT)
       this.seek()
     })
@@ -42,11 +42,11 @@ export class KeptField {
     view.addEventListener('scroll', () => this.position(), { passive: true })
   }
 
-  // One search per request. It always ends, and the application always hears how.
+  // One search at a time. It always ends, and the application hears how.
   end(found) {
     clearTimeout(this.timer)
     clearTimeout(this.limit)
-    revealed(this.wanted.id, found)
+    revealed(this.wanted, found)
     this.wanted = null
   }
   // The page or the connection is gone, and with it every queued command.
@@ -66,7 +66,7 @@ export class KeptField {
     if (state !== 'busy') this.wanted.since ??= performance.now()
     if (state === 'ready') {
       this.asked = { wanted: this.wanted }
-      this.send({ op: 'reveal', kept: this.wanted.id, search: this.asked })
+      this.send({ op: 'reveal', kept: this.wanted.kept, search: this.asked })
     } else this.later()
   }
   later() {
