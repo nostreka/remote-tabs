@@ -94,7 +94,7 @@ class Viewer(unittest.TestCase):
             this.el('query').select()
         """)
         self.shortcut("c")
-        viewer.content("document.execCommand('insertText',false,'Gotowe')")
+        viewer.content("document.execCommand('insertText',false,'Ready')")
         self.wait("this.el('count').textContent === '1/1'")
         viewer.content("""
             const r = this.el('found').getBoundingClientRect()
@@ -112,9 +112,9 @@ class Viewer(unittest.TestCase):
         self.wait(
             "this.el('edit')?.classList.contains('confirmed') && this.el('edit').value !== ''"
         )
-        viewer.content("this.clickAt(.38); this.clickAt(.21)")
+        viewer.content("this.clickAt(.43); this.clickAt(.21)")
         self.wait("this.el('edit')?.classList.contains('confirmed')")
-        self.assertEqual(viewer.content("return this.el('edit').value"), "Gotowe")
+        self.assertEqual(viewer.content("return this.el('edit').value"), "Ready")
 
     def test_copy_from_find_and_paste(self):
         """A copied search result must survive two immediate pastes before the first field gets focus."""
@@ -144,7 +144,7 @@ class Viewer(unittest.TestCase):
             "this.el('edit')?.tagName === 'TEXTAREA' && this.el('edit').value === 'Błatnia' && this.el('edit').classList.contains('confirmed')"
         )
         # Discard the local field and read both values back from the host.
-        viewer.content("this.clickAt(.38)")
+        viewer.content("this.clickAt(.43)")
         self.wait("!this.el('edit')")
         viewer.content("this.clickAt(.21)")
         self.wait("this.el('edit')?.classList.contains('confirmed')")
@@ -183,7 +183,7 @@ class Viewer(unittest.TestCase):
                         if (box.top > bottom + 1) break
                         bottom = Math.max(bottom, box.bottom)
                     }
-                    this.clickAt(.38)
+                    this.clickAt(.43)
                     return view.bottom - bottom
                 """)
                 self.assertLessEqual(gap, 1)
@@ -191,7 +191,7 @@ class Viewer(unittest.TestCase):
                 release.set()
             self.wait("Math.abs(parseFloat(this.el('live').style.top) - 6400) < 10")
             self.assertFalse(points)
-            self.viewer.content("this.clickAt(.38, .03)")
+            self.viewer.content("this.clickAt(.43, .03)")
             self.assertTrue(clicked.wait(3))
             self.assertEqual(len(points), 1)
             self.assertAlmostEqual(points[0]["y"], 6400, delta=10)
@@ -373,7 +373,7 @@ class Viewer(unittest.TestCase):
         self.server.initial = "https://example.test/"
         with patch.object(self.bridge, "exchange", offline):
             self.viewer.navigate("go", f"http://127.0.0.1:{self.server.server_port}/index.html")
-            self.wait("document.querySelector('#projection p')?.textContent.includes('Gotowe')")
+            self.wait("document.querySelector('#projection p')?.textContent.includes('Ready')")
             # Returning to the original position must restore the controls even with no new pixels.
             self.viewer.content("""
                 const view = document.getElementById("view")
@@ -384,16 +384,16 @@ class Viewer(unittest.TestCase):
             self.wait("document.querySelector('#projection button')")
             self.viewer.content("""
                 this.click = name => document.querySelector('#projection [aria-label="'+name+'"]').click()
-                this.click('Przycisk A')
+                this.click('Button A')
             """)
             self.wait("document.querySelector('#status').textContent.includes('The target changed')")
-            self.wait("document.querySelector('#projection [aria-label=\"Przycisk B\"]')")
+            self.wait("document.querySelector('#projection [aria-label=\"Button B\"]')")
             self.viewer.content("this.click('Skrzyczne · 1')")
             self.wait(
                 "document.querySelector('#projection p')?.textContent.includes('Skrzyczne') && "
-                "!document.querySelector('#projection p').textContent.includes('Gotowe')"
+                "!document.querySelector('#projection p').textContent.includes('Ready')"
             )
-            self.viewer.content("this.click('Edit: Szukaj w przewodniku')")
+            self.viewer.content("this.click('Edit: Search the guide')")
             self.wait("document.querySelector('#edit.confirmed')")
             self.viewer.content("document.execCommand('insertText', false, 'Zażółć')")
             self.wait("document.querySelector('#projection p').textContent.includes('Zażółć')")

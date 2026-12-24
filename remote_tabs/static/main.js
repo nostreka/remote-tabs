@@ -14,7 +14,7 @@ import { acceptFiles, pageChanged, showPicker } from './uploads.js'
 import { embedded, exchange, fastLink, handOver, interactive, left, replies, settles, signIn, simulatedRTT, updates } from './transport.js'
 
 const sites = {
-  wiki: 'https://pl.wikipedia.org/wiki/Beskid_%C5%9Al%C4%85ski',
+  wiki: t('https://en.wikipedia.org/wiki/Silesian_Beskids', 'https://pl.wikipedia.org/wiki/Beskid_%C5%9Al%C4%85ski'),
   onet: 'https://www.onet.pl/',
   mdn: 'https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/position',
 }
