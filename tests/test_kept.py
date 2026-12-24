@@ -847,6 +847,96 @@ class KeptFields(unittest.TestCase):
                     self.assertAlmostEqual(left, box[0], delta=1.5, msg=(name, y))
                     self.assertAlmostEqual(top, box[1], delta=1.5, msg=(name, y))
 
+    def test_reveal_during_drag(self):
+        """The outline must move with a map that the person drags, and a search that ends meanwhile must not cost or repeat the button."""
+        with self.broker() as parts, ExitStack() as stack:
+            self.start(*parts, "form")
+            Site.pages["/map"] = STYLE + """<div id=map style="position:relative;width:400px;height:300px;overflow:hidden;background:#dde">
+              <div style="position:absolute;left:50px;top:200px"><input name=pin aria-label=Pin></div></div>
+              <div class=space></div><label>Street <input name=street></label><div class=space></div><script>
+              log = ''
+              let from
+              const map = document.getElementById('map')
+              map.onmousedown = e => (from = [e.clientX, e.clientY])
+              addEventListener('mousemove', e => {
+                if (from) map.firstElementChild.style.transform = `translate(${e.clientX - from[0]}px,${e.clientY - from[1]}px)`
+              })
+              for (const type of ['mousedown', 'mouseup', 'click']) addEventListener(type, () => (log += type + ' '), true)
+              addEventListener('mouseup', () => (from = null))</script>"""
+            self.load("go", self.url + "map")
+            pin = self.keep("Pin")["kept"]
+            self.page("document.querySelector('[name=street]').scrollIntoView({ behavior: 'instant', block: 'center' })")
+            street = self.keep("Street")["kept"]
+            self.page("window.scrollTo({ top: 0, behavior: 'instant' })")
+            self.control()
+            viewer = stack.enter_context(self.viewer(stack, **{"network.http.max-persistent-connections-per-server": 40}))
+            # Commands reach the worker in the order they left the viewer, as in the application.
+            Site.pages["/parent"] = PARENT.replace("said = []", "said = []; let n = 0").replace(
+                "JSON.stringify(data.command)", "JSON.stringify({ ...data.command, n: ++n })"
+            )
+            turn, sent = threading.Condition(), []
+
+            def relay(q):
+                n = q.pop("n")
+                with turn:
+                    turn.wait_for(lambda: len(sent) == n - 1, 10)
+                    sent.append(q)
+                    caller = {"tab": self.tab, "generation": self.generation, "as": self.owner}
+                    rid = self.send("command", command=q, **caller)
+                    turn.notify_all()
+                return protocol.packet(*self.fetch(rid))[4:]
+
+            self.enterContext(patch.object(Site, "relay", staticmethod(relay)))
+            viewer.enter()
+            viewer.wait("document.body.dataset.ready")
+
+            def pointer(*steps):
+                left, top, scale = viewer.content("""
+                    const r = document.getElementById('stage').getBoundingClientRect()
+                    return [r.x, r.y, r.width / 1280]""")
+                actions = [
+                    dict(type=step, button=0) if isinstance(step, str)
+                    else dict(type="pointerMove", duration=200, x=round(left + step[0] * scale), y=round(top + step[1] * scale))
+                    for step in steps
+                ]
+                mouse = dict(type="pointer", id="mouse", parameters=dict(pointerType="mouse"), actions=actions)
+                viewer.driver("WebDriver:PerformActions", actions=[mouse])
+
+            def outlined(name):
+                until = time.monotonic() + 5
+                while True:
+                    box = self.page(f"const r = document.querySelector('[name={name}]').getBoundingClientRect(); return [r.x, r.y]")
+                    shown = viewer.content("""
+                        const kept = document.getElementById('kept'), r = kept.getBoundingClientRect()
+                        const stage = document.getElementById('stage').getBoundingClientRect()
+                        return !kept.hidden && [r.x - stage.x, r.y - stage.y].map(n => n * 1280 / stage.width)""")
+                    if shown and all(abs(a - b) < 1.5 for a, b in zip(box, shown)):
+                        return box
+                    self.assertLess(time.monotonic(), until, (name, box, shown))
+                    time.sleep(0.05)
+
+            log = "window.wrappedJSObject.log"
+            self.assertTrue(viewer.ask(pin)[0]["found"])
+            before = outlined("pin")
+            pointer((200, 60), "pointerDown", (230, 50), (260, 30))
+            self.settle(f"{log} === 'mousedown '")
+            self.settle("document.querySelector('#map > div').style.transform.includes('-30px')")
+            after = outlined("pin")
+            self.assertEqual([round(b - a) for a, b in zip(before, after)], [60, -30])
+
+            self.assertTrue(viewer.ask(street)[0]["found"])
+            outlined("street")
+            self.assertEqual(self.page("return " + log), "mousedown ")
+            # The same drag goes on, and the button goes up once.
+            pointer((250, 40))
+            self.settle("document.querySelector('#map > div').style.transform === 'translate(50px, -20px)'")
+            pointer("pointerUp")
+            self.settle(f"{log} !== 'mousedown '")
+            time.sleep(0.5)
+            self.assertEqual(self.page("return " + log), "mousedown mouseup ")
+            self.assertEqual([q["step"] for q in sent if q["op"] == "grab" and q["step"] != "move"], ["start", "end"])
+            outlined("street")
+
 
 if __name__ == "__main__":
     unittest.main()
