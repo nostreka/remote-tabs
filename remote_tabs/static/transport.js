@@ -152,7 +152,12 @@ async function request(q, valid, before) {
   // The host sets a waiting request aside. It takes no turn from the others.
   // A held button cannot wait for them.
   if (q.wait || q.op === 'grab') return send(q)
-  if (busy >= 2) await new Promise(resolve => (q.op === 'strip' ? prefetch : actions).push(resolve))
+  // Nor does a click, or the question before it, unless an earlier scroll or
+  // input still waits. The view waits for each answer before it sends another.
+  if (['point', 'hover'].includes(q.op) && !actions.length) return valid('send') ? send(q) : undefined
+  // Nothing else limits a leave, and the next click makes it void. So it waits
+  // where it holds up no click.
+  if (busy >= 2) await new Promise(resolve => (['strip', 'leave'].includes(q.op) ? prefetch : actions).push(resolve))
   else busy++
   try {
     if (!valid('send')) return
