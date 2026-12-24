@@ -19,22 +19,22 @@ python3 -m remote_tabs.viewer -- python3 -m remote_tabs.host
 
 If Firefox is elsewhere, append `--firefox /path/to/firefox` to the second command.
 
-Open [localhost:57119/#sample](http://localhost:57119/#sample) for a Polish hiking guide bundled with the project. The demo uses a temporary profile. Keep the viewer on loopback and use a [trusted, isolated host](#boundaries). Stop it with Ctrl+C.
+Open [localhost:57119/#sample&lang=en](http://localhost:57119/#sample&lang=en) to explore Ridgeline, the bundled hiking guide to the Silesian Beskids. The demo uses a temporary profile. Keep the viewer on loopback and use a [trusted, isolated host](#boundaries). Stop it with Ctrl+C.
 
 ## Try it
 
 Turn on **+120 ms** in the toolbar. This adds 60 ms each way, even with both browsers on one machine.
 
-1. **Type** in **Szukaj w przewodniku**. Watch the green text below the search box catch up. The footer shows the size and elapsed time of the last image update, including transfer and decoding.
-2. **Click Przycisk A** as soon as you move onto it. The page puts **Przycisk B** over A on hover. If you click while you still see A but Firefox finds B, it [rejects the click](tests/test_gecko.py#L315-L319). Move away and try again. Wait until you see B, then click it. The page should say **Kliknięto B**.
+1. **Type** in **Search the guide**. Watch the green text below the search box catch up. The footer shows the size and elapsed time of the last image update, including transfer and decoding.
+2. Click **Button A** as soon as you move onto it. The page puts **Button B** over A on hover. If you click while you still see A but Firefox finds B, it [rejects the click](tests/test_gecko.py#L315-L319). Move away and try again. Wait until you see B, then click it. The page should say **Clicked B**.
 3. **Scroll** down a few cards and reverse direction. Your browser scrolls through parts of the page it already has. Jump beyond them and the viewer holds the nearest complete screen and pauses clicks until the destination arrives.
 
-Try a live page on [Wikipedia](http://localhost:57119/), [MDN](http://localhost:57119/#mdn) or [Onet](http://localhost:57119/#onet). Choose **Sample** (**Próba**) to return.
+Try a live page on [Wikipedia](http://localhost:57119/), [MDN](http://localhost:57119/#mdn) or [Onet](http://localhost:57119/#onet). Choose **Sample** to return.
 
 <details>
 <summary>More things to try</summary>
 
-- Choose **Przesuń treść** to add or remove a banner and watch the layout shift. Paste several lines into the notes field.
+- Choose **Toggle banner** to add or remove a banner and watch the layout shift. Paste several lines into the notes field.
 - Use Home and End to jump through a document. Find text with Ctrl/⌘+F and move between matches with Enter or Shift+Enter. Double-click a word or drag to select text, then copy with Ctrl/⌘+C.
 - Use Tab and Shift+Tab to move between controls. Enter follows a link. Enter or Space activates a button. On a drop-down list, Enter, Space or an arrow opens the list. Type to find an option, then press Enter to select it or Escape to close.
 - In a rich text editor, try Ctrl/⌘ with A, B, I, K, U, Y or Z. Other shortcuts stay with your browser.

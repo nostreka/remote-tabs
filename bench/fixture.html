@@ -1,7 +1,7 @@
 <!doctype html>
-<html lang="pl">
+<html lang="en">
   <meta charset="utf-8" />
-  <title>Na grani · próba interakcji</title>
+  <title>Ridgeline · Remote Tabs demo</title>
   <style>
     * {
       box-sizing: border-box;
@@ -198,24 +198,24 @@
     }
   </style>
   <header>
-    <strong>Na grani</strong
-    ><input id="query" type="search" placeholder="Szukaj w przewodniku" autocomplete="off" />
-    <button id="toggle" aria-pressed="false">Zmień wybór</button><button id="shift">Przesuń treść</button
+    <strong>Ridgeline</strong
+    ><input id="query" type="search" placeholder="Search the guide" autocomplete="off" />
+    <button id="toggle" aria-pressed="false">Toggle selection</button><button id="shift">Toggle banner</button
     ><span id="tick">0</span>
   </header>
   <main>
-    <div id="banner">Wiadomość zmieniająca układ strony</div>
+    <div id="banner">The banner pushes the trails down. Hide it to move them back up.</div>
     <div id="actions">
-      <a href="#trasy" id="jump">Trasy</a><span role="button" tabindex="0" id="action">Pokaż opis</span>
+      <a href="#feed" id="jump">Trails</a><span role="button" tabindex="0" id="action">Show details</span>
       <div id="shadow"></div>
-      <output id="result">Gotowe</output>
+      <output id="result">Ready</output>
       <div id="swap">
-        <button id="initial">Przycisk A</button><button id="wrong" hidden>Przycisk B</button>
+        <button id="initial">Button A</button><button id="wrong" hidden>Button B</button>
       </div>
     </div>
     <div id="nested"></div>
     <div class="layout">
-      <aside><b>Przewodnik</b></aside>
+      <aside><b>Trail guide</b></aside>
       <div id="feed"></div>
     </div>
   </main>
@@ -247,7 +247,7 @@
         ' · ' +
         (i + 1) +
         '</a></h3>' +
-        '<p>Zobacz przebieg szlaku przez przełęcz.<br>Wariant ' +
+        '<p>Follow the trail over the pass.<br>Route ' +
         (i + 1) +
         ' · ' +
         (6 + (i % 13)) +
@@ -263,7 +263,7 @@
     }
     for (let i = 0; i < 12; i++) {
       const a = document.createElement('a')
-      a.textContent = 'Odcinek ' + (i + 1)
+      a.textContent = 'Section ' + (i + 1)
       a.href = '#hill-' + i * 9
       document.querySelector('aside').append(a)
       $('nested').append(a.cloneNode(true))
@@ -272,9 +272,9 @@
       .querySelector('aside')
       .insertAdjacentHTML(
         'beforeend',
-        '<textarea id="notes" rows="3" aria-label="Notatki" placeholder="Wklej kilka wierszy tekstu"></textarea>'
+        '<textarea id="notes" rows="3" aria-label="Notes" placeholder="Paste a few lines of text"></textarea>'
       )
-    $('feed').firstChild.insertAdjacentHTML('beforeend', '<span id="mask">Zasłonięte</span>')
+    $('feed').firstChild.insertAdjacentHTML('beforeend', '<span id="mask">Covered</span>')
     $('mask').onclick = () => test.wrong++
     $('initial').onpointerenter = () => {
       $('wrong').hidden = false
@@ -284,17 +284,17 @@
     }
     $('wrong').onclick = () => {
       test.wrong++
-      $('result').textContent = 'Kliknięto B'
+      $('result').textContent = 'Clicked B'
     }
     $('action').onclick = () => {
-      $('result').textContent = 'Opis trasy'
+      $('result').textContent = 'Trail details'
     }
-    $('shadow').attachShadow({ mode: 'open' }).innerHTML = '<a href="#hill-32">W cieniu</a>'
+    $('shadow').attachShadow({ mode: 'open' }).innerHTML = '<a href="#hill-32">Shaded trail</a>'
     $('toggle').onclick = e => {
       test.clicks++
       test.trusted = e.isTrusted
       e.currentTarget.setAttribute('aria-pressed', String(test.clicks % 2 === 1))
-      $('result').textContent = 'Wybrano ' + test.clicks
+      $('result').textContent = 'Clicks: ' + test.clicks
     }
     $('shift').onclick = () => {
       $('banner').classList.toggle('open')
