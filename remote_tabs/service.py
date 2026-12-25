@@ -1689,6 +1689,8 @@ class Service(Home):
                 view.missed()
             # A narrow capture says nothing about the rest of the page.
             soon = view.next if view.tab.partial else now + LOOK_SECONDS
+            if view.tab.anim_end is not None:
+                soon = min(soon, max(now, view.tab.anim_end))
             self.waiting.append(job)
             self.waiting.sort(key=lambda job: job.rid)
             # One look answers for every request of the view.
