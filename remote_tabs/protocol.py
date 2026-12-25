@@ -98,6 +98,7 @@ def command(d, size=(WIDTH, HEIGHT)):
         q = dict(op=op, jxl=d.get("jxl") is True)
         if op == "attach":
             q["fit"] = d.get("fit") is True
+            q["animations"] = d.get("animations") is True
             if d.get("room") is None:
                 return q
             d = d["room"]
@@ -111,7 +112,7 @@ def command(d, size=(WIDTH, HEIGHT)):
         room = dict(zip(("width", "height", "density"), fitted(*sides, density)))
         return dict(q, room=room) if op == "attach" else q | room
     if op in ("go", "sample"):
-        q = dict(op=op, jxl=d.get("jxl") is True)
+        q = dict(op=op, jxl=d.get("jxl") is True, animations=d.get("animations") is True)
         if op == "go":
             q["url"] = address(d["url"])
         if d.get("thread") is True:

@@ -2,6 +2,7 @@
 // The native scroller owns motion. A verified viewport, document strips and
 // sticky surfaces all use the same CSS coordinate system, including half pixels.
 import { decode, fastLink, setShape, simulatedRTT } from './transport.js'
+import { Animator } from './anim.js'
 
 export const $ = id => document.getElementById(id)
 export const view = $('view')
@@ -51,6 +52,7 @@ export class Surface {
     this.pins = new Map()
     this.under = []
     this.archive = new Map()
+    this.animator = new Animator($('anims'))
     this.clear()
     this.fit()
     new ResizeObserver(() => this.fit()).observe($('stage'))
@@ -64,6 +66,7 @@ export class Surface {
     for (const pin of this.pins.values()) dispose(pin.image)
     this.pins.clear()
     $('pins').replaceChildren()
+    this.animator.clear()
     this.frame = 0
     this.rev = 0
     this.scene = null
@@ -361,7 +364,7 @@ export class Surface {
       return c
     })
   }
-  draw(q, r, images, parts) {
+  draw(q, r, images, parts, delay = 0) {
     if (r.top !== undefined) {
       if (r.rev === this.rev) {
         this.remember(r.top, r.strip, images, r.boxes, parts, r.base, r.copyFrame)
@@ -376,10 +379,11 @@ export class Surface {
       this.fit()
     }
     if (r.base === 'frame' && this.frame !== (r.on ?? q.frame)) return false
-    if (r.under) {
-      this.backdrop(r, images)
-      images = images.slice(0, r.patches.length)
-    }
+    const patchCount = r.patches.length
+    const underCount = r.under?.length || 0
+    const animImages = images.slice(patchCount + underCount)
+    if (r.under) this.backdrop(r, images)
+    images = images.slice(0, patchCount)
     if (Array.isArray(r.base)) {
       const tiles = r.base.map(id => [...this.strips].find(([, tile]) => tile.id === id))
       if (tiles.some(tile => !tile)) return false
@@ -416,6 +420,7 @@ export class Surface {
       this.correction = { bases: [r.strip], parts: [] }
     }
     this.updatePins(r, images)
+    this.animator.update(r.anims, animImages, r.y, D, delay)
     this.coverage()
     return true
   }

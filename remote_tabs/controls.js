@@ -42,8 +42,14 @@ if (!this.state || this.state.doc !== document) {
     photos: 0,
     fresh: new WeakMap(),
     trees: new WeakSet([document]),
+    mutated: 0,
+    offloaded: new Map(),
+    offloadedEls: new Set(),
+    animRects: null,
+    observer: null,
   }
   document.addEventListener('load', loadedPhoto, true)
+  document.fonts?.addEventListener?.('loadingdone', () => this.state.mutated++)
 }
 const store = this.state
 // Fields somebody changed since this document loaded. Firefox reports typing,
@@ -196,6 +202,7 @@ function status() {
     overflow === 'hidden' ||
     overflow === 'clip' ||
     (overflow === 'visible' && document.body && getComputedStyle(document.body).overflowY === 'hidden')
+  const running = recordAnimRects()
   return {
     rev: revision(),
     url: location.href,
@@ -211,6 +218,8 @@ function status() {
     photos: store.photos,
     loading: document.readyState !== 'complete',
     rich: richState(),
+    mutated: store.mutated,
+    animsOk: offloadedActive(running),
   }
 }
 

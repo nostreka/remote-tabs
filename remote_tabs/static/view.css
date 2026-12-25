@@ -238,6 +238,7 @@ svg {
 }
 #strips,
 .backdrop,
+#anims,
 #pins,
 #hint,
 #live,
@@ -248,12 +249,28 @@ svg {
 #strips canvas,
 .backdrop,
 #live,
+#anims,
+.anim-clip,
+.anim-cover,
+.anim-layer,
 #hint,
 .pin,
 #edit {
   position: absolute;
   left: 0;
   top: 0;
+}
+#anims {
+  width: var(--w);
+  height: var(--h);
+  overflow: hidden;
+}
+.anim-clip {
+  overflow: hidden;
+}
+.anim-cover,
+.anim-layer {
+  display: block;
 }
 #strips canvas,
 #live {
