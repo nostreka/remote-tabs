@@ -887,6 +887,37 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(self.service.containers, [("host", "env", "t1")])
         self.assertEqual(peer.wait(self.act(peer, agent, blank, tabs[blank]["generation"]))["refused"], "empty")
 
+    def test_watched_tab_allows_update(self):
+        """A tab that is only passively watched must allow an update after QUIET_SECONDS and wake its viewer with updating."""
+        self.enterContext(patch.object(service, "QUIET_SECONDS", 0.3))
+        peer = self.peer()
+        peer.hello()
+        owner = {"role": "owner", "peer": "desktop"}
+        tab = self.open(peer, self.agent(peer))
+        peer.call("run", peer="host", environment="env", thread="t1", run=None)
+        hold = lambda: self.maintain("drain", unused=True)["draining"]
+        # Opening a viewer counts as use for QUIET_SECONDS.
+        self.assertEqual(peer.wait(self.act(peer, owner, tab, None, dict(op="attach")))["rev"], 1)
+        self.assertFalse(hold())
+        # Passive watch polls keep touched fresh (preventing idle close) without holding updates.
+        sync = dict(op="sync", rev=1, y=0, frame=1, chain=True, wait=9000)
+        watching = self.act(peer, owner, tab, None, sync)
+        time.sleep(0.4)
+        with self.service.guard:
+            page = self.service.pages[tab]
+            self.assertGreater(page.touched, page.acted)
+        self.assertTrue(self.maintain("status")["unused"])
+        # Active read/sync resets the timer and holds the update again.
+        forced = dict(op="sync", rev=1, y=0, frame=0, force=True)
+        self.assertNotIn("refused", peer.wait(self.act(peer, owner, tab, None, forced)))
+        self.assertFalse(hold())
+        # Once quiet again, even with a parked watcher, drain succeeds and notifies the watcher.
+        watching = self.act(peer, owner, tab, None, sync)
+        time.sleep(0.4)
+        self.assertTrue(hold())
+        self.assertEqual(peer.wait(watching)["refused"], "updating")
+        self.assertFalse(self.maintain("release")["draining"])
+
     def test_kept_fields(self):
         """An agent must learn only an opaque ID, only the owner in control may use it, and it must end with its tab but survive an update."""
         self.enterContext(patch.object(service, "QUIET_SECONDS", 0))
