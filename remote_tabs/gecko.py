@@ -8,6 +8,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from .browser import BrowserError
+from .pixels import Photo
 from .protocol import address
 
 HERE = Path(__file__).parent
@@ -18,6 +19,28 @@ CALL = """if (!this.remoteTabs || this.state?.doc !== document) return false;
     return Promise.resolve(this.remoteTabs(arguments[0])).then(result => JSON.stringify(result));"""
 SNAPSHOT = (HERE / "capture.js").read_text()
 FRAME = "return this.state?.doc === document ? this.remoteFrame(...arguments) : null"
+# How long a finished picture waits for the photos that belong to it.
+PHOTO_SECONDS = 0.15
+EXPECT = """const photos = this.photos
+    if (photos) photos.answer = new Promise(resolve => { photos.take = resolve })
+    return photos ? ++photos.turn : 0"""
+COLLECT = """const [start, end, patience, done] = arguments
+    const late = new Promise(resolve => w.setTimeout(resolve, patience))
+    Promise.race([this.photos.answer, late]).then(photos => {
+      this.photos.turn++
+      let at = start
+      const found = []
+      for (const { place, file, pixels } of photos ?? []) {
+        const size = at + file.byteLength + pixels.byteLength
+        if (size > end) break
+        for (const part of [file, pixels]) {
+          this.shared(new w.Uint8Array(part), at)
+          at += part.byteLength
+        }
+        found.push([...place, file.byteLength])
+      }
+      done(found)
+    }).catch(() => done([]))"""
 DOCUMENT = "return [document.documentURI, window.windowGlobalChild.innerWindowId]"
 # Each child sandbox gets its own range of safe integer node and option IDs.
 # A replacement at the same position must never inherit its predecessor's refs.
@@ -505,6 +528,20 @@ class Gecko:
             viewport,
             shared.size,
         )
+
+    def expect(self):
+        """Number the question for the photos of the picture that is being taken."""
+        return self.b.chrome(EXPECT)
+
+    def photos(self):
+        """The original files of those photos and the pixels a viewer gets from them."""
+        shared = self.b.shared
+        photos, at = [], shared.screen
+        for x, y, w, h, draw, size in self.b.chrome(COLLECT, at, shared.size, PHOTO_SECONDS * 1000, async_=True):
+            file = bytes(shared.view(size, at))
+            photos.append(Photo(file, shared.view(w * h * 4, at + size), x, y, w, h, draw))
+            at += size + w * h * 4
+        return photos
 
     def frames(self):
         return self.b.chrome("return w.remoteTabFrames(tab)")

@@ -216,16 +216,17 @@ class Shared:
 
     def __init__(self, path):
         self.path = path
-        # One screen at the largest size. Both processes map this once. Untouched
-        # capacity costs no RAM.
-        self.size = MAX_PIXELS * 4
+        # One screen at the largest size, then the photos in it. Both processes
+        # map this once. Untouched capacity costs no RAM.
+        self.screen = MAX_PIXELS * 4
+        self.size = self.screen * 2
         self.used = False
         with path.open("w+b") as f:
             f.truncate(self.size)
             self.map = mmap.mmap(f.fileno(), self.size)
 
-    def view(self, size):
-        return memoryview(self.map)[:size]
+    def view(self, size, start=0):
+        return memoryview(self.map)[start : start + size]
 
     def release(self):
         # Return the pages while both processes keep their mapping.

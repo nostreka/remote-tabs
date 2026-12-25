@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // The native scroller owns motion. A verified viewport, document strips and
 // sticky surfaces all use the same CSS coordinate system, including half pixels.
-import { decode, fastLink, setShape, simulatedRTT } from './transport.js'
+import { decodePart, fastLink, setShape, simulatedRTT } from './transport.js'
 import { Animator } from './anim.js'
 
 export const $ = id => document.getElementById(id)
@@ -256,7 +256,7 @@ export class Surface {
   async recall(top) {
     const saved = this.archive.get(top)
     if (!saved || this.strips.has(top)) return false
-    const images = await Promise.all(saved.parts.filter(p => p.blob).map(p => decode(p.blob)))
+    const images = await Promise.all(saved.parts.filter(p => p.blob).map(decodePart))
     try {
       if (this.archive.get(top) !== saved || !this.priority().includes(top)) return true
       this.remember(top, saved.id, images, saved.boxes, saved.parts)

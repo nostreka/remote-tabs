@@ -99,6 +99,7 @@ def command(d, size=(WIDTH, HEIGHT)):
         if op == "attach":
             q["fit"] = d.get("fit") is True
             q["animations"] = d.get("animations") is True
+            q["photos"] = d.get("photos") is True
             if d.get("room") is None:
                 return q
             d = d["room"]
@@ -112,7 +113,7 @@ def command(d, size=(WIDTH, HEIGHT)):
         room = dict(zip(("width", "height", "density"), fitted(*sides, density)))
         return dict(q, room=room) if op == "attach" else q | room
     if op in ("go", "sample"):
-        q = dict(op=op, jxl=d.get("jxl") is True, animations=d.get("animations") is True)
+        q = dict(op=op, **{key: d.get(key) is True for key in ("jxl", "animations", "photos")})
         if op == "go":
             q["url"] = address(d["url"])
         if d.get("thread") is True:
@@ -189,6 +190,9 @@ def command(d, size=(WIDTH, HEIGHT)):
         return dict(q, text=text)
     if op in ("point", "select", "drag", "mouseDrag", "range", "wheel", "hover", "menu", "image", "sync", "strip"):
         q.update(y=number("y", 34_000_000, fraction=op != "strip"))
+    if op in ("sync", "strip") and d.get("photos") is False:
+        # The viewer drew an original that did not match.
+        q["photos"] = False
     if op == "strip":
         if size and q["y"] % height:
             raise ValueError()

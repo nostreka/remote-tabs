@@ -105,6 +105,8 @@ class Tab:
         self.shape = browser.layout.shape
         self.thread = False
         self.animations = False
+        # Whether the viewer can draw original photo files.
+        self.photos = False
         # Whether the last request reached the document. A later failure or
         # refusal then leaves its outcome unknown rather than refused.
         self.acted = False
@@ -288,8 +290,13 @@ class Tab:
             before = self.inspect()
             fresh = reset or before["rev"] != self.rev
             early = not self.band or attempt or fresh or not self.narrow(q)
+            photos = 0
             if early:
                 self.gecko.capture(before["rev"])
+                # Only a new photo, or a viewer without this part of the page, is worth the look.
+                bare = not q.get("strips") and (q.get("scroll") or not self.current(q))
+                if self.photos and (fresh or bare or before["photos"] != self.state.get("photos")):
+                    photos = self.gecko.expect()
             meta = self.inspect(
                 "map",
                 previous=0 if reset or refresh_top else self.rev,
@@ -297,6 +304,7 @@ class Tab:
                 thread=self.thread,
                 privateInput=q.get("privateInput", False),
                 animations=self.animations,
+                **({"photos": photos} if photos else {}),
             )
             rev, y = meta["rev"], meta["y"]
             if early:
@@ -328,6 +336,7 @@ class Tab:
             if reset:
                 self.clear()
                 self.shape = layout.shape
+            photos = self.gecko.photos() if photos and not band else ()
             base, source = self.reference(q, y)
             shift = 0
             followed = None
@@ -349,7 +358,7 @@ class Tab:
                         # It moved in place. The viewer still has the old picture,
                         # so nothing may build on this one if the rest fails.
                         self.raw = None
-                patches, data = self.encode.patches(raw, base)
+                patches, data = self.encode.patches(raw, base, photos=photos)
                 if followed:
                     self.raw = base
                 self.full_at = time.monotonic()
@@ -413,7 +422,9 @@ class Tab:
             self.acted = True
             self.gecko.run("scroll", rev=self.rev, y=q["follow"], immediate=True)
         for _ in range(2):
-            meta = self.inspect("map", top=top, privateInput=q.get("privateInput", False))
+            photos = self.gecko.expect() if self.photos else 0
+            asked = {"photos": photos} if photos else {}
+            meta = self.inspect("map", top=top, privateInput=q.get("privateInput", False), **asked)
             if meta["rev"] != self.rev:
                 return {"refused": "changed"}, b""
             h = min(height, meta["height"] - top)
@@ -448,7 +459,7 @@ class Tab:
             if better is not base:
                 overlay = self.frame
                 base = better
-        patches, data = self.encode.patches(raw, base)
+        patches, data = self.encode.patches(raw, base, photos=self.gecko.photos() if photos else ())
         answer = dict(
             strip=self.remember(top, raw, meta["height"]),
             base=source if base is not None else None,
@@ -492,6 +503,8 @@ class Tab:
         """Run one command. A navigation returns None and ends with arrive() once loaded()."""
         op = q["op"]
         self.acted = False
+        if "photos" in q:
+            self.photos = q["photos"]
         if question := self.b.dialog():
             if op == "dialog" and q["id"] == question["id"]:
                 return self.reply(q, question)

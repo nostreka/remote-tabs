@@ -2,6 +2,7 @@
 """Lossless patches decoded by the viewer’s native image decoders."""
 
 import ctypes as c
+import math
 import mmap
 import struct
 import zlib
@@ -12,6 +13,29 @@ from typing import NamedTuple
 
 # Move pixels only if this many samples need it. Each stands for 64 pixels.
 MOVED = 64
+
+
+# An estimate of the lossless size decides about an original. Leave a margin.
+WORTH = 1.25
+
+
+class Photo(NamedTuple):
+    """The original file of a photo and what the viewer will make of it."""
+
+    file: bytes
+    pixels: memoryview
+    x: int
+    y: int
+    w: int
+    h: int
+    # Where the whole photo goes, relative to its visible part above, and
+    # whether the decoder scales it.
+    draw: list
+
+
+def entropy(histogram):
+    total = sum(histogram)
+    return sum(n * math.log2(total / n) for n in histogram if n) / 8
 
 
 class Block(NamedTuple):
@@ -93,6 +117,14 @@ class Encoder:
         self.lib.moved.restype = c.c_int
         self.lib.move.argtypes = [c.c_void_p, c.c_int, Rect, c.c_int, c.c_int]
         self.lib.move.restype = None
+        self.lib.gain.argtypes = [
+            c.c_void_p, c.c_void_p, c.c_int, c.c_void_p, Rect, c.POINTER(c.c_uint32)
+        ]
+        self.lib.gain.restype = c.c_int
+        self.lib.place.argtypes = [c.c_void_p, c.c_int, c.c_void_p, Rect]
+        self.lib.place.restype = c.c_uint32
+        self.lib.clear.argtypes = [c.c_void_p, c.c_int, Rect]
+        self.lib.clear.restype = None
         self.lib.separate.argtypes = [c.c_void_p, c.c_void_p, c.c_size_t]
         self.lib.combine.argtypes = [*self.lib.separate.argtypes, c.c_size_t, c.c_size_t]
         self.lib.separate.restype = c.c_int
@@ -176,7 +208,41 @@ class Encoder:
             self.lib.move(old, self.width, Rect(*part), dx, dy)
         return found
 
-    def patches(self, data, base=None, *, offset=0, single_png=False):
+    def originals(self, data, base, photos):
+        """The photos whose files are smaller than the pixels they bring."""
+        raw, seen = pointer(data), None if base is None else pointer(base)
+        chosen = []
+        for photo in photos:
+            counts = (c.c_uint32 * 768)()
+            gain = self.lib.gain(raw, seen, self.width, pointer(photo.pixels), Rect(*photo[2:6]), counts)
+            found = sum(counts[:256])
+            if gain <= 0 or not found or any(photo[2:6] == other[2:6] for other in chosen):
+                continue
+            size = 4 * sum(entropy(counts[i : i + 256]) for i in (0, 256, 512)) * min(1, gain / found)
+            if size > len(photo.file) * WORTH:
+                chosen.append(photo)
+        return chosen
+
+    def with_originals(self, data, base, photos):
+        # First everything around the photos, then the files, then whatever
+        # differs from them, such as a caption.
+        around, images = [], b""
+        drawn = bytearray(data if base is None else base)
+        if base is None:
+            for photo in photos:
+                self.lib.clear(pointer(drawn), self.width, Rect(*photo[2:6]))
+            around, images = self.patches(drawn)
+            drawn[:] = data
+        files = []
+        for photo in photos:
+            total = self.lib.place(pointer(drawn), self.width, pointer(photo.pixels), Rect(*photo[2:6]))
+            files.append([photo.x, photo.y, len(photo.file), photo.w, photo.h, [*photo.draw, total]])
+        rest, more = self.patches(data, drawn)
+        return around + files + rest, b"".join([images, *(photo.file for photo in photos), more])
+
+    def patches(self, data, base=None, *, offset=0, single_png=False, photos=()):
+        if photos and (photos := self.originals(data, base, photos)):
+            return self.with_originals(data, base, photos)
         h, rest = divmod(len(data), self.width * 4)
         if rest or not 1 <= h <= self.height or (base is not None and len(base) != len(data)):
             raise ValueError("invalid frame size")

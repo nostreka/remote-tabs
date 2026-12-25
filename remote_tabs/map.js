@@ -185,6 +185,8 @@ function visibleArea(el, clip, area) {
 
 // Geometry is a prediction for local cursor feedback. Only interact() authorizes clicks.
 function map(q) {
+  // Photos decode on other threads meanwhile.
+  if (q.photos) sharePhotos(q)
   const state = status()
   store.targets = []
   const origin = q.top ?? state.y
@@ -538,6 +540,68 @@ function map(q) {
     state.mutated = store.mutated
   }
   return { ...state, boxes, panels: screen ? panels : [], scrolls: screen ? scrolls : [] }
+}
+
+// Send the parent process the original files of the photos in this capture,
+// with the pixels that a viewer gets from them. The photos are already decoded
+// here. Drawing them the way static/transport.js does gives the same pixels.
+const PHOTOS = ['image/jpeg', 'image/webp', 'image/avif', 'image/png']
+const PHOTO_MIN = 128 * 128
+async function sharePhotos({ photos: turn, top = scrollY }) {
+  const { NetUtil } = ChromeUtils.importESModule('resource://gre/modules/NetUtil.sys.mjs')
+  const D = devicePixelRatio
+  const width = Math.round(innerWidth * D),
+    height = Math.round(innerHeight * D)
+  const share = async el => {
+    const request = el.complete && shownBy(el)
+    if (!request?.image || !PHOTOS.includes(request.mimeType) || request.image.animated) return
+    const quad = el.getBoxQuads({ box: 'content' })[0]
+    if (!quad) return
+    const { p1, p2, p3, p4 } = quad
+    if (p1.x !== p4.x || p1.y !== p2.y || p3.x !== p2.x || p3.y !== p4.y) return
+    const { objectFit, objectPosition } = getComputedStyle(el)
+    let w = p2.x - p1.x,
+      h = p4.y - p1.y,
+      l = p1.x,
+      t = p1.y + scrollY - top
+    if (!(w > 0 && h > 0)) return
+    const x = Math.max(0, Math.round(l * D)),
+      y = Math.max(0, Math.round(t * D))
+    const cw = Math.min(width, Math.round((l + w) * D)) - x,
+      ch = Math.min(height, Math.round((t + h) * D)) - y
+    if (cw <= 0 || ch <= 0 || cw * ch < PHOTO_MIN) return
+    if (objectFit !== 'fill') {
+      const at = objectPosition.match(/^([\d.]+)% ([\d.]+)%$/)
+      const scale = { cover: Math.max, contain: Math.min }[objectFit]?.(w / el.naturalWidth, h / el.naturalHeight)
+      if (!at || !scale) return
+      l += ((w - el.naturalWidth * scale) * at[1]) / 100
+      t += ((h - el.naturalHeight * scale) * at[2]) / 100
+      w = el.naturalWidth * scale
+      h = el.naturalHeight * scale
+    }
+    const dx = Math.round(l * D),
+      dy = Math.round(t * D)
+    const dw = Math.round((l + w) * D) - dx,
+      dh = Math.round((t + h) * D) - dy
+    if (dw * dh > 4 * width * height) return
+    const stream = await original(el, el.currentSrc)
+    const size = stream?.available()
+    // A lossless pixel of a photo rarely takes more than a byte or two.
+    if (!size || size > cw * ch) return
+    const file = NetUtil.readInputStream(stream, size)
+    const smaller = request.image.width > dw
+    const bitmap = await createImageBitmap(el, {
+      colorSpaceConversion: 'none',
+      ...(smaller && { resizeWidth: dw, resizeHeight: dh, resizeQuality: 'high' }),
+    })
+    const group = new OffscreenCanvas(cw, ch).getContext('2d', { alpha: false, willReadFrequently: true })
+    group.drawImage(bitmap, dx - x, dy - y, dw, dh)
+    bitmap.close()
+    const pixels = group.getImageData(0, 0, cw, ch).data.buffer
+    return { place: [x, y, cw, ch, [dx - x, dy - y, dw, dh, smaller]], file, pixels }
+  }
+  const found = await Promise.all(Array.from(document.images, el => share(el).catch(() => null)))
+  Services.cpmm.sendAsyncMessage('RemoteTabs:Photos', { rev: revision(), turn, photos: found.filter(Boolean) })
 }
 
 const ANIM_META = new Set(['offset', 'computedOffset', 'easing', 'composite', 'simulateComputeValuesFailure'])

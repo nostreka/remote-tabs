@@ -5,7 +5,7 @@ export const decode = blob => createImageBitmap(blob, { colorSpaceConversion: 'n
 
 // Exercise the actual decoder and colour path once. The sample is a 1×1
 // lossless JPEG XL pixel with RGB (253, 230, 3).
-const jxl = (async () => {
+const jxlWorks = (async () => {
   try {
     const bytes = Uint8Array.from(atob('/woAEBAJCAABADQASxiLFcJJDuYB9hhzeg=='), c => c.charCodeAt(0))
     const ctx = new OffscreenCanvas(1, 1).getContext('2d')
@@ -18,6 +18,53 @@ const jxl = (async () => {
     return false
   }
 })()
+
+// Draw the visible part of an original photo. The host has done the same and
+// built the rest of the picture on it, so a single other pixel is an error.
+// Canvases on the processor give the same pixels on every computer.
+async function original(blob, w, h, [x, y, dw, dh, smaller, sum]) {
+  const bitmap = await createImageBitmap(blob, {
+    colorSpaceConversion: 'none',
+    ...(smaller && { resizeWidth: dw, resizeHeight: dh, resizeQuality: 'high' }),
+  })
+  const canvas = new OffscreenCanvas(w, h)
+  const group = canvas.getContext('2d', { alpha: false, willReadFrequently: true })
+  group.drawImage(bitmap, x, y, dw, dh)
+  bitmap.close()
+  let found = 0
+  for (const pixel of new Uint32Array(group.getImageData(0, 0, w, h).data.buffer))
+    found = Math.imul(found ^ pixel, 16777619)
+  if (found >>> 0 !== sum) throw Error('photo')
+  return canvas.transferToImageBitmap()
+}
+export const decodePart = ({ blob, w, h, photo }) => (photo ? original(blob, w, h, photo) : decode(blob))
+
+// Other engines scale photos differently. Try both ways on a small JPEG.
+const SAMPLE =
+  '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxOUlNSMj5a' +
+  'YVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT0//wAAR' +
+  'CAAYABgDASIAAhEBAxEB/8QAGQABAAMBAQAAAAAAAAAAAAAAAAIEBQEG/8QAIRAAAQUAAgIDAQAAAAAAAAAAAQACAwQRBRIiMQYTUSH/xAAY' +
+  'AQACAwAAAAAAAAAAAAAAAAADBQEEBv/EACIRAAEEAQMFAQAAAAAAAAAAAAIAAQMEEhEhMQUTFCNBUf/aAAwDAQACEQMRAD8AxoH2JLDAYXAE' +
+  '+8XvI4oq3HdnSAEt9Klav0ajfFsZJWfjuThkkE3UMGgahyE7m7cSfqkbnlUtOWH4o8flmeUk5hRUuBc6xPLG89Opzf1EvmrZG7u2qr3qR2Jn' +
+  'kAtnXeZ+MS1XsJsOcN/Vap0nVogA84R/URaJvZXyLl0HuEUhE6jJF9R2PxJ94iIlU1yWM8RfZKoOq2oRwAtl/9k='
+// The visible size, the place and size of the whole photo, whether the
+// decoder scales it, and the sum of the pixels in Firefox.
+export const SCALED = [
+  [40, 30, -1, -3, 43, 41, false, 2923321968],
+  [15, 13, 0, -2, 15, 17, true, 877071270],
+]
+let photos = (async () => {
+  try {
+    const blob = new Blob([Uint8Array.from(atob(SAMPLE), c => c.charCodeAt(0))])
+    for (const [w, h, ...photo] of SCALED) await original(blob, w, h, photo)
+    return true
+  } catch {
+    return false
+  }
+})()
+
+// An original came out differently here. From then on the host sends pixels.
+let mismatched = false
 
 const decoder = new TextDecoder()
 export const embedded = window.parent !== window
@@ -191,9 +238,11 @@ export async function exchange(q, lag, valid) {
   const before = interaction
   if (lag) await delay()
   if (q.op === 'go' || q.op === 'sample' || q.op === 'attach') {
-    q.jxl = await jxl
+    q.jxl = await jxlWorks
     q.animations = true
+    q.photos = await photos
   }
+  if (mismatched && ['sync', 'strip'].includes(q.op)) q.photos = false
   q.shape ??= shape
   // Both ends must agree on the units used by the masked editor.
   if (embedded) q.loginEditor = 'codepoints'
@@ -224,11 +273,11 @@ export async function exchange(q, lag, valid) {
   }
   const decoding = patches
     .concat(r.under || [])
-    .map(([x, y, n, w, h], i) => {
-      const blob = new Blob([new Uint8Array(raw, pos, n)])
+    .map(([x, y, n, w, h, photo], i) => {
+      const part = { x, y, w, h, photo, blob: new Blob([new Uint8Array(raw, pos, n)]) }
       pos += n
-      if (i < patches.length) parts.push({ x, y, w, h, blob })
-      return decode(blob)
+      if (i < patches.length) parts.push(part)
+      return decodePart(part)
     })
     .concat(
       animSizes.map(n => {
@@ -248,7 +297,15 @@ export async function exchange(q, lag, valid) {
     await turn
   } catch (error) {
     release()
-    throw error
+    if (error.message !== 'photo') throw error
+    photos = false
+    mismatched = true
+    // The view asks for a strip again by itself.
+    if (!r.frame) throw Error('changed')
+    const again = await exchange({ op: 'sync', rev: r.rev, frame: 0, y: r.y, scroll: false, force: true }, lag, valid)
+    // What the first answer said about the page still holds, but not its pixels.
+    const rest = { strip: undefined, under: undefined, anims: undefined, followed: undefined }
+    return again && { ...again, r: { ...r, ...rest, ...again.r } }
   }
   if (!valid()) {
     for (const img of images) img.close()

@@ -10,7 +10,7 @@ const turn = (this.turn = (this.turn ?? 0) + 1)
 
 // Python maps the same file. Copying into it takes a few milliseconds. A
 // stream would push every frame through the kernel in small pieces.
-function share(data) {
+function share(data, offset = 0) {
   if (!this.shared) {
     const { ctypes: C } = ChromeUtils.importESModule('resource://gre/modules/ctypes.sys.mjs')
     const libc = C.open('libc.so.6')
@@ -23,11 +23,24 @@ function share(data) {
     call('close', C.int, C.int)(fd)
     if (C.cast(address, C.intptr_t).value.toString() === '-1') throw Error('cannot map pixels')
     const copy = call('memcpy', C.voidptr_t, C.voidptr_t, C.uint8_t.ptr, C.size_t)
-    this.shared = pixels => copy(address, pixels, pixels.byteLength)
+    const bytes = C.cast(address, C.uint8_t.array(room).ptr).contents
+    this.shared = (pixels, offset = 0) => copy(bytes.addressOfElement(offset), pixels, pixels.byteLength)
   }
-  if (data.byteLength > room) throw Error('too many pixels')
-  this.shared(data)
+  if (offset + data.byteLength > room) throw Error('too many pixels')
+  this.shared(data, offset)
 }
+
+// A page sends the files of its photos while its picture is drawn. Only the
+// answer to the latest question counts.
+if (!session.photos) {
+  const waiting = (session.photos = { turn: 0, take: null })
+  Services.ppmm.addMessageListener('RemoteTabs:Photos', ({ data, target }) => {
+    const page = waiting.page
+    if (data.turn !== waiting.turn || data.rev !== page?.innerWindowId || target.osPid !== page.osPid) return
+    waiting.take(data.photos)
+  })
+}
+session.photos.page = global
 
 const capture = async () => {
   if (global.innerWindowId !== revision) return 'changed'

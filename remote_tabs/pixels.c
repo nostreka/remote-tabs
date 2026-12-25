@@ -110,6 +110,54 @@ int moved(const uint8_t *pixels, const uint8_t *base, int width, int height,
     return gain;
 }
 
+// How many more pixels of the page a photo (RGBA) would bring than it would
+// spoil, counted on every fourth line. Without a base all are missing. The histograms describe the pixels it would save, as differences
+// between neighbours: green, then red and blue against green.
+int gain(const uint8_t *pixels, const uint8_t *base, int width, const uint8_t *photo,
+         Rect r, uint32_t *histograms) {
+    int count = 0;
+    for (int j = 0; j < r.height; j += 4) {
+        size_t start = ((size_t)(r.y + j) * width + r.x) * 4;
+        const uint8_t *a = pixels + start, *b = base ? base + start : 0, *p = photo + (size_t)j * r.width * 4;
+        for (int i = 0; i < r.width * 4; i += 4) {
+            int same = a[i] == p[i+2] && a[i+1] == p[i+1] && a[i+2] == p[i];
+            if (b && !memcmp(a + i, b + i, 4)) { count -= !same; continue; }
+            if (!same) continue;
+            count++;
+            if (!i) continue;
+            uint8_t g = p[i+1] - p[i-3], red = p[i] - p[i-4], blue = p[i+2] - p[i-2];
+            histograms[g]++;
+            histograms[256 + (uint8_t)(red - g)]++;
+            histograms[512 + (uint8_t)(blue - g)]++;
+        }
+    }
+    return count;
+}
+
+// Draw a photo as the viewer will, and return the sum the viewer checks.
+uint32_t place(uint8_t *base, int width, const uint8_t *photo, Rect r) {
+    uint32_t sum = 0;
+    for (int j = 0; j < r.height; j++) {
+        uint8_t *to = base + ((size_t)(r.y + j) * width + r.x) * 4;
+        const uint8_t *p = photo + (size_t)j * r.width * 4;
+        for (int i = 0; i < r.width * 4; i += 4) {
+            to[i] = p[i+2];
+            to[i+1] = p[i+1];
+            to[i+2] = p[i];
+            to[i+3] = 255;
+            uint32_t pixel;
+            memcpy(&pixel, p + i, 4);
+            sum = (sum ^ pixel) * 16777619u;
+        }
+    }
+    return sum;
+}
+
+void clear(uint8_t *pixels, int width, Rect r) {
+    for (int j = r.y; j < r.y + r.height; j++)
+        memset(pixels + ((size_t)j * width + r.x) * 4, 0, (size_t)r.width * 4);
+}
+
 // Move a part of the picture in place, as the viewer does on its canvas.
 void move(uint8_t *base, int width, Rect from, int dx, int dy) {
     for (int i = 0; i < from.height; i++) {
