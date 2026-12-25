@@ -149,11 +149,12 @@ def reads(q):
 
 def passive(job):
     """Whether a command only watches the page without asking it to do anything."""
+    if job.kind != "command":
+        return False
+    op = job.q["op"]
     return (
-        job.kind == "command"
-        and job.q["op"] == "sync"
-        and not job.q.get("scroll")
-        and not job.q.get("force")
+        (op == "sync" and not job.q.get("scroll") and not job.q.get("force"))
+        or (op == "strip" and "follow" not in job.q)
     )
 
 

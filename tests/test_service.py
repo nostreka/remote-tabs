@@ -899,10 +899,12 @@ class ServiceTest(unittest.TestCase):
         # Opening a viewer counts as use for QUIET_SECONDS.
         self.assertEqual(peer.wait(self.act(peer, owner, tab, None, dict(op="attach")))["rev"], 1)
         self.assertFalse(hold())
-        # Passive watch polls keep touched fresh (preventing idle close) without holding updates.
+        # Passive watch polls and background strip prefetches keep touched fresh
+        # without holding updates.
         sync = dict(op="sync", rev=1, y=0, frame=1, chain=True, wait=9000)
         watching = self.act(peer, owner, tab, None, sync)
         time.sleep(0.4)
+        self.assertNotIn("refused", peer.wait(self.act(peer, owner, tab, None, dict(op="strip", rev=1, y=0))))
         with self.service.guard:
             page = self.service.pages[tab]
             self.assertGreater(page.touched, page.acted)
