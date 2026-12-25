@@ -147,6 +147,17 @@ def reads(q):
     )
 
 
+def passive(job):
+    """Whether a command only watches the page without asking it to do anything."""
+    if job.kind != "command":
+        return False
+    op = job.q["op"]
+    return (
+        (op == "sync" and not job.q.get("scroll") and not job.q.get("force"))
+        or (op == "strip" and "follow" not in job.q)
+    )
+
+
 def sight(q, rev=1):
     """The look at a revealed field. It builds on the frames its viewer has."""
     known = {k: q[k] for k in ("frame", "strips", "chain", "shape", "metadataOnly") if k in q}
@@ -271,6 +282,8 @@ class SharedPage(Page):
         self.download_since = 0
         self.downloads = {}
         self.touched = time.monotonic()
+        # Last command or input, not counting passive view polls.
+        self.acted = self.touched
         # Firefox keeps painting this tab while another one is selected.
         self.awake = False
         self.visited = 0
@@ -451,6 +464,7 @@ class Service(Home):
             page.layout = item["size"]
             page.fields = item["fields"]
             page.touched -= QUIET_SECONDS
+            page.acted -= QUIET_SECONDS
             self.remember(item["tab"], item["url"])
         self.returning, self.jobs = self.jobs, self.returning
         threading.Thread(target=self.listen, daemon=True).start()
@@ -525,7 +539,7 @@ class Service(Home):
     def quiet(self):
         """Whether nobody uses any tab, as far as the catalog knows."""
         late = time.monotonic() - QUIET_SECONDS
-        busy = {job.tab for job in (*self.jobs, *self.waiting)}
+        busy = {job.tab for job in self.jobs}
         busy |= {self.active} | self.loading.keys() | self.uploads.open.keys()
         if any(job.kind == "signins" for job in self.jobs):
             return False
@@ -534,7 +548,7 @@ class Service(Home):
             tab in returning
             or record["state"] == "live"
             and tab not in busy
-            and self.pages[tab].touched < late
+            and self.pages[tab].acted < late
             and not reserved(record)
             and not record["edited"]
             and binding(record) not in self.runs
@@ -843,6 +857,9 @@ class Service(Home):
             if action == "drain" and "unused" in q:
                 if unused and not pending and self.quiet():
                     self.draining = self.keeping = True
+                    for job in self.waiting:
+                        self.refuse(job, "updating")
+                    self.waiting.clear()
             elif action == "drain":
                 # Bind a restart to the displayed set, or to an idle worker.
                 expected = q.get("tabSet")
@@ -2480,7 +2497,10 @@ class Service(Home):
             meta["opened"], job.page.news = True, False
         with self.guard:
             self.active = None
-            job.page.touched = time.monotonic()
+            now = time.monotonic()
+            job.page.touched = now
+            if not passive(job):
+                job.page.acted = now
             job.page.recheck = None
             if job.kind != "close":
                 job.page.note_edits(meta)
