@@ -43,6 +43,7 @@ if (!this.state || this.state.doc !== document) {
     fresh: new WeakMap(),
     trees: new WeakSet([document]),
     masked: new Set(),
+    restless: new WeakSet(),
     mask: null,
   }
   document.addEventListener('load', loadedPhoto, true)

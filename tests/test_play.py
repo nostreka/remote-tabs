@@ -127,7 +127,7 @@ class Playback(unittest.TestCase):
         css = (
             "@keyframes grow{to{transform:scale(1.5);opacity:.5}}body{height:3000px;background:linear-gradient(red,blue)}"
             "#a{position:absolute;left:100px;top:900px;width:100px;height:60px;border-radius:20px;color:#fff;"
-            "background:rgba(0,128,0,.5);box-shadow:0 2px 6px rgba(0,0,0,.6);transition:all 1s;animation:grow 2s infinite alternate}"
+            "background:rgba(0,128,0,.5);box-shadow:0 2px 6px rgba(0,0,0,.6);animation:grow 2s infinite alternate}"
             "#a b{position:absolute;left:-15px;top:-15px;width:20px;height:20px;background:rgb(1,2,3)}"
         )
         reply, data = self.load(css, "<div id=a>Text<b></b></div>", y=700)
@@ -157,6 +157,9 @@ class Playback(unittest.TestCase):
             "zoomed": (SPIN + SPINNER + "#a{zoom:2}", "<div id=a></div>"),
             "another origin": (SPIN + SPINNER + "#a{transform-box:content-box;padding-left:40px}", "<div id=a></div>"),
             "an added transform": (SPIN + SPINNER + "#a{transform:translateX(300px);animation-composition:add}", "<div id=a></div>"),
+            "above a cut pinned one": (SPIN + SPINNER + "#a{z-index:5}#p{position:fixed;left:0;top:0;width:400px;height:200px;clip:rect(130px,400px,200px,0px);background:blue}", "<div id=p></div><div id=a></div>"),
+            "its own transition": (SPIN + SPINNER + "#a{transition:transform 9s,mask-image 9s allow-discrete}", "<div id=a></div>"),
+            "a rule above the animation": ("@keyframes f{from{opacity:.5}to{opacity:1}}" + box + "animation:f 1s infinite;opacity:0!important}", "<div id=a></div>"),
             "a rounded clip": (slide + "#c{position:absolute;width:200px;height:150px;overflow:hidden;border-radius:60px}", "<div id=c><div id=a></div></div>"),
         }
         for name, (css, body) in cases.items():
@@ -165,7 +168,8 @@ class Playback(unittest.TestCase):
                 # The host follows it frame by frame.
                 before = self.painted()
                 time.sleep(0.5)
-                self.assertGreater(self.painted() - before, 12)
+                if name != "a rule above the animation":  # That one stands still.
+                    self.assertGreater(self.painted() - before, 12)
         reply, _ = self.load(slide, over % "background:red" + "<div id=a></div>")
         self.assertEqual(len(reply["played"]), 1)
 
@@ -178,6 +182,13 @@ class Playback(unittest.TestCase):
         self.browser.content("document.getElementById('c').scrollTop = 500")
         self.assertEqual(self.sync(force=True)[0]["played"], [])
         self.assertEqual(self.browser.content("return document.getElementById('c').scrollTop"), 500)
+        text = far + "#a{height:5px;font:30px/60px sans-serif}"
+        self.assertEqual(self.load(text, "<div id=a>Text</div>", y=100)[0]["played"], [])
+        self.assertEqual(self.browser.content("return scrollY"), 100)
+        self.load(far + "html{overflow:hidden}body{overflow:auto;height:400px}", "<div id=a></div>")
+        self.browser.content("document.body.scrollTop = 300")
+        self.sync(force=True)
+        self.assertEqual(self.browser.content("return document.body.scrollTop"), 300)
         self.load(SPIN + SPINNER, "<div id=a></div>")
         self.browser.content("""const a = document.getElementById('a')
             a.style.transition = 'background-color 30s'
@@ -204,6 +215,9 @@ class Playback(unittest.TestCase):
         (moved,) = self.sync(wait=500)[0]["played"]
         self.assertGreater(moved["timing"][-1], 6000)
         self.assertNotEqual(moved["clock"], item["clock"])
+        self.browser.content("document.getAnimations()[0].currentTime += 60")
+        (nudged,) = self.sync(force=True)[0]["played"]
+        self.assertNotEqual(nudged["clock"], moved["clock"])
         self.browser.content("document.getElementById('a').style.maskImage = 'linear-gradient(90deg,red 50%,transparent 50%)'")
         self.assertEqual(self.sync(wait=500)[0]["played"], [])
 

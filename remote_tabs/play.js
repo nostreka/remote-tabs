@@ -157,8 +157,6 @@ function styled(css, work) {
     return work()
   } finally {
     utils.removeSheetUsingURIString(uri, utils.USER_SHEET)
-    // Otherwise the page's own transitions would start from this style.
-    root.getBoundingClientRect()
   }
 }
 
@@ -186,9 +184,11 @@ const BLACK = 'rgb(0,0,0)',
 const DARK = 'brightness(0)',
   LIGHT = 'brightness(0) invert(1)'
 
-// The boxes of the element and everything in it, generated ones included.
+// The boxes of the element and everything in it, with text and generated ones.
 function boxes(el) {
-  const found = []
+  const text = document.createRange()
+  text.selectNodeContents(el)
+  const found = [...text.getClientRects()]
   for (const node of [el, ...el.querySelectorAll('*')]) {
     found.push(node.getBoundingClientRect())
     for (const child of InspectorUtils.getChildrenForNode(node, true, false))
@@ -207,14 +207,30 @@ function holds(scroller, found) {
   return scroller.scrollLeft < 0 || found.some(b => b.right + x >= scroller.scrollWidth - 1 || b.bottom + y >= scroller.scrollHeight - 1)
 }
 
+// Do the work for one element. If something scrolled after all, put it back in
+// the same task and never measure this element again.
+function unmoved(el, work) {
+  const places = []
+  for (let n = el.parentElement; n; n = n.parentElement)
+    if (n.scrollTop || n.scrollLeft) places.push([n, n.scrollTop, n.scrollLeft])
+  const result = work()
+  root.getBoundingClientRect()
+  for (const [n, top, left] of places) {
+    if (n.scrollTop === top && n.scrollLeft === left) continue
+    n.scrollTo({ top, left, behavior: 'instant' })
+    store.restless.add(el)
+  }
+  return result && !store.restless.has(el)
+}
+
 function candidate(anim, all) {
   const el = anim.effect?.target
-  // Reading the element would cancel its transitions, even a paused one.
+  if (store.restless.has(el)) return null
   if (!(anim instanceof window.CSSAnimation) || !el?.isConnected || anim.effect.pseudoElement) return null
   if (el.getRootNode() !== document || el === document.documentElement || el === document.body) return null
   if (!(el instanceof window.HTMLElement || (el.localName === 'svg' && !el.ownerSVGElement))) return null
   if (all.some(a => a !== anim && a.effect?.target && (el.contains(a.effect.target) || a.effect.target.contains(el)))) return null
-  if (el.getAnimations().length !== 1 || anim.effect.composite !== 'replace') return null
+  if (el.getAnimations().length !== 1 || anim.effect.composite !== 'replace' || anim.startTime === null) return null
   if (el.querySelector('iframe,embed,object') || el.querySelectorAll('*').length > 64) return null
   const timing = anim.effect.getComputedTiming()
   const { duration, delay, endDelay, iterations, iterationStart, progress } = timing
@@ -225,6 +241,11 @@ function candidate(anim, all) {
   if (frames.some(f => Object.keys(f).some(k => !known.has(k)) || !['auto', 'replace'].includes(f.composite))) return null
   const moves = frames.some(f => f.transform !== undefined)
   const style = getComputedStyle(el)
+  // Measuring the element would start its transitions.
+  if (style.transitionDuration.split(', ').some(t => t !== '0s')) return null
+  // These rules win over the animation.
+  const rules = [el.style, ...InspectorUtils.getMatchingCSSRules(el).map(rule => rule.style)]
+  if (rules.some(s => s?.getPropertyPriority('transform') || s?.getPropertyPriority('opacity'))) return null
   // Its own numbers mean something else then.
   if (el.currentCSSZoom !== 1 || !['view-box', 'border-box'].includes(style.transformBox)) return null
   if (style.animationComposition.split(', ').some(c => c !== 'replace')) return null
@@ -245,8 +266,10 @@ function candidate(anim, all) {
     if (n === el) continue
     if (!none(s, 'transform', 'translate', 'scale', 'rotate', 'offsetPath', 'filter', 'clipPath', 'maskImage', 'perspective')) return null
     if (s.opacity !== '1' || s.mixBlendMode !== 'normal') return null
-    if (n === document.body || (s.overflowX === 'visible' && s.overflowY === 'visible')) continue
     if (holds(n, found)) return null
+    // The body usually lends its overflow to the page.
+    const lent = n === document.body && getComputedStyle(document.documentElement).overflowX === 'visible'
+    if (lent || (s.overflowX === 'visible' && s.overflowY === 'visible')) continue
     const r = n.getBoundingClientRect()
     const l = r.left + n.clientLeft, t = r.top + n.clientTop
     clip = common(clip, [l, t, l + n.clientWidth, t + n.clientHeight])
@@ -317,17 +340,14 @@ function picture(item, budget) {
 
 // Nothing may lie above the element on its way. Paint it over the whole page
 // in black and in white. A pixel that is not both belongs to something else.
-function clear(item) {
+function clear(item, pinned) {
   const way = reach(item.keyframes, item.box, item.origin)
   if (!way) return false
   item.way = common(way.box, item.clip.map(Math.round))
   const places = [item.spot, item.way].filter(area)
   if (!area(item.way) || places.some(p => area(p) > innerWidth * innerHeight)) return false
   // The viewer draws pinned elements above everything else.
-  const [l, t, r, b] = item.way
-  for (const node of utils.nodesFromRect(l, t, 0, r - l, b - t, 0, true, true, false))
-    for (let n = node.nodeType === 1 ? node : parent(node); n; n = parent(n))
-      if (['fixed', 'sticky'].includes(getComputedStyle(n).position)) return false
+  if (pinned.some(r => area(common(item.way, outward([r.left, r.top, r.right, r.bottom]))))) return false
   const all = (filter, colour, value) =>
     styled(plane(item, colour, filter), () =>
       places.every(place => {
@@ -338,6 +358,19 @@ function clear(item) {
       })
     )
   return all(DARK, BLACK, 0) && all(LIGHT, WHITE, 255)
+}
+
+// Everything that is or lies in a pinned element, as map() looks for it.
+function pinnedBoxes() {
+  const known = new Map([[root, false]])
+  const pinned = el => {
+    if (!el) return false
+    if (!known.has(el)) known.set(el, pinned(parent(el)) || ['fixed', 'sticky'].includes(getComputedStyle(el).position))
+    return known.get(el)
+  }
+  for (const node of utils.nodesFromRect(0, 0, 0, innerWidth, innerHeight, 0, true, true, false))
+    pinned(node.nodeType === 1 ? node : parent(node))
+  return [...known].filter(([, yes]) => yes).map(([el]) => el.getBoundingClientRect())
 }
 
 function above(a, b) {
@@ -371,22 +404,20 @@ function playback(wanted) {
   let items = all.length > 64 ? [] : all.map(anim => candidate(anim, all)).filter(Boolean).slice(0, PLAYED)
   if (!items.length && !masked) return motion.play(window, []), []
   if (items.length) {
+    const pinned = pinnedBoxes()
     mask(items)
-    styled(items.map(i => i.selector).join(',') + '{transition:none!important}', () => {
-      root.getBoundingClientRect()
-      let budget = (innerWidth * innerHeight) / 2
-      items = items.filter(item => {
-        if (!picture(item, budget) || !clear(item)) return false
-        budget -= area(item.spot)
-        return true
-      })
-      // From the bottom up: next comes one that lies above none of the others.
-      const over = new Map(items.map(a => [a, items.filter(b => a !== b && area(common(a.way, b.way)) && above(a, b))]))
-      const sorted = []
-      while (sorted.length < items.length)
-        sorted.push(items.find(a => !sorted.includes(a) && over.get(a).every(b => sorted.includes(b))) ?? items.find(a => !sorted.includes(a)))
-      items = sorted
+    let budget = (innerWidth * innerHeight) / 2
+    items = items.filter(item => {
+      if (!unmoved(item.el, () => picture(item, budget) && clear(item, pinned))) return false
+      budget -= area(item.spot)
+      return true
     })
+    // From the bottom up: next comes one that lies above none of the others.
+    const over = new Map(items.map(a => [a, items.filter(b => a !== b && area(common(a.way, b.way)) && above(a, b))]))
+    const sorted = []
+    while (sorted.length < items.length)
+      sorted.push(items.find(a => !sorted.includes(a) && over.get(a).every(b => sorted.includes(b))) ?? items.find(a => !sorted.includes(a)))
+    items = sorted
   }
   mask(items)
   root.getBoundingClientRect()
@@ -397,6 +428,8 @@ function playback(wanted) {
     origin: [origin[0] - box[0], origin[1] - box[1]],
     clip: [clip[0], clip[1], clip[2] - clip[0], clip[3] - clip[1]],
     timing: [...numbers.slice(0, 7), anim.currentTime],
+    // Only changes when the page moves the animation in time.
+    clock: anim.startTime,
     keyframes,
     image,
   }))
