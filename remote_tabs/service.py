@@ -41,10 +41,24 @@ UNUSED_SECONDS = 4 * 60 * 60
 # An update may restart Firefox under tabs nobody used for this long. They come
 # back at the same addresses.
 QUIET_SECONDS = 10 * 60
+# An update that tabs in use hold back goes ahead at this hour of the night.
+NIGHT = "03:00"
+# Firefox knows every time zone. The worker has no such data of its own.
+NIGHTFALL = """const [timeZone, night] = arguments
+const clock = new Intl.DateTimeFormat("en-GB", { timeZone, hour: "2-digit", minute: "2-digit", hourCycle: "h23" })
+let at = Math.floor(Date.now() / 900000) + 1
+while (clock.format(at * 900000) !== night) at++
+return at * 900"""
 # The owner can open the address of a lost page again for this long.
 LOST_SECONDS = 30 * 24 * 60 * 60
 LOST_TABS = 100
 NO_WEBGL = "This Browser cannot draw WebGL. Pages that need it stay empty."
+# What a restart took from a page that came back, for its agent.
+LOST = {
+    "text": "Browser was restarted and this page loaded again. Text typed before that is gone.",
+    "private": "Browser was restarted and this page loaded again. The person's private sign-in on it was interrupted.",
+    "page": "Browser was restarted and this page loaded again. A sent form, an open question or a download can be gone.",
+}
 # Shorter than the driver connection, the broker and its clients wait.
 CLEAR_SECONDS = 20
 # Control replies never wait for pixels. Large frames wait while this many
@@ -193,9 +207,11 @@ def holding(record):
 
 
 def load_kept(path):
-    # The tabs an update left behind, and the worker they belong to.
+    # The tabs a restart left behind, and the worker they belong to.
     try:
         kept = json.loads(path.read_text())
+        # Held tabs are listed apart, because an earlier worker would hand them to the agent.
+        kept["tabs"] += kept.get("held", [])
         for item in kept["tabs"]:
             uuid.UUID(item["tab"])
             if item["url"]:
@@ -207,6 +223,10 @@ def load_kept(path):
             if "returned" in item:
                 name(item["returned"], REQUEST_NAME)
             keeps(item)
+            if item.setdefault("lost", None) not in (None, *LOST):
+                item["lost"] = "page"
+            if "controller" in item:
+                item["owner"], item["private"]
             if item["peer"] == PERSONAL:
                 # An earlier worker keeps the page without this part. Then any owner device can take it.
                 nobody = dict(zip(("peer", "environment", "thread"), binding(item)), controller="owner", owner=None)
@@ -297,6 +317,9 @@ class SharedPage(Page):
         self.news = False
         # A tab that opens before this moment came from a middle click.
         self.behind = 0
+        # What an earlier restart took from this page, until somebody uses it again,
+        # and what the restart that is being prepared will take.
+        self.lost = self.losing = None
         self.held = None
         # Who held the page before, and until when in milliseconds.
         self.holders = collections.deque(maxlen=16)
@@ -430,6 +453,10 @@ class Service(Home):
         self.draining = False
         # This drain keeps the tabs. Nobody may use them until it ends.
         self.keeping = False
+        # When the next night begins for the owner, in seconds since the epoch.
+        self.night = None
+        # Firefox said last time that a tab nobody uses would lose something.
+        self.stuck = False
         # Kept tabs whose addresses load once a broker is here and opens are admitted.
         self.returning = collections.deque()
         self.active = None
@@ -451,7 +478,8 @@ class Service(Home):
         self.uploads = Uploads(state)
         super().__init__(state, browser, Broker)
         for item in kept:
-            same = {k: item[k] for k in ("tab", "origin", "title", "opener", "replaces", "returned") if k in item}
+            same = ("tab", "origin", "title", "opener", "replaces", "returned", "controller", "owner", "private")
+            same = {k: item[k] for k in same if k in item}
             own = dict(item["personal"]) if item["peer"] == PERSONAL else {}
             person = own.pop("person", None)
             self.reserve(
@@ -463,6 +491,7 @@ class Service(Home):
                 page.person, page.asleep = person, item["url"]
             page.layout = item["size"]
             page.fields = item["fields"]
+            page.lost = item["lost"]
             page.touched -= QUIET_SECONDS
             page.acted -= QUIET_SECONDS
             self.remember(item["tab"], item["url"])
@@ -536,24 +565,33 @@ class Service(Home):
             del self.addresses[tab]
         store(self.address_file, self.addresses)
 
-    def quiet(self):
-        """Whether nobody uses any tab, as far as the catalog knows."""
+    def holds_back(self):
+        """Why a restart would disturb somebody, as far as the catalog knows."""
         late = time.monotonic() - QUIET_SECONDS
         busy = {job.tab for job in self.jobs}
         busy |= {self.active} | self.loading.keys() | self.uploads.open.keys()
+        reasons = set()
         if any(job.kind == "signins" for job in self.jobs):
-            return False
+            reasons.add("busy")
         returning = {job.tab for job in self.returning}
-        return all(
-            tab in returning
-            or record["state"] == "live"
-            and tab not in busy
-            and self.pages[tab].acted < late
-            and not reserved(record)
-            and not record["edited"]
-            and binding(record) not in self.runs
-            for tab, record in self.records.items()
-        )
+        for tab, record in self.records.items():
+            if tab in returning:
+                continue
+            if record["state"] != "live" or tab in busy:
+                reasons.add("busy")
+            if self.pages[tab].acted >= late:
+                reasons.add("used")
+            if record["private"]:
+                reasons.add("private")
+            if record["edited"]:
+                reasons.add("text")
+            if binding(record) in self.runs:
+                reasons.add("agent")
+        return reasons
+
+    def quiet(self):
+        """Whether nobody uses any tab, as far as the catalog knows."""
+        return not self.holds_back()
 
     def can_leave(self, until):
         """Ask Firefox whether every quiet tab can leave. Under the browser lock."""
@@ -567,6 +605,7 @@ class Service(Home):
             for tab, page in pages:
                 url = self.leave(page)
                 if not url or time.monotonic() > until:
+                    self.stuck = not url
                     return False
                 with self.guard:
                     if tab in self.records:
@@ -576,23 +615,57 @@ class Service(Home):
         except (ConnectionError, TimeoutError):
             self.firefox_stopped()
             return False
+        self.stuck = False
         return True
+
+    def weigh(self, until):
+        """Note what a restart now would take from each page. Under the browser lock."""
+        with self.guard:
+            pages = [(tab, page) for tab, page in self.pages.items() if page.handle]
+        for tab, page in pages:
+            url, losing = None, "page"
+            # A page that hangs answers late. The others then count as lost in part.
+            if not (self.stopping or self.failed) and time.monotonic() < until:
+                try:
+                    url = self.leave(page)
+                    if url:
+                        losing = None
+                    elif self.edits(page).get("draft"):
+                        losing = "text"
+                except BrowserError:
+                    pass
+                except (ConnectionError, TimeoutError):
+                    self.firefox_stopped()
+            with self.guard:
+                record = self.records.get(tab)
+                if not record:
+                    continue
+                if url:
+                    self.remember(tab, url)
+                elif record["edited"]:
+                    losing = "text"
+                page.losing = "private" if record["private"] else losing
 
     def keep(self):
         # Written while nothing can use these tabs any more, and deleted before
         # the first of them loads. A crash never brings back an older list.
         same = ("tab", "partition", "origin", "title", "generation", "opener", "replaces", "returned")
-        tabs = []
+        tabs, held = [], []
+        returning = {job.tab for job in self.returning}
         for tab, record in self.records.items():
+            if record["state"] != "live" and tab not in returning:
+                continue  # Its page never arrived.
             page = self.pages[tab]
             layout = self.browser.layouts.get(page.id) if page.handle else page.layout
             peer, environment, thread = page.key
             own = {}
             if record.get("personal"):
                 # Kept apart, so that an earlier worker gives the page to no thread.
-                held = ("peer", "environment", "thread", "controller", "owner")
-                own["personal"] = {k: record[k] for k in held} | {"person": page.person}
-            tabs.append(dict(
+                keys = ("peer", "environment", "thread", "controller", "owner", "private")
+                own["personal"] = {k: record[k] for k in keys} | {"person": page.person}
+            elif record["controller"] == "owner":
+                own = holding(record)
+            (held if "controller" in own else tabs).append(dict(
                 {k: record[k] for k in same if k in record},
                 peer=peer,
                 environment=environment,
@@ -602,8 +675,9 @@ class Service(Home):
                 size=layout and layout.size,
                 pinned=bool(layout and layout.pinned),
                 fields=page.fields,
+                lost=page.losing or page.lost,
             ))
-        kept = dict(worker=self.worker, revision=self.revision, tabs=tabs, closed=list(self.closed))
+        kept = dict(worker=self.worker, revision=self.revision, tabs=tabs, held=held, closed=list(self.closed))
         store(self.kept_file, kept)
 
     def bring_back(self):
@@ -834,19 +908,25 @@ class Service(Home):
             conn.send(reply)
 
     def maintenance(self, q):
-        if q.get("action") != "drain" or q.get("unused") is not True:
+        force = q.get("force") is True
+        if q.get("action") != "drain" or not (force or q.get("unused") is True):
             return self.admit(q)
         # The caller gives up later than this, so it never misses a drain.
         until = time.monotonic() + 5
         if not self.lock.acquire(timeout=2):
-            return self.admit(q)
+            if force:
+                self.weigh(0)  # Firefox is busy with a page and can't be asked.
+            return self.admit(q, force=force)
         try:
+            if force:
+                self.weigh(until)
+                return self.admit(q, force=True)
             # Firefox does nothing else between its answers and the drain.
             return self.admit(q, self.can_leave(until) and time.monotonic() < until)
         finally:
             self.lock.release()
 
-    def admit(self, q, unused=False):
+    def admit(self, q, unused=False, force=False):
         with self.guard:
             returning = {job.tab for job in self.returning}
             live = sorted(t for t, r in self.records.items() if r["state"] == "live" or t in returning)
@@ -854,12 +934,13 @@ class Service(Home):
             digest = hashlib.sha256("\n".join(live).encode()).hexdigest()
             action = q.get("action")
             reply = {}
-            if action == "drain" and "unused" in q:
-                if unused and not pending and self.quiet():
+            if action == "drain" and (force or "unused" in q):
+                if force or unused and not pending and self.quiet():
                     self.draining = self.keeping = True
-                    for job in self.waiting:
+                    for job in [*self.waiting, *(job for job in self.jobs if job.kind == "command")]:
                         self.refuse(job, "updating")
                     self.waiting.clear()
+                    self.jobs = collections.deque(job for job in self.jobs if job.kind != "command")
             elif action == "drain":
                 # Bind a restart to the displayed set, or to an idle worker.
                 expected = q.get("tabSet")
@@ -867,15 +948,20 @@ class Service(Home):
                     self.draining = True
             elif action == "release":
                 self.draining = self.keeping = False
+                for page in self.pages.values():
+                    page.losing = None
                 self.bring_back()
             elif action not in ("status", "shutdown"):
                 reply["refused"] = "request"
+            reasons = self.holds_back()
             reply.update(
                 liveTabs=len(live),
                 pendingOpens=pending,
                 tabSet=digest,
                 draining=self.draining,
-                unused=self.quiet(),
+                unused=not reasons,
+                holds=sorted(reasons) or ["page"] * (self.stuck and bool(live)),
+                night=self.night,
                 webgl=self.browser.webgl,
             )
         if "id" in q:
@@ -1243,6 +1329,7 @@ class Service(Home):
         # A tab that the page opened earlier may not be listed yet.
         page.holders.append((now, holding(record)))
         page.person = changes.get("owner") or page.person
+        page.acted = time.monotonic()
         record.update(changes, generation=record["generation"] + 1)
         self.touch(record)
         self.remember(tab)
@@ -1333,6 +1420,8 @@ class Service(Home):
         if revision != self.scope_revision:
             self.settle(entry, "refused", "stale")
             return {"refused": "stale", "outcome": "refused", "settings": self.settings()}, None
+        if place["timeZone"] != self.locale["timeZone"]:
+            self.night = None  # close_unused() looks again.
         self.store_settings(value["scope"], place)
         self.settle(entry, "done")
         return {"outcome": "done", "settings": self.settings()}, None
@@ -1447,10 +1536,23 @@ class Service(Home):
             except (ConnectionError, TimeoutError):
                 self.firefox_stopped()
 
+    def look_ahead(self):
+        """Learn when the next night begins, once the last one has."""
+        with self.lock:
+            if self.stopping or self.failed or self.night and time.time() < self.night:
+                return
+            for zone in dict.fromkeys((self.locale["timeZone"], None)):
+                # Firefox may not know the zone. Then UTC counts.
+                with contextlib.suppress(BrowserError):
+                    self.night = self.browser.window(NIGHTFALL, zone or "UTC", NIGHT)
+                    return
+
     def close_unused(self):
-        # A forgotten page would hold back every update and keep its memory.
+        # A forgotten page would keep its memory.
         # A watched page counts as used, because its viewer keeps asking for it.
         while True:
+            with contextlib.suppress(ConnectionError, TimeoutError):
+                self.look_ahead()
             with self.guard:
                 if self.guard.wait_for(lambda: self.stopping, UNUSED_SECONDS / 60):
                     return
@@ -2428,6 +2530,9 @@ class Service(Home):
                             # An agent reads these like messages of the page's console.
                             now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
                             meta.setdefault("errors", []).append({"level": "warn", "text": NO_WEBGL, "timestamp": now})
+                        if job.page.lost:
+                            now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                            meta.setdefault("errors", []).append({"level": "warn", "text": LOST[job.page.lost], "timestamp": now})
                         if meta["url"].startswith("https:") and (form := self.offer(job)):
                             meta["signIn"] = form
                     if job.q["op"] == "inspect" and job.q.get("includeDownloads") is True and page.handle:
@@ -2505,6 +2610,11 @@ class Service(Home):
             if job.kind != "close":
                 job.page.note_edits(meta)
             record = self.records.get(job.tab)
+            if job.kind == "command":
+                if job.control and job.q["op"] != "attach" and outcome == "done":
+                    job.page.lost = None  # Whoever has the page goes on with it.
+                elif job.who["role"] == "owner" and job.page.lost:
+                    meta["lost"] = job.page.lost
             if job.kind == "command" and job.q["op"] == "grab":
                 # A page that only draws on a canvas is noticed late otherwise.
                 for waiting in self.waiting:

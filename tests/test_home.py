@@ -2,6 +2,7 @@
 """Exercise the broker socket and Firefox containers using an offline site."""
 
 import base64
+import datetime
 import io
 import itertools
 import json
@@ -13,6 +14,7 @@ import threading
 import time
 import unittest
 import zipfile
+import zoneinfo
 from contextlib import ExitStack, contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -3179,6 +3181,47 @@ class HomeTest(unittest.TestCase):
             self.assertEqual((text["url"], text["size"]), (self.url + "sent", size))
             self.assertIn("Count 7", text["text"])
         self.assertEqual(Site.posts, ["/post", "/redirect"])
+
+    def test_forced_update_names_what_is_lost(self):
+        """A forced update must bring back every page at its address, never send a form again, name what is gone, and begin at 3:00 where the owner is."""
+        Site.posts.clear()
+        owner = {"role": "owner", "peer": "phone"}
+        with self.broker() as (home, call, agent, command):
+            who = agent("host", "a")
+            plain, typed, sent = [call("open", url=self.url, **{"as": who})["tab"] for _ in range(3)]
+            scene = command(who, typed, op="inspect")
+            field = next(x for x in scene["controls"] if x["name"] == "Draft")
+            click = {k: field[k] for k in ("x", "v", "id")}
+            command(who, typed, 1, op="point", rev=scene["rev"], y=scene["y"], frame=0, metadataOnly=True, **click)
+            edit = dict(op="edit", id=field["id"], value="Note", start=0, end=0)
+            self.assertTrue(command(who, typed, 1, rev=scene["rev"], frame=0, metadataOnly=True, **edit).get("edited"))
+            page = home.pages[sent]
+            with home.lock:
+                select(home.browser, page.handle, page.id)
+                home.browser.content("""const f = document.body.appendChild(document.createElement('form'))
+                    f.method = 'post'; f.action = '/post'; f.submit()""")
+            until = time.monotonic() + 5
+            while command(who, sent, op="inspect").get("url") != self.url + "post" and time.monotonic() < until:
+                time.sleep(0.05)
+            for zone in ("Europe/Warsaw", "Asia/Kolkata", "Not/AZone"):
+                home.locale, home.night = dict(home.locale, timeZone=zone), None
+                home.look_ahead()
+                known = zoneinfo.ZoneInfo("UTC" if zone.startswith("Not") else zone)
+                night = datetime.datetime.fromtimestamp(home.night, known)
+                self.assertEqual((night.hour, night.minute), (3, 0))
+                self.assertTrue(0 < home.night - time.time() <= 25 * 3600)
+            self.assertFalse(home.maintenance(dict(action="drain", unused=True))["draining"])
+            self.assertTrue(home.maintenance(dict(action="drain", unused=True, force=True))["draining"])
+
+        with self.broker() as (home, call, agent, command):
+            who = agent("host", "a")
+            for tab, url, lost in ((plain, "", None), (typed, "", "text"), (sent, "post", "page")):
+                seen = command(who, tab, op="inspect")
+                self.assertEqual(seen["url"], self.url + url)
+                notes = [e["text"] for e in seen.get("errors", []) if e["text"] in service.LOST.values()]
+                self.assertEqual(notes, [service.LOST[lost]] if lost else [])
+                self.assertEqual(command(owner, tab, op="attach").get("lost"), lost)
+        self.assertEqual(Site.posts, ["/post"])
 
     def test_locale_and_time_zone(self):
         """Pages must see the owner's whole language list and time zone in requests, frames and workers, also after a worker restart, while open tabs keep their time zone."""

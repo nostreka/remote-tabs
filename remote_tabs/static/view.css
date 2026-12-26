@@ -512,6 +512,7 @@ svg {
   font-size: 14px;
 }
 #upload,
+#lost,
 #blocked {
   position: absolute;
   z-index: 5;
@@ -533,6 +534,7 @@ svg {
   font-size: 14px;
 }
 #uploading,
+#lost p,
 #blocked p {
   grid-column: 1 / -1;
   margin: 0;
@@ -554,6 +556,7 @@ svg {
   min-height: 36px;
 }
 #choose,
+#noted,
 #allow {
   grid-column: 3;
   min-height: 36px;
@@ -561,6 +564,7 @@ svg {
   color: #fff;
 }
 #choose:hover:not(:disabled),
+#noted:hover:not(:disabled),
 #allow:hover:not(:disabled) {
   background: #0c4138;
 }

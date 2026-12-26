@@ -7,7 +7,7 @@ import { Editor } from './editor.js'
 import { Grab, touchAreas } from './grab.js'
 import { KeptField } from './kept.js'
 import { Finder, PageSelection, paintSelection, previewSelection } from './text.js'
-import { showBlocked, showQuestion } from './question.js'
+import { showBlocked, showLost, showQuestion } from './question.js'
 import { pageKey } from './rich.js'
 import { isInput, Settle } from './settle.js'
 import { acceptFiles, pageChanged, showPicker } from './uploads.js'
@@ -633,6 +633,7 @@ async function perform(q, foreground, draft) {
       ask(r.dialog)
       showPicker(r.picker)
       showBlocked(r.blocked, () => enqueue({ op: 'popups' }))
+      showLost(r.lost)
       if (signIn) tellSignIn(r)
     }
     if (r.empty || r.unsized) asked = undefined
