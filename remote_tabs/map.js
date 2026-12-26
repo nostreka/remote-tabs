@@ -64,6 +64,7 @@ function movedTargets() {
   store.targets = null
   if (!targets) return false
   for (const [node, before] of targets) {
+    if (played(node)) continue
     const after = node.getClientRects()
     if (before.length !== after.length) return true
     for (let i = 0; i < before.length; i++) {

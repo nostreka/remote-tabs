@@ -12,7 +12,15 @@ One request can run in Firefox while the previous reply crosses the network. The
 
 ## Changes
 
-Firefox reports every paint through a pipe, so a quiet page costs almost nothing and a change is captured at once. The service keeps two requests from each viewer waiting, and four while a person drags something in the page. While one reply travels, the next frame of an animation is already on its way. Firefox reports nothing when a page only draws on a canvas. A counter in each page process shows it, read every 50 ms on a lively page and every 250 ms on a quiet one. A canvas that a worker draws stays unnoticed until something else changes. A repaint without a visible difference sends nothing. An endless animation is limited to two thirds of a core and 4 MB/s after a short burst, until the next input.
+Firefox reports every paint through a pipe, so a quiet page costs almost nothing and a change is captured at once. The service keeps two requests from each viewer waiting, and four while a person drags something in the page. While one reply travels, the next frame of an animation is already on its way. Firefox reports nothing when a page only draws on a canvas. A counter in each page process shows it, read every 50 ms on a lively page and every 250 ms on a quiet one. A canvas that a worker draws stays unnoticed until something else changes. A repaint without a visible difference sends nothing. An endless animation that the viewer cannot play is limited to two thirds of a core and 4 MB/s after a short burst, until the next input.
+
+## Animations
+
+A CSS animation that only changes `transform` or `opacity` [plays in the viewer](../remote_tabs/static/play.js) at its full refresh rate. The host sends the element once as a lossless PNG with transparency, along with its keyframes and timing. These are numbers, and the viewer checks each one before it builds the animation. No style or script of the site gets there.
+
+The host [masks the element](../remote_tabs/play.js) in its own pictures, so whatever differs between two of them is a change of the page. Firefox moves the element in its compositor and paints nothing meanwhile. A paint therefore means that something else changed, wherever that was, and the host looks at once. Looking repaints such a page as well. Its style counters tell this echo from a change, and a look every second catches a change that coincides with one.
+
+An element stays in the pictures of the host if the viewer could show it differently. Before each picture the host paints the element’s plane over everything in black and in white, along the whole way of the animation. If anything lies above, pinned or not, some pixel is neither. The same goes for a rounded clip, a parent with its own effect, a child that also moves, an element with its own transitions, pseudo-elements and elements in frames or shadow roots. When the animation ends, the mask goes and the next picture shows where the element stopped. An agent’s picture and a viewer that cannot play always get the whole page. A page that never stops changing gets ordinary pictures too, once measuring its elements takes a quarter of the time.
 
 ## WebGL
 

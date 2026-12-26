@@ -42,6 +42,11 @@ if (!this.state || this.state.doc !== document) {
     photos: 0,
     fresh: new WeakMap(),
     trees: new WeakSet([document]),
+    masked: new Set(),
+    restless: new WeakSet(),
+    spent: 0,
+    measured: 0,
+    mask: null,
   }
   document.addEventListener('load', loadedPhoto, true)
 }
@@ -206,6 +211,7 @@ function status() {
     paint: utils.paintCount,
     // Also counts what a page draws on a canvas. The one above does not.
     drawn: utils.lastTransactionId,
+    moving: motion.moving(window),
     framed: window.browsingContext.children.length > 0,
     loads: store.loads,
     photos: store.photos,
@@ -923,9 +929,15 @@ function run(q) {
   if (!root || (!document.body && document.readyState === 'loading')) return null
   if (q.op === 'state' || q.op === 'verify' || q.op === 'map' || q.op === 'edits') {
     try {
-      if (q.op === 'state') return status()
+      if (q.op === 'state') {
+        const played = q.play === undefined ? {} : { played: playback(q.play) }
+        return { ...status(), ...played }
+      }
       if (q.op === 'verify') return { ...status(), moved: movedTargets() }
-      if (q.op === 'map') return map(q)
+      if (q.op === 'map') {
+        if (q.play === false) playback(false)
+        return map(q)
+      }
       return { rev: revision(), draft: hasEdits() }
     } finally {
       cardFields = null

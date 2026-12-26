@@ -241,6 +241,7 @@ svg {
 #pins,
 #hint,
 #live,
+#played,
 #progress,
 #scrollbar {
   pointer-events: none;
@@ -248,12 +249,17 @@ svg {
 #strips canvas,
 .backdrop,
 #live,
+#played,
+#played *,
 #hint,
 .pin,
 #edit {
   position: absolute;
   left: 0;
   top: 0;
+}
+#played div {
+  overflow: hidden;
 }
 #strips canvas,
 #live {

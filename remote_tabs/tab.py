@@ -54,6 +54,26 @@ def sample():
     return "data:text/html;base64," + base64.b64encode(data).decode()
 
 
+def with_played(answer, data, items, known, since):
+    """Add the animations that the viewer plays, with every picture it does not have yet."""
+    payload, played = [data], []
+    for item in items:
+        numbers = {k: item[k] for k in ("id", "box", "origin", "clip", "clock", "keyframes")}
+        *timing, at = item["timing"]
+        at += (time.monotonic() - since) * 1000 * timing[-1]
+        size = 0
+        if known.get(item["id"]) != item["image"]:
+            png = base64.b64decode(item["image"], validate=True)
+            size = len(png)
+            payload.append(png)
+        played.append(dict(numbers, timing=[*timing, at], size=size))
+    return dict(answer, played=played), b"".join(payload)
+
+
+def without_time(items):
+    return [dict(item, timing=item["timing"][:-1]) for item in items]
+
+
 def with_underlay(answer, data, meta):
     under = meta.pop("under", None)
     if under is None:
@@ -77,6 +97,8 @@ class Tab:
         self.serial = 0
         self.shape = browser.layout.shape
         self.thread = False
+        # Whether the viewer can play animations by itself, and what it plays now.
+        self.plays = False
         # Whether the last request reached the document. A later failure or
         # refusal then leaves its outcome unknown rather than refused.
         self.acted = False
@@ -95,6 +117,7 @@ class Tab:
         self.partial = False
         # What frames from other sites had painted in the last delivered picture.
         self.framed = 0
+        self.played = []
 
     @property
     def row(self):
@@ -255,9 +278,12 @@ class Tab:
         for attempt in range(2):
             # Firefox rasterizes the page while the page itself maps its
             # targets. Only a narrow band has to wait for the map.
-            before = self.inspect()
+            before = self.inspect(play=self.plays)
+            since = time.monotonic()
+            played = before.pop("played")
             fresh = reset or before["rev"] != self.rev
-            early = not self.band or attempt or fresh or not self.narrow(q)
+            steady = without_time(played) == without_time(self.played)
+            early = not self.band or attempt or fresh or not steady or not self.narrow(q)
             if early:
                 self.gecko.capture(before["rev"])
             meta = self.inspect(
@@ -271,10 +297,10 @@ class Tab:
             if early:
                 # The picture is as old as this state. A target that moved since
                 # causes a paint, and the next look brings both together again.
-                meta.update({k: before[k] for k in ("paint", "loads", "drawn")})
+                meta.update({k: before[k] for k in ("paint", "loads", "drawn", "moving")})
             reset = reset or rev != self.rev
             refresh_top = not y and (reset or refresh_top or 0 in meta["stale"])
-            band = self.animation_band(q, meta) if not (attempt or reset) else None
+            band = self.animation_band(q, meta) if steady and not (attempt or reset) else None
             top, h = band or (0, height)
             try:
                 if early and not band and (before["rev"], before["y"]) == (rev, y):
@@ -328,9 +354,10 @@ class Tab:
                     end = min(height, (max(p[1] + p[4] for p in patches) + density - 1) // density + 12)
                     if end - first <= 128:
                         self.band = (first, end - first)
-            if "wait" in q and source == "frame" and not (patches or shift or followed or meta["stale"]):
+            still = steady and not (patches or shift or followed or meta["stale"])
+            if "wait" in q and source == "frame" and still:
                 # Firefox painted the same picture again. Keep waiting.
-                quiet = ("paint", "loads", "photos", "drawn")
+                quiet = ("paint", "loads", "photos", "drawn", "moving")
                 if all(self.state.get(k) == v for k, v in meta.items() if k not in quiet):
                     self.state, self.framed = meta, framed
                     return dict(unchanged=True, rev=rev), b""
@@ -358,7 +385,10 @@ class Tab:
                 )
             if refresh_top:
                 answer.update(strip=self.remember(0, raw, meta["height"]))
-            return with_underlay(answer, data, meta)
+            answer, data = with_underlay(answer, data, meta)
+            known = {item["id"]: item["image"] for item in self.played} if source == "frame" else {}
+            self.played = played
+            return with_played(answer, data, played, known, since) if self.plays else (answer, data)
         return {"refused": "moved"}, b""
 
     def strip(self, q):
@@ -372,7 +402,7 @@ class Tab:
             self.acted = True
             self.gecko.run("scroll", rev=self.rev, y=q["follow"], immediate=True)
         for _ in range(2):
-            meta = self.inspect("map", top=top, privateInput=q.get("privateInput", False))
+            meta = self.inspect("map", top=top, play=self.plays, privateInput=q.get("privateInput", False))
             if meta["rev"] != self.rev:
                 return {"refused": "changed"}, b""
             h = min(height, meta["height"] - top)
@@ -468,6 +498,7 @@ class Tab:
             if not self.thread:
                 return {"refused": "expired"}, b""
             self.encode.jxl = q["jxl"]
+            self.plays = q.get("play", False)
             return self.viewport(q, reset=True)
         if op not in ("go", "sample") and q["rev"] != self.rev:
             # A reset may have been lost during a redirect. A stale sync can
@@ -478,6 +509,7 @@ class Tab:
         if op in NAVIGATION:
             if op in ("go", "sample"):
                 self.encode.jxl = q.get("jxl", False)
+                self.plays = q.get("play", False)
                 self.thread = q.get("thread", False)
             self.acted = True
             self.navigation = q
@@ -502,6 +534,7 @@ class Tab:
                     self.state[k] == s[k]
                     for k in ("paint", "loads", "drawn", "height", "locked", "y", "url", "title", "loading")
                 )
+                and not s["moving"]
                 and not (s["framed"] and self.gecko.frames() != self.framed)
             ):
                 return dict(unchanged=True, rev=self.rev), b""

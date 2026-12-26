@@ -152,6 +152,7 @@ class Page:
             info["found"] = state["found"]
         if not snapshot:
             return info, b""
+        tab.inspect(play=False)  # The picture shows moving elements where they are.
         raw = tab.gecko.image(tab.rev)
         return info, tab.encode.patches(raw, single_png=True)[1]
 
@@ -343,7 +344,7 @@ class Home(socketserver.ThreadingUnixStreamServer):
             shape = layout.shape
             self.resize(layout, layout.view, whole=True)
             if layout.shape != shape:
-                q = dict(op="attach", jxl=page.jxl)
+                q = dict(op="attach", jxl=page.jxl, play=page.tab.plays)
                 q.update({"privateInput": True} if private else {})
                 q.update({} if data else {"metadataOnly": True})
                 result = {k: v for k, v in meta.items() if k in ("focus", "rich", "draft", "tabstop")}
@@ -401,7 +402,7 @@ class Home(socketserver.ThreadingUnixStreamServer):
             if op == "resize":
                 if waits:
                     return {"refused": "dialog"}, b""
-                q = dict(q, op="attach", jxl=page.jxl)
+                q = dict(q, op="attach", jxl=page.jxl, play=page.tab.plays)
                 op = "attach"
         if not page.elastic and self.browser.layout.size != (WIDTH, HEIGHT, DPR):
             # A viewer from before tabs had sizes would draw this page wrong.

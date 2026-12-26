@@ -96,6 +96,8 @@ def command(d, size=(WIDTH, HEIGHT)):
         return dict(q, credential=credential)
     if op in ("attach", "resize"):
         q = dict(op=op, jxl=d.get("jxl") is True)
+        if d.get("play") is True:
+            q["play"] = True
         if op == "attach":
             q["fit"] = d.get("fit") is True
             if d.get("room") is None:
@@ -112,6 +114,8 @@ def command(d, size=(WIDTH, HEIGHT)):
         return dict(q, room=room) if op == "attach" else q | room
     if op in ("go", "sample"):
         q = dict(op=op, jxl=d.get("jxl") is True)
+        if d.get("play") is True:
+            q["play"] = True
         if op == "go":
             q["url"] = address(d["url"])
         if d.get("thread") is True:
