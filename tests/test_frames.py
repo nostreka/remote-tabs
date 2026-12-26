@@ -174,6 +174,75 @@ class Frames(unittest.TestCase):
             self.scene = self.page.inspect(False)[0]
             self.assertNotEqual(point["id"], self.point("Open")["id"])
 
+    def person(self, op, private=False, **params):
+        q = command(dict(op=op, rev=self.scene["rev"], frame=0, y=self.scene["y"], **params))
+        return self.page.tab.request(dict(q, privateInput=True) if private else q)[0]
+
+    def test_click_overtakes_scroll(self):
+        """A person's click in a frame must reach what they saw, even if Firefox is still at another position."""
+        scroll = """
+            return arguments[0] === undefined ? scrollY : void window.scrollTo(0, arguments[0])
+        """
+        point = self.point("Open")
+        for start in (140, 900):  # The frame is elsewhere on the screen, then out of sight.
+            with self.subTest(start=start):
+                self.browser.content(scroll, start)
+                self.assertNotIn("refused", self.person("point", **point))
+                self.assertEqual(self.browser.content(scroll), 100)
+        self.scene = self.page.inspect(False)[0]
+        self.assertIn("Clicked", [c["name"] for c in self.scene["controls"]])
+
+        with self.subTest("a question about the same point"):
+            for start in (140, 900):
+                self.browser.content(scroll, start)
+                self.page.tab.inspect("map")
+                self.assertEqual(self.person("hover", x=point["x"], v=point["v"])["hit"]["id"], point["id"])
+
+        with self.subTest("a protected field"):
+            self.browser.content(scroll, 100)
+            boxes = self.page.tab.inspect("map", thread=True, privateInput=True)["boxes"]
+            known = {b[0] for b in self.page.tab.inspect("map", thread=True)["boxes"]}
+            (secret,) = (b for b in boxes if b[0] not in known)
+            field = dict(id=secret[0], x=round(secret[1] + secret[3] / 2), v=round(secret[2] + secret[4] / 2))
+            self.browser.content(scroll, 140)
+            self.assertIn("refused", self.person("point", **field))
+            self.browser.content(scroll, 140)
+            self.assertEqual(self.person("point", private=True, **field)["focus"]["id"], field["id"])
+
+        with self.subTest("the page changes with the scroll"):
+            self.browser.content("""
+                window.scrollTo(0, 140)
+                window.addEventListener('scroll', () => {
+                  document.querySelector('iframe').style.top = '215px'
+                }, { once: true })
+            """)
+            self.assertIn("refused", self.person("point", **point))
+            self.browser.content("""
+                document.querySelector('iframe').style.top = ''
+                window.scrollTo(0, 140)
+                window.addEventListener('scroll', () => {
+                  const cover = document.createElement('div')
+                  cover.style.cssText = 'position:fixed;inset:0;background:white;z-index:5'
+                  document.body.append(cover)
+                }, { once: true })
+            """)
+            self.assertIn("refused", self.person("point", **point))
+
+    def test_stale_top(self):
+        """Measuring the frames for a click must not hide that the cached picture of the top is out of date."""
+        self.browser.content("""
+            document.body.insertAdjacentHTML('afterbegin', '<h1 style="margin:0">Photos</h1>')
+            window.scrollTo(0, 0)
+        """)
+        self.scene = self.page.inspect(False)[0]
+        point = self.point("Open")
+        self.browser.content("""
+            window.scrollTo(0, 140)
+            document.querySelector('h1').style.marginTop = '20px'
+        """)
+        self.assertEqual(self.person("hover", x=point["x"], v=point["v"])["hit"]["id"], point["id"])
+        self.assertEqual(self.page.tab.inspect("map")["stale"], [0])
+
     def test_blank_and_srcdoc_frames(self):
         """Script-filled about:blank (including late-filled and unclosed) and srcdoc frames must work for agents and people."""
         self.browser.content("""

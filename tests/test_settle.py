@@ -869,6 +869,33 @@ class Settle(unittest.TestCase):
             self.assertLess(order().index("sync"), order().index("point"), order())
             v.until(lambda: self.page("return window.wrappedJSObject.clicks") == 1)
 
+    def test_click_after_scrolling_on(self):
+        """Somebody scrolls on before the last scroll is answered, and clicks a button in a frame at once."""
+        inside = self.site("app.one.test") + "inside"
+        Site.pages["/inside"] = """<!doctype html><body style="margin:0"><button style="width:200px;height:60px"
+            onclick="parent.postMessage('clicked', '*')">Press</button>"""
+        Site.pages["/page"] = STYLE + f"""<title>Long</title><body style="height:20000px">
+            <iframe src="{inside}" style="position:absolute;left:40px;top:500px;border:0;width:300px;height:100px"></iframe>
+            <script>clicks = 0; onmessage = e => (clicks += e.data === 'clicked')</script>"""
+        with self.viewer() as v:
+            time.sleep(1)  # Everything near the top has arrived.
+            gate = v.rules["sync"] = threading.Event()
+            began = len(v.sent)
+            scrolls = lambda: [q["y"] for q in v.sent[began:] if q.get("scroll")]
+            try:
+                v.content("document.getElementById('view').scrollTop = 100")
+                v.until(scrolls)
+                v.content("document.getElementById('view').scrollTop = 300")
+                time.sleep(0.3)
+                v.content(TAP, 140, 230)
+                v.until(lambda: any(q["op"] == "point" for q in v.sent[began:]))
+                clicked = next(q for q in v.sent if q["op"] == "point")
+                self.assertGreaterEqual(clicked["id"], gecko.FRAME_BASE)
+                self.assertNotIn(clicked["y"], scrolls())
+                v.until(lambda: self.page("return window.wrappedJSObject.clicks") == 1)
+            finally:
+                gate.set()
+
     def test_nothing_to_wait_for(self):
         """An empty queue is settled at once, also while the view waits for the page to change or a question stays open."""
         with self.viewer() as v:
