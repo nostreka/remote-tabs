@@ -190,10 +190,7 @@ export async function exchange(q, lag, valid) {
   if (['point', 'drag', 'wheel', 'key', 'insert'].includes(q.op) || q.step === 'start') interaction++
   const before = interaction
   if (lag) await delay()
-  if (q.op === 'go' || q.op === 'sample' || q.op === 'attach') {
-    q.jxl = await jxl
-    q.animations = true
-  }
+  if (q.op === 'go' || q.op === 'sample' || q.op === 'attach') q.jxl = await jxl
   q.shape ??= shape
   // Both ends must agree on the units used by the masked editor.
   if (embedded) q.loginEditor = 'codepoints'
@@ -217,26 +214,12 @@ export async function exchange(q, lag, valid) {
   let pos = 4 + size
   const parts = r.shift ? [{ shift: r.shift }] : []
   const patches = r.patches || []
-  const animSizes = []
-  for (const a of r.anims || []) {
-    animSizes.push(a.layer)
-    if (a.cover) animSizes.push(a.cover[4])
-  }
-  const decoding = patches
-    .concat(r.under || [])
-    .map(([x, y, n, w, h], i) => {
-      const blob = new Blob([new Uint8Array(raw, pos, n)])
-      pos += n
-      if (i < patches.length) parts.push({ x, y, w, h, blob })
-      return decode(blob)
-    })
-    .concat(
-      animSizes.map(n => {
-        const blob = new Blob([new Uint8Array(raw, pos, n)])
-        pos += n
-        return decode(blob)
-      })
-    )
+  const decoding = patches.concat(r.under || []).map(([x, y, n, w, h], i) => {
+    const blob = new Blob([new Uint8Array(raw, pos, n)])
+    pos += n
+    if (i < patches.length) parts.push({ x, y, w, h, blob })
+    return decode(blob)
+  })
   // Each frame builds on the one before it. A small one can decode first but
   // must wait until its predecessor is on the screen.
   let release = () => {}
@@ -255,6 +238,5 @@ export async function exchange(q, lag, valid) {
     release()
     return
   }
-  const delivery = Math.max(0, (elapsed - (r.ms || 0)) / 2)
-  return { r, images, parts, release, bytes: raw.byteLength, ms: performance.now() - started, delivery }
+  return { r, images, parts, release, bytes: raw.byteLength, ms: performance.now() - started }
 }

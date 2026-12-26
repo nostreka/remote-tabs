@@ -56,43 +56,16 @@ def sample():
 
 def with_underlay(answer, data, meta):
     under = meta.pop("under", None)
-    anims = meta.pop("anims", None)
-    if under is None and anims is None:
+    if under is None:
         return answer, data
-    # Keep occluded areas and animated layers separate from the exact frames used for future deltas.
+    # Keep occluded areas separate from the exact frames used for future deltas.
+    regions = []
     payload = [data]
-    if under is not None:
-        regions = []
-        for x, y, encoded in under:
-            png = base64.b64decode(encoded, validate=True)
-            regions.append([x, y, len(png)])
-            payload.append(png)
-        answer["under"] = regions
-    if anims is not None:
-        packed = []
-        for item in anims:
-            layer = base64.b64decode(item["layerB64"], validate=True)
-            payload.append(layer)
-            cover = None
-            if item["cover"] is not None:
-                cx, cy, cw, ch, encoded = item["cover"]
-                png = base64.b64decode(encoded, validate=True)
-                payload.append(png)
-                cover = [cx, cy, cw, ch, len(png)]
-            packed.append(
-                {
-                    "id": item["id"],
-                    "box": item["box"],
-                    "origin": item["origin"],
-                    "clip": item["clip"],
-                    "layer": len(layer),
-                    "cover": cover,
-                    "timing": item["timing"],
-                    "easing": item["easing"],
-                    "keyframes": item["keyframes"],
-                }
-            )
-        answer["anims"] = packed
+    for x, y, encoded in under:
+        png = base64.b64decode(encoded, validate=True)
+        regions.append([x, y, len(png)])
+        payload.append(png)
+    answer["under"] = regions
     return answer, b"".join(payload)
 
 
@@ -104,7 +77,6 @@ class Tab:
         self.serial = 0
         self.shape = browser.layout.shape
         self.thread = False
-        self.animations = False
         # Whether the last request reached the document. A later failure or
         # refusal then leaves its outcome unknown rather than refused.
         self.acted = False
@@ -123,8 +95,6 @@ class Tab:
         self.partial = False
         # What frames from other sites had painted in the last delivered picture.
         self.framed = 0
-        self.anims = []
-        self.anim_end = None
 
     @property
     def row(self):
@@ -296,7 +266,6 @@ class Tab:
                 since=before["photos"],
                 thread=self.thread,
                 privateInput=q.get("privateInput", False),
-                animations=self.animations,
             )
             rev, y = meta["rev"], meta["y"]
             if early:
@@ -354,19 +323,14 @@ class Tab:
                     self.raw = base
                 self.full_at = time.monotonic()
                 self.band = None
-                if patches and source == "frame" and not meta.get("anims"):
+                if patches and source == "frame":
                     first = max(0, min(p[1] for p in patches) // density - 12)
                     end = min(height, (max(p[1] + p[4] for p in patches) + density - 1) // density + 12)
                     if end - first <= 128:
                         self.band = (first, end - first)
-            if (
-                "wait" in q
-                and source == "frame"
-                and not (patches or shift or followed or meta["stale"])
-                and bool(self.anims) == bool(meta.get("anims"))
-            ):
+            if "wait" in q and source == "frame" and not (patches or shift or followed or meta["stale"]):
                 # Firefox painted the same picture again. Keep waiting.
-                quiet = ("paint", "loads", "photos", "drawn", "mutated", "animsOk", "anims")
+                quiet = ("paint", "loads", "photos", "drawn")
                 if all(self.state.get(k) == v for k, v in meta.items() if k not in quiet):
                     self.state, self.framed = meta, framed
                     return dict(unchanged=True, rev=rev), b""
@@ -375,9 +339,6 @@ class Tab:
             self.rev, self.frame = rev, self.serial
             self.keep(raw, patches, base)
             route_changed = self.state.get("url") != meta["url"]
-            anims = meta.get("anims") or []
-            remaining = [a["remaining"] for a in anims if a.get("remaining") is not None]
-            self.anim_end = time.monotonic() + min(remaining) / 1000 + 0.025 if remaining else None
             self.state, self.framed = meta, framed
             answer = dict(meta, frame=self.frame, patches=patches, base=source, shift=shift)
             if source == "frame":
@@ -397,9 +358,7 @@ class Tab:
                 )
             if refresh_top:
                 answer.update(strip=self.remember(0, raw, meta["height"]))
-            answer, data = with_underlay(answer, data, meta)
-            self.anims = answer.get("anims", [])
-            return answer, data
+            return with_underlay(answer, data, meta)
         return {"refused": "moved"}, b""
 
     def strip(self, q):
@@ -509,7 +468,6 @@ class Tab:
             if not self.thread:
                 return {"refused": "expired"}, b""
             self.encode.jxl = q["jxl"]
-            self.animations = q.get("animations", False)
             return self.viewport(q, reset=True)
         if op not in ("go", "sample") and q["rev"] != self.rev:
             # A reset may have been lost during a redirect. A stale sync can
@@ -520,7 +478,6 @@ class Tab:
         if op in NAVIGATION:
             if op in ("go", "sample"):
                 self.encode.jxl = q.get("jxl", False)
-                self.animations = q.get("animations", False)
                 self.thread = q.get("thread", False)
             self.acted = True
             self.navigation = q
@@ -543,21 +500,10 @@ class Tab:
                 and self.current(q)
                 and all(
                     self.state[k] == s[k]
-                    for k in ("loads", "height", "locked", "y", "url", "title", "loading")
-                )
-                and (
-                    (self.state["paint"] == s["paint"] and self.state["drawn"] == s["drawn"])
-                    or (
-                        self.anims
-                        and s.get("animsOk")
-                        and self.state.get("mutated") == s.get("mutated")
-                        and s["drawn"] - s["paint"] == self.state["drawn"] - self.state["paint"]
-                    )
+                    for k in ("paint", "loads", "drawn", "height", "locked", "y", "url", "title", "loading")
                 )
                 and not (s["framed"] and self.gecko.frames() != self.framed)
             ):
-                self.state["paint"] = s["paint"]
-                self.state["drawn"] = s["drawn"]
                 return dict(unchanged=True, rev=self.rev), b""
             return self.viewport(q)
 
