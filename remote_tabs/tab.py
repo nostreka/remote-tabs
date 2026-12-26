@@ -536,8 +536,8 @@ class Tab:
             if state["rev"] != self.rev:
                 return {"refused": "changed"}, b""
             if abs(q["y"] - state["y"]) > 0.25:
-                if q.get("id", 0) >= FRAME_BASE or op == "mouseDrag" or (
-                    op in ("hover", "point") and q.get("metadataOnly")
+                if op == "mouseDrag" or q.get("metadataOnly") and (
+                    q.get("id", 0) >= FRAME_BASE or op in ("hover", "point")
                 ):
                     return {"refused": "moved"}, b""
                 # An input can overtake a scroll acknowledgement.
@@ -545,6 +545,15 @@ class Tab:
                 if "y" not in pos or abs(pos["y"] - q["y"]) > 1:
                     return {"refused": "moved"}, b""
                 q = dict(q, y=pos["y"])
+                if self.gecko.routes or q.get("id", 0) >= FRAME_BASE:
+                    # The frames moved with the page. Measure them again, so
+                    # that the way to the target is checked where it is now.
+                    self.inspect(
+                        "map",
+                        previous=self.rev,
+                        thread=self.thread,
+                        privateInput=q.get("privateInput", False),
+                    )
         try:
             result = self.gecko.run(**q)
         except BrowserError as exc:
