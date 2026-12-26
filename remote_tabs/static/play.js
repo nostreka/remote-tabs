@@ -12,8 +12,6 @@ const STEPS = {
   5: [2, (x, y) => `skew(${x}deg,${y}deg)`],
   6: [6, (...m) => `matrix(${m.join()})`],
 }
-// How far the clock of a playing animation may drift before it jumps.
-const DRIFT = 120
 
 const numbers = (list, length, limit = 1e7) =>
   Array.isArray(list) && list.length === length && list.every(n => Number.isFinite(n) && Math.abs(n) <= limit)
@@ -39,8 +37,8 @@ function transform(ops) {
 }
 
 /** What the browser needs for one animation. Throws unless everything is a plain number in its range. */
-export function read({ id, box, origin, clip, timing, keyframes }) {
-  if (!Number.isSafeInteger(id) || !numbers(box, 4) || !numbers(origin, 2) || !numbers(clip, 4)) fail()
+export function read({ id, box, origin, clip, timing, clock, keyframes }) {
+  if (!numbers([clock], 1, 1e15) || !Number.isSafeInteger(id) || !numbers(box, 4) || !numbers(origin, 2) || !numbers(clip, 4)) fail()
   if (!Array.isArray(timing) || timing.length !== 8 || !Array.isArray(keyframes)) fail()
   const [duration, delay, endDelay, iterations, iterationStart, direction, rate, time] = timing
   // The clock runs for as long as the page is open.
@@ -89,7 +87,7 @@ export class Player {
     let next = 0
     for (const item of items) {
       const image = item.size ? images[next++] : null
-      const key = JSON.stringify([item.box, item.origin, item.clip, item.keyframes, item.timing.slice(0, -1)])
+      const key = JSON.stringify([item.box, item.origin, item.clip, item.keyframes, item.clock, item.timing.slice(0, -1)])
       const old = before.get(item.id)
       const { frames, options, rate, time } = read(item)
       let { frame, canvas, motion } = old || {}
@@ -115,7 +113,7 @@ export class Player {
         motion = canvas.animate(frames, options)
         motion.playbackRate = rate
         motion.currentTime = time
-      } else if (Math.abs(motion.currentTime - time) > DRIFT * Math.abs(rate)) motion.currentTime = time
+      }
       // The order is the one on the page.
       this.root.append(frame)
       before.delete(item.id)

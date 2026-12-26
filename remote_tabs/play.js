@@ -186,14 +186,36 @@ const BLACK = 'rgb(0,0,0)',
 const DARK = 'brightness(0)',
   LIGHT = 'brightness(0) invert(1)'
 
+// The boxes of the element and everything in it, generated ones included.
+function boxes(el) {
+  const found = []
+  for (const node of [el, ...el.querySelectorAll('*')]) {
+    found.push(node.getBoundingClientRect())
+    for (const child of InspectorUtils.getChildrenForNode(node, true, false))
+      if (child.nodeName.startsWith('_moz_generated')) found.push(child.getBoundingClientRect())
+  }
+  return found.filter(r => r.width && r.height)
+}
+
+// Whether a scrolled area could end sooner without the element where it is now.
+// Firefox would then scroll it back while the element is measured.
+function holds(scroller, found) {
+  if (!scroller.scrollTop && !scroller.scrollLeft) return false
+  const r = scroller === root ? { left: 0, top: 0 } : scroller.getBoundingClientRect()
+  const x = scroller.scrollLeft - r.left - (scroller === root ? 0 : scroller.clientLeft),
+    y = scroller.scrollTop - r.top - (scroller === root ? 0 : scroller.clientTop)
+  return scroller.scrollLeft < 0 || found.some(b => b.right + x >= scroller.scrollWidth - 1 || b.bottom + y >= scroller.scrollHeight - 1)
+}
+
 function candidate(anim, all) {
   const el = anim.effect?.target
-  // A transition is short, and reading the element would cancel it.
+  // Reading the element would cancel its transitions, even a paused one.
   if (!(anim instanceof window.CSSAnimation) || !el?.isConnected || anim.effect.pseudoElement) return null
   if (el.getRootNode() !== document || el === document.documentElement || el === document.body) return null
   if (!(el instanceof window.HTMLElement || (el.localName === 'svg' && !el.ownerSVGElement))) return null
   if (all.some(a => a !== anim && a.effect?.target && (el.contains(a.effect.target) || a.effect.target.contains(el)))) return null
-  if (el.querySelector('iframe,embed,object')) return null
+  if (el.getAnimations().length !== 1 || anim.effect.composite !== 'replace') return null
+  if (el.querySelector('iframe,embed,object') || el.querySelectorAll('*').length > 64) return null
   const timing = anim.effect.getComputedTiming()
   const { duration, delay, endDelay, iterations, iterationStart, progress } = timing
   const frames = anim.effect.getKeyframes()
@@ -203,11 +225,19 @@ function candidate(anim, all) {
   if (frames.some(f => Object.keys(f).some(k => !known.has(k)) || !['auto', 'replace'].includes(f.composite))) return null
   const moves = frames.some(f => f.transform !== undefined)
   const style = getComputedStyle(el)
+  // Its own numbers mean something else then.
+  if (el.currentCSSZoom !== 1 || !['view-box', 'border-box'].includes(style.transformBox)) return null
+  if (style.animationComposition.split(', ').some(c => c !== 'replace')) return null
   const none = (s, ...names) => names.every(name => s[name] === 'none')
   if (!none(style, 'translate', 'scale', 'rotate', 'offsetPath', 'filter', 'backdropFilter', 'clipPath', 'perspective')) return null
   if (style.mixBlendMode !== 'normal' || style.visibility !== 'visible' || style.display === 'inline' || style.display === 'contents') return null
   if (style.backgroundClip.includes('text') || style.backgroundAttachment.includes('fixed') || style.backfaceVisibility !== 'visible') return null
-  if (!store.masked.has(el) && style.maskImage !== 'none') return null
+  if (style.maskImage !== 'none') return null
+  // The filter in clear() would give these another parent for their position.
+  if (!moves && style.transform === 'none' && Array.prototype.some.call(el.querySelectorAll('*'), n =>
+    ['absolute', 'fixed'].includes(getComputedStyle(n).position))) return null
+  const found = boxes(el)
+  if (holds(root, found)) return null
   let clip = [0, 0, innerWidth, innerHeight]
   for (let n = el; n && n !== document.documentElement; n = n.parentElement) {
     const s = n === el ? style : getComputedStyle(n)
@@ -216,6 +246,7 @@ function candidate(anim, all) {
     if (!none(s, 'transform', 'translate', 'scale', 'rotate', 'offsetPath', 'filter', 'clipPath', 'maskImage', 'perspective')) return null
     if (s.opacity !== '1' || s.mixBlendMode !== 'normal') return null
     if (n === document.body || (s.overflowX === 'visible' && s.overflowY === 'visible')) continue
+    if (holds(n, found)) return null
     const r = n.getBoundingClientRect()
     const l = r.left + n.clientLeft, t = r.top + n.clientTop
     clip = common(clip, [l, t, l + n.clientWidth, t + n.clientHeight])
@@ -226,7 +257,9 @@ function candidate(anim, all) {
     DIRECTIONS.indexOf(timing.direction), anim.playbackRate, 0,
   ]
   if (!(duration > 0) || !numbers.every(n => n === null || Number.isFinite(n))) return null
-  return { el, anim, frames, moves, style, clip, numbers, selector: path(el) }
+  // The picture is opaque. An opacity that stays the same goes with the keyframes.
+  const opacity = frames.some(f => f.opacity !== undefined) ? null : Number(style.opacity)
+  return { el, anim, frames, moves, opacity, style, clip, numbers, selector: path(el) }
 }
 
 // The element with its alpha, exactly as Firefox draws it.
@@ -235,22 +268,13 @@ function picture(item, budget) {
   const { drawn, spot, density } = styled(plane(item, BLACK), () => {
     const r = el.getBoundingClientRect()
     if (r.width < 1 || r.height < 1) return {}
-    const parts = [r]
-    const inner = el.querySelectorAll('*')
-    if (inner.length > 64) return {}
-    // Generated boxes are not elements.
-    for (const node of [el, ...inner]) {
-      parts.push(node.getBoundingClientRect())
-      for (const child of InspectorUtils.getChildrenForNode(node, true, false))
-        if (child.nodeName.startsWith('_moz_generated')) parts.push(child.getBoundingClientRect())
-    }
-    const boxes = parts.filter(p => p.width && p.height)
+    const parts = boxes(el)
     const spot = outward([
-      Math.min(...boxes.map(p => p.left)) - MARGIN, Math.min(...boxes.map(p => p.top)) - MARGIN,
-      Math.max(...boxes.map(p => p.right)) + MARGIN, Math.max(...boxes.map(p => p.bottom)) + MARGIN,
+      Math.min(...parts.map(p => p.left)) - MARGIN, Math.min(...parts.map(p => p.top)) - MARGIN,
+      Math.max(...parts.map(p => p.right)) + MARGIN, Math.max(...parts.map(p => p.bottom)) + MARGIN,
     ])
     item.keyframes = frames.map(f => [
-      f.computedOffset, easingNumbers(f.easing), f.opacity === undefined ? null : Number(f.opacity),
+      f.computedOffset, easingNumbers(f.easing), f.opacity === undefined ? item.opacity : Number(f.opacity),
       f.transform === undefined ? null : transformNumbers(f.transform, r.width, r.height),
     ])
     const [ox, oy, oz = '0px'] = style.transformOrigin.split(' ')
@@ -299,6 +323,11 @@ function clear(item) {
   item.way = common(way.box, item.clip.map(Math.round))
   const places = [item.spot, item.way].filter(area)
   if (!area(item.way) || places.some(p => area(p) > innerWidth * innerHeight)) return false
+  // The viewer draws pinned elements above everything else.
+  const [l, t, r, b] = item.way
+  for (const node of utils.nodesFromRect(l, t, 0, r - l, b - t, 0, true, true, false))
+    for (let n = node.nodeType === 1 ? node : parent(node); n; n = parent(n))
+      if (['fixed', 'sticky'].includes(getComputedStyle(n).position)) return false
   const all = (filter, colour, value) =>
     styled(plane(item, colour, filter), () =>
       places.every(place => {
@@ -334,11 +363,13 @@ function played(node) {
 
 // Called right before a picture of the view.
 function playback(wanted) {
-  store.masked ??= new Set()
   if (!wanted) store.plain = Date.now() + PLAIN_MS
   const all = wanted && !(Date.now() < store.plain) ? motion.running(window) : []
+  // The page can have changed the mask itself.
+  const masked = !!store.mask
+  mask([])
   let items = all.length > 64 ? [] : all.map(anim => candidate(anim, all)).filter(Boolean).slice(0, PLAYED)
-  if (!items.length && !store.mask) return motion.play(window, []), []
+  if (!items.length && !masked) return motion.play(window, []), []
   if (items.length) {
     mask(items)
     styled(items.map(i => i.selector).join(',') + '{transition:none!important}', () => {
@@ -349,10 +380,12 @@ function playback(wanted) {
         budget -= area(item.spot)
         return true
       })
-      const order = new Map(items.map(i => [i, 0]))
-      for (const a of items) for (const b of items)
-        if (a !== b && area(common(a.way, b.way)) && above(a, b)) order.set(a, Math.max(order.get(a), order.get(b) + 1))
-      items.sort((a, b) => order.get(a) - order.get(b))
+      // From the bottom up: next comes one that lies above none of the others.
+      const over = new Map(items.map(a => [a, items.filter(b => a !== b && area(common(a.way, b.way)) && above(a, b))]))
+      const sorted = []
+      while (sorted.length < items.length)
+        sorted.push(items.find(a => !sorted.includes(a) && over.get(a).every(b => sorted.includes(b))) ?? items.find(a => !sorted.includes(a)))
+      items = sorted
     })
   }
   mask(items)

@@ -13,6 +13,8 @@ from .pixels import Block, Encoder
 from .protocol import DPR, HEIGHT, INPUT, NAVIGATION, WIDTH, address
 
 MAX_STRIP_BYTES = 24 * 1024 * 1024
+# How many milliseconds an answer about a playing animation can be late.
+DRIFT = 100
 
 
 class Strip(NamedTuple):
@@ -54,24 +56,34 @@ def sample():
     return "data:text/html;base64," + base64.b64encode(data).decode()
 
 
-def with_played(answer, data, items, known, since):
+def with_played(answer, data, items, known):
     """Add the animations that the viewer plays, with every picture it does not have yet."""
     payload, played = [data], []
     for item in items:
         numbers = {k: item[k] for k in ("id", "box", "origin", "clip", "keyframes")}
-        *timing, at = item["timing"]
-        at += (time.monotonic() - since) * 1000 * timing[-1]
+        *timing, rate = item["timing"]
+        at = item["clock"] + time.monotonic() * 1000 * rate
         size = 0
         if known.get(item["id"]) != item["image"]:
             png = base64.b64decode(item["image"], validate=True)
             size = len(png)
             payload.append(png)
-        played.append(dict(numbers, timing=[*timing, at], size=size))
+        played.append(dict(numbers, timing=[*timing, rate, at], clock=item["clock"], size=size))
     return dict(answer, played=played), b"".join(payload)
 
 
-def without_time(items):
-    return [dict(item, timing=item["timing"][:-1]) for item in items]
+def clocked(items, before):
+    """Replace each current time by the time at zero on our clock. It stays the same until the page moves it."""
+    now = time.monotonic() * 1000
+    old = {item["id"]: item["clock"] for item in before}
+    clocks = []
+    for item in items:
+        *timing, at = item["timing"]
+        clock = round(at - now * timing[-1])
+        known = old.get(item["id"], clock)
+        close = abs(known - clock) <= DRIFT * abs(timing[-1])
+        clocks.append(dict(item, timing=timing, clock=known if close else clock))
+    return clocks
 
 
 def with_underlay(answer, data, meta):
@@ -279,10 +291,9 @@ class Tab:
             # Firefox rasterizes the page while the page itself maps its
             # targets. Only a narrow band has to wait for the map.
             before = self.inspect(play=self.plays)
-            since = time.monotonic()
-            played = before.pop("played")
+            played = clocked(before.pop("played"), self.played)
             fresh = reset or before["rev"] != self.rev
-            steady = without_time(played) == without_time(self.played)
+            steady = played == self.played
             early = not self.band or attempt or fresh or not steady or not self.narrow(q)
             if early:
                 self.gecko.capture(before["rev"])
@@ -354,10 +365,8 @@ class Tab:
                     end = min(height, (max(p[1] + p[4] for p in patches) + density - 1) // density + 12)
                     if end - first <= 128:
                         self.band = (first, end - first)
-            if "wait" in q and source == "frame" and not (
-                patches or shift or followed or meta["stale"]
-                or not steady
-            ):
+            still = steady and not (patches or shift or followed or meta["stale"])
+            if "wait" in q and source == "frame" and still:
                 # Firefox painted the same picture again. Keep waiting.
                 quiet = ("paint", "loads", "photos", "drawn", "moving")
                 if all(self.state.get(k) == v for k, v in meta.items() if k not in quiet):
@@ -390,7 +399,7 @@ class Tab:
             answer, data = with_underlay(answer, data, meta)
             known = {item["id"]: item["image"] for item in self.played} if source == "frame" else {}
             self.played = played
-            return with_played(answer, data, played, known, since) if self.plays else (answer, data)
+            return with_played(answer, data, played, known) if self.plays else (answer, data)
         return {"refused": "moved"}, b""
 
     def strip(self, q):

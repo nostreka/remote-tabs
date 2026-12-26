@@ -109,13 +109,13 @@ class Playback(unittest.TestCase):
     def test_the_picture_leaves_the_element_out_until_it_stops(self):
         css = SLIDE + "#a{position:absolute;left:40px;top:40px;width:60px;height:60px;background:rgb(10,125,102);animation:slide 1.5s linear forwards}"
         reply, data = self.load(css, "<div id=a></div>")
+        before, began = self.painted(), time.monotonic()
         (item,) = reply["played"]
         self.assertEqual(item["box"], [40, 40, 60, 60])
         layer = Image.open(io.BytesIO(data[-item["size"]:]))
         self.assertEqual((layer.size, layer.getcolors()), ((120, 120), [(14400, (10, 125, 102, 255))]))
         self.assertEqual(set(self.tab.raw[::4]), {255})
-        before = self.painted()
-        time.sleep(1.5)
+        time.sleep(max(0, began + 1.8 - time.monotonic()))
         self.assertGreater(self.painted(), before)
         reply, _ = self.sync(wait=500)
         self.assertEqual(reply["played"], [])
@@ -152,6 +152,11 @@ class Playback(unittest.TestCase):
             "another property": ("@keyframes c{to{background:red}}" + box + "animation:c 1s infinite}", "<div id=a></div>"),
             "a child that moves": (SPIN + SPINNER + "b{display:block;animation:spin 1s infinite}", "<div id=a><b>x</b></div>"),
             "a pinned element": (SPIN + SPINNER + "#a{position:fixed}", "<div id=a></div>"),
+            "above a pinned one": (SPIN + SPINNER + "#a{z-index:5}#p{position:fixed;left:0;top:0;width:300px;height:90px;background:blue}", "<div id=p></div><div id=a></div>"),
+            "its own mask": (SPIN + SPINNER + "#a{mask-image:linear-gradient(red,transparent)}", "<div id=a></div>"),
+            "zoomed": (SPIN + SPINNER + "#a{zoom:2}", "<div id=a></div>"),
+            "another origin": (SPIN + SPINNER + "#a{transform-box:content-box;padding-left:40px}", "<div id=a></div>"),
+            "an added transform": (SPIN + SPINNER + "#a{transform:translateX(300px);animation-composition:add}", "<div id=a></div>"),
             "a rounded clip": (slide + "#c{position:absolute;width:200px;height:150px;overflow:hidden;border-radius:60px}", "<div id=c><div id=a></div></div>"),
         }
         for name, (css, body) in cases.items():
@@ -163,6 +168,44 @@ class Playback(unittest.TestCase):
                 self.assertGreater(self.painted() - before, 12)
         reply, _ = self.load(slide, over % "background:red" + "<div id=a></div>")
         self.assertEqual(len(reply["played"]), 1)
+
+    def test_looking_leaves_the_page_alone(self):
+        """Neither a scrolled area nor a paused transition may notice."""
+        far = "@keyframes far{from{transform:translateY(850px)}to{transform:translateY(860px)}}#a{width:60px;height:60px;background:red;animation:far 9s linear infinite}"
+        self.assertEqual(self.load(far, "<div id=a></div>", y=100)[0]["played"], [])
+        self.assertEqual(self.browser.content("return scrollY"), 100)
+        self.load(far + "#c{height:200px;overflow:auto}", "<div id=c><div id=a></div></div>")
+        self.browser.content("document.getElementById('c').scrollTop = 500")
+        self.assertEqual(self.sync(force=True)[0]["played"], [])
+        self.assertEqual(self.browser.content("return document.getElementById('c').scrollTop"), 500)
+        self.load(SPIN + SPINNER, "<div id=a></div>")
+        self.browser.content("""const a = document.getElementById('a')
+            a.style.transition = 'background-color 30s'
+            a.getBoundingClientRect()
+            a.style.backgroundColor = 'red'
+            const change = a.getAnimations().find(x => x.transitionProperty)
+            change.pause()
+            change.currentTime = 1000
+            this.change = change""")
+        self.assertEqual(self.sync(force=True)[0]["played"], [])
+        self.assertEqual(self.browser.content("return this.change.playState"), "paused")
+
+    def test_the_page_changes_a_playing_animation(self):
+        css = SLIDE + "#a{position:absolute;left:40px;top:40px;width:60px;height:60px;background:red;opacity:.25;animation:slide 10s linear infinite}"
+        reply, _ = self.load(css, "<div id=a></div>")
+        (item,) = reply["played"]
+        self.assertEqual([frame[2] for frame in item["keyframes"]], [0.25, 0.25])
+        self.sync(wait=500)
+        self.assertTrue(self.sync(wait=500)[0].get("unchanged"))
+        before = self.painted()
+        self.browser.content("document.getAnimations()[0].currentTime = 6000")
+        time.sleep(0.3)
+        self.assertGreater(self.painted(), before)
+        (moved,) = self.sync(wait=500)[0]["played"]
+        self.assertGreater(moved["timing"][-1], 6000)
+        self.assertNotEqual(moved["clock"], item["clock"])
+        self.browser.content("document.getElementById('a').style.maskImage = 'linear-gradient(90deg,red 50%,transparent 50%)'")
+        self.assertEqual(self.sync(wait=500)[0]["played"], [])
 
     def test_what_nobody_plays_still_moves(self):
         moving = {
@@ -199,15 +242,18 @@ class Playback(unittest.TestCase):
         self.assertEqual(self.sync(force=True)[0]["played"], [])
         self.assertNotIn("played", self.load(css, body, play=False)[0])
 
-    def test_two_that_overlap_keep_their_order(self):
+    def test_those_that_overlap_keep_their_order(self):
         css = SPIN + (
             "div{position:absolute;left:40px;top:40px;width:60px;height:60px;animation:spin 2s infinite}"
-            "#a{background:red;z-index:2}#b{background:blue}"
+            "#a{background:red;z-index:3}#b{background:blue;z-index:2}#c{background:lime;z-index:1}"
         )
-        reply, data = self.load(css, "<div id=a></div><div id=b></div>")
-        self.assertEqual(len(reply["played"]), 2)
-        last = Image.open(io.BytesIO(data[-reply["played"][1]["size"]:])).convert("RGB")
-        self.assertEqual(last.getpixel((60, 60)), (255, 0, 0))
+        reply, data = self.load(css, "<div id=a></div><div id=b></div><div id=c></div>")
+        colours, end = [], len(data)
+        for item in reversed(reply["played"]):
+            picture = Image.open(io.BytesIO(data[end - item["size"] : end])).convert("RGB")
+            colours.append(picture.getpixel((60, 60)))
+            end -= item["size"]
+        self.assertEqual(colours, [(255, 0, 0), (0, 0, 255), (0, 255, 0)])
 
     def test_a_click_on_a_moving_button_is_checked(self):
         css = SLIDE + "#a{position:absolute;left:20px;top:40px;width:80px;height:40px;border:0;background:#ddd;animation:slide 3s linear infinite alternate}"
@@ -228,12 +274,13 @@ class Numbers(unittest.TestCase):
     def test_the_viewer_takes_nothing_but_numbers(self):
         good = dict(
             id=1, box=[0, 0, 9, 9], origin=[4, 4], clip=[0, 0, 99, 99],
-            timing=[1000, 0, 0, None, 0, 0, 1, 50],
+            timing=[1000, 0, 0, None, 0, 0, 1, 50], clock=-99,
             keyframes=[[0, [1, 0.25, 0.1, 0.25, 1], 1, []], [1, [0], 0.5, [[3, 360]]]],
         )
         frames = good["keyframes"]
         bad = [
             dict(good, id="1"),
+            dict(good, clock="0"),
             dict(good, box=[0, 0, "9px", 9]),
             dict(good, timing=[0, *good["timing"][1:]]),
             dict(good, timing=[1000, 0, 0, None, 0, "normal", 1, 50]),
