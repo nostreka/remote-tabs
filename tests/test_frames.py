@@ -193,8 +193,10 @@ class Frames(unittest.TestCase):
         self.assertIn("Clicked", [c["name"] for c in self.scene["controls"]])
 
         with self.subTest("a question about the same point"):
-            self.browser.content(scroll, 140)
-            self.assertEqual(self.person("hover", x=point["x"], v=point["v"])["hit"]["id"], point["id"])
+            for start in (140, 900):
+                self.browser.content(scroll, start)
+                self.page.tab.inspect("map")
+                self.assertEqual(self.person("hover", x=point["x"], v=point["v"])["hit"]["id"], point["id"])
 
         with self.subTest("a protected field"):
             self.browser.content(scroll, 100)
@@ -225,6 +227,21 @@ class Frames(unittest.TestCase):
                 }, { once: true })
             """)
             self.assertIn("refused", self.person("point", **point))
+
+    def test_stale_top(self):
+        """Measuring the frames for a click must not hide that the cached picture of the top is out of date."""
+        self.browser.content("""
+            document.body.insertAdjacentHTML('afterbegin', '<h1 style="margin:0">Photos</h1>')
+            window.scrollTo(0, 0)
+        """)
+        self.scene = self.page.inspect(False)[0]
+        point = self.point("Open")
+        self.browser.content("""
+            window.scrollTo(0, 140)
+            document.querySelector('h1').style.marginTop = '20px'
+        """)
+        self.assertEqual(self.person("hover", x=point["x"], v=point["v"])["hit"]["id"], point["id"])
+        self.assertEqual(self.page.tab.inspect("map")["stale"], [0])
 
     def test_blank_and_srcdoc_frames(self):
         """Script-filled about:blank (including late-filled and unclosed) and srcdoc frames must work for agents and people."""

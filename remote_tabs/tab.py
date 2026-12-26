@@ -545,11 +545,12 @@ class Tab:
                 if "y" not in pos or abs(pos["y"] - q["y"]) > 1:
                     return {"refused": "moved"}, b""
                 q = dict(q, y=pos["y"])
-                if self.gecko.routes or q.get("id", 0) >= FRAME_BASE:
+                if state["framed"]:
                     # The frames moved with the page. Measure them again, so
                     # that the way to the target is checked where it is now.
                     self.inspect(
                         "map",
+                        locate=True,
                         previous=self.rev,
                         thread=self.thread,
                         privateInput=q.get("privateInput", False),

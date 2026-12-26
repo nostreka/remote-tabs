@@ -509,6 +509,8 @@ function map(q) {
       if (loaded || (moved && moved >= records.length / 3)) state.stale.push(top)
     }
   }
+  // Without a picture of the page, what is stale stays stale.
+  if (q.locate) return { ...state, boxes, panels, scrolls }
   if (!screen || state.y === 0) {
     store.strips.delete(origin)
     store.strips.set(origin, { records: Array.from(anchors.values()), images, loaded: late })
