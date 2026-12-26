@@ -41,6 +41,8 @@ UNUSED_SECONDS = 4 * 60 * 60
 # An update may restart Firefox under tabs nobody used for this long. They come
 # back at the same addresses.
 QUIET_SECONDS = 10 * 60
+# A caller of a forced drain waits longer than this. A later one would find nobody to release it.
+FORCE_SECONDS = 25
 # An update that tabs in use hold back goes ahead at this hour of the night.
 NIGHT = "03:00"
 # Firefox knows every time zone. The worker has no such data of its own.
@@ -453,6 +455,7 @@ class Service(Home):
         self.draining = False
         # This drain keeps the tabs. Nobody may use them until it ends.
         self.keeping = False
+        self.since = time.time_ns() // 1_000_000
         # When the next night begins for the owner, in seconds since the epoch.
         self.night = None
         # Firefox said last time that a tab nobody uses would lose something.
@@ -642,9 +645,10 @@ class Service(Home):
                     continue
                 if url:
                     self.remember(tab, url)
-                elif record["edited"]:
+                # Firefox was asked about the main document only.
+                if page.draft == "frame" or not url and record["edited"]:
                     losing = "text"
-                page.losing = "private" if record["private"] else losing
+                page.losing = losing
 
     def keep(self):
         # Written while nothing can use these tabs any more, and deleted before
@@ -653,7 +657,7 @@ class Service(Home):
         tabs, held = [], []
         returning = {job.tab for job in self.returning}
         for tab, record in self.records.items():
-            if record["state"] != "live" and tab not in returning:
+            if record["state"] != "live" and tab not in returning and tab not in self.addresses:
                 continue  # Its page never arrived.
             page = self.pages[tab]
             layout = self.browser.layouts.get(page.id) if page.handle else page.layout
@@ -665,7 +669,7 @@ class Service(Home):
                 own["personal"] = {k: record[k] for k in keys} | {"person": page.person}
             elif record["controller"] == "owner":
                 own = holding(record)
-            (held if "controller" in own else tabs).append(dict(
+            (held if "controller" in own or record["private"] else tabs).append(dict(
                 {k: record[k] for k in same if k in record},
                 peer=peer,
                 environment=environment,
@@ -675,7 +679,8 @@ class Service(Home):
                 size=layout and layout.size,
                 pinned=bool(layout and layout.pinned),
                 fields=page.fields,
-                lost=page.losing or page.lost,
+                # The owner can go private after the page was asked.
+                lost="private" if record["private"] and page.handle else page.losing or page.lost,
             ))
         kept = dict(worker=self.worker, revision=self.revision, tabs=tabs, held=held, closed=list(self.closed))
         store(self.kept_file, kept)
@@ -912,7 +917,9 @@ class Service(Home):
         if q.get("action") != "drain" or not (force or q.get("unused") is True):
             return self.admit(q)
         # The caller gives up later than this, so it never misses a drain.
-        until = time.monotonic() + 5
+        started = time.monotonic()
+        until = started + 5
+        in_time = lambda: time.monotonic() < started + FORCE_SECONDS
         if not self.lock.acquire(timeout=2):
             if force:
                 self.weigh(0)  # Firefox is busy with a page and can't be asked.
@@ -920,7 +927,7 @@ class Service(Home):
         try:
             if force:
                 self.weigh(until)
-                return self.admit(q, force=True)
+                return self.admit(q, force=in_time())
             # Firefox does nothing else between its answers and the drain.
             return self.admit(q, self.can_leave(until) and time.monotonic() < until)
         finally:
@@ -937,10 +944,11 @@ class Service(Home):
             if action == "drain" and (force or "unused" in q):
                 if force or unused and not pending and self.quiet():
                     self.draining = self.keeping = True
-                    for job in [*self.waiting, *(job for job in self.jobs if job.kind == "command")]:
+                    asked = [job for job in self.jobs if job.kind in ("command", "signins")]
+                    for job in [*self.waiting, *asked]:
                         self.refuse(job, "updating")
                     self.waiting.clear()
-                    self.jobs = collections.deque(job for job in self.jobs if job.kind != "command")
+                    self.jobs = collections.deque(job for job in self.jobs if job not in asked)
             elif action == "drain":
                 # Bind a restart to the displayed set, or to an idle worker.
                 expected = q.get("tabSet")
@@ -1541,10 +1549,14 @@ class Service(Home):
         with self.lock:
             if self.stopping or self.failed or self.night and time.time() < self.night:
                 return
-            for zone in dict.fromkeys((self.locale["timeZone"], None)):
+            chosen = self.locale["timeZone"]
+            for zone in dict.fromkeys((chosen, None)):
                 # Firefox may not know the zone. Then UTC counts.
                 with contextlib.suppress(BrowserError):
-                    self.night = self.browser.window(NIGHTFALL, zone or "UTC", NIGHT)
+                    night = self.browser.window(NIGHTFALL, zone or "UTC", NIGHT)
+                    with self.guard:
+                        if chosen == self.locale["timeZone"]:
+                            self.night = night
                     return
 
     def close_unused(self):
@@ -2225,6 +2237,8 @@ class Service(Home):
         so_far = self.browser.chrome("return w.remoteTabFills.state(tab)")
         with self.guard:
             reason = self.check(job)
+            if not reason and self.keeping and not typed:
+                reason = "updating"  # The page is about to leave.
         reason = reason or so_far["refused"]
         late = time.monotonic() >= job.until
         if not reason and self.browser.dialog():
@@ -2611,10 +2625,12 @@ class Service(Home):
                 job.page.note_edits(meta)
             record = self.records.get(job.tab)
             if job.kind == "command":
-                if job.control and job.q["op"] != "attach" and outcome == "done":
+                looks = job.q["op"] in ("attach", "hover", "leave", "inspect", "download")
+                if job.control and not looks and outcome == "done":
                     job.page.lost = None  # Whoever has the page goes on with it.
                 elif job.who["role"] == "owner" and job.page.lost:
-                    meta["lost"] = job.page.lost
+                    # A viewer that stays open tells one restart from the next.
+                    meta["lost"] = {"what": job.page.lost, "since": self.since}
             if job.kind == "command" and job.q["op"] == "grab":
                 # A page that only draws on a canvas is noticed late otherwise.
                 for waiting in self.waiting:

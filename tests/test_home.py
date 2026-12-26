@@ -3220,7 +3220,8 @@ class HomeTest(unittest.TestCase):
                 self.assertEqual(seen["url"], self.url + url)
                 notes = [e["text"] for e in seen.get("errors", []) if e["text"] in service.LOST.values()]
                 self.assertEqual(notes, [service.LOST[lost]] if lost else [])
-                self.assertEqual(command(owner, tab, op="attach").get("lost"), lost)
+                shown = command(owner, tab, op="attach").get("lost")
+                self.assertEqual(shown and shown["what"], lost)
         self.assertEqual(Site.posts, ["/post"])
 
     def test_locale_and_time_zone(self):

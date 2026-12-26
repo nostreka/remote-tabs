@@ -964,10 +964,40 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(note(typed), [service.LOST["text"]])
         look = dict(op="sync", rev=1, y=0, frame=0)
         for tab, lost in ((typed, "text"), (private, "private"), (held, None)):
-            self.assertEqual(peer.wait(self.act(peer, owner, tab, None, look)).get("lost"), lost)
+            seen = peer.wait(self.act(peer, owner, tab, None, look)).get("lost")
+            self.assertEqual(seen and seen["what"], lost)
         click = self.act(peer, agent, typed, after[typed]["generation"])
         self.assertEqual(peer.wait(click)["outcome"], "done")
         self.assertEqual(note(typed), [])
+
+    def test_restart_while_tabs_come_back(self):
+        """A restart that follows another one at once must not lose the tabs that still load, and text in a frame counts as lost."""
+        peer = self.peer()
+        peer.hello()
+        agent = self.agent(peer)
+        first, second = self.open(peer, agent), self.open(peer, agent)
+        self.service.pages[first].draft = "frame"
+        self.assertTrue(self.maintain("drain", unused=True, force=True)["draining"])
+        self.assertEqual(self.service.pages[first].losing, "text")
+        self.stop(self.service)
+        self.service.shutdown()
+        self.service.server_close()
+        perform = Scripted.perform
+        with patch.object(Scripted, "perform", lambda *a, **k: time.sleep(1) or perform(*a, **k)):
+            self.start()
+            self.peer().hello()
+            self.assertEqual(self.maintain("status")["pendingOpens"], 2)
+            self.assertTrue(self.maintain("drain", unused=True, force=True)["draining"])
+            peer, after = self.restart()
+        self.assertEqual(after.keys(), {first, second})
+
+    def test_late_forced_drain_holds_nothing(self):
+        """A drain whose caller has given up must not close the worker to everybody."""
+        peer = self.peer()
+        peer.hello()
+        self.open(peer, self.agent(peer))
+        with patch.object(service, "FORCE_SECONDS", 0):
+            self.assertFalse(self.maintain("drain", unused=True, force=True)["draining"])
 
     def test_held_tabs_are_apart_from_what_an_earlier_worker_reads(self):
         """A worker before this one gives every listed tab to its agent, so a held one must not be on that list. A released drain takes nothing."""
