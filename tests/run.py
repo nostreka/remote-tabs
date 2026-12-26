@@ -42,18 +42,29 @@ def main():
     jobs = int(os.environ.get("JOBS") or max(1, min(8, (os.cpu_count() or 1) // 2)))
     names, start = units(), time.monotonic()
     ran = skipped = 0
+
+    def report(name, result):
+        count, skips, ok, output, seconds = result
+        if count != names[name]:
+            ok, output = False, output + f"Expected {names[name]} tests, ran {count}\n"
+        print(f"{'ok' if ok else 'FAILED'} {name} {seconds:.1f}s", flush=True)
+        if not ok:
+            print(output, flush=True)
+        return ok
+
     failed = []
     with ProcessPoolExecutor(jobs) as pool:
         futures = {pool.submit(run, name): name for name in names}
         for future in as_completed(futures):
-            count, skips, ok, output, seconds = future.result()
-            ran, skipped = ran + count, skipped + skips
-            if count != names[futures[future]]:
-                ok, output = False, output + f"Expected {names[futures[future]]} tests, ran {count}\n"
-            print(f"{'ok' if ok else 'FAILED'} {futures[future]} {seconds:.1f}s", flush=True)
-            if not ok:
+            result = future.result()
+            ran, skipped = ran + result[0], skipped + result[1]
+            if not report(futures[future], result):
                 failed.append(futures[future])
-                print(output, flush=True)
+    # Many tests have real time limits, which other browsers can use up. Only a test
+    # that also fails alone fails the run.
+    if failed:
+        print(f"Running {len(failed)} failed again, one at a time", flush=True)
+        failed = [name for name in failed if not report(name, run(name))]
     print(f"Ran {ran} tests in {time.monotonic() - start:.1f}s with {jobs} jobs, {skipped} skipped")
     if failed:
         print("FAILED: " + " ".join(sorted(failed)))

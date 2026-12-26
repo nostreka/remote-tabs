@@ -82,7 +82,7 @@ make test
 make bench
 ```
 
-`make test` runs up to eight tests at once, one for every two cores. On a busy machine set `JOBS`, for example `make test JOBS=2`.
+`make test` runs up to eight tests at once, one for every two cores. On a busy machine set `JOBS`, for example `make test JOBS=2`. A test that fails is run again alone, and only then counts as failed.
 
 The WebGL tests need `libegl1`, `libgles2` and Linux 7.0, and are skipped without them. On an older, throwaway machine `WEBGL_WITHOUT_LOCK=1` runs `tests/test_webgl.py` with an unlocked Mesa, to try a new Firefox. The lock itself is in `tests/test_confine.py`.
 
