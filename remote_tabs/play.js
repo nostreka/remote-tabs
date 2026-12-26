@@ -6,6 +6,10 @@ const { remoteTabs: motion } = Cu.getGlobalForObject(Services)
 // A viewer that cannot play, or an agent, gets the page as it is for this long.
 const PLAIN_MS = 3000
 const PLAYED = 8
+// Measuring takes a while. On a page that never rests it may use this share of
+// the time after a burst. Then the page is shown as it is for a while.
+const SHARE = 0.25
+const BURST_MS = 500
 const MARGIN = 24
 const CODES = { translate: 1, scale: 2, rotate: 3, turn: 4, skew: 5, matrix: 6 }
 const IDENTITY = { 1: [0, 0], 2: [1, 1], 3: [0], 4: [0, 0, 0], 5: [0, 0], 6: [1, 0, 0, 1, 0, 0] }
@@ -407,6 +411,20 @@ function played(node) {
 
 // Called right before a picture of the view.
 function playback(wanted) {
+  const began = ChromeUtils.now()
+  const items = play(wanted)
+  if (items.length) {
+    store.spent = Math.max(0, store.spent - (began - store.measured) * SHARE) + ChromeUtils.now() - began
+    store.measured = began
+    if (store.spent > BURST_MS) {
+      store.plain = Date.now() + PLAIN_MS
+      store.spent = 0
+    }
+  }
+  return items
+}
+
+function play(wanted) {
   if (!wanted) store.plain = Date.now() + PLAIN_MS
   const all = wanted && !(Date.now() < store.plain) ? motion.running(window) : []
   // The page can have changed the mask itself.
