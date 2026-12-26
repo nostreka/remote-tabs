@@ -920,6 +920,117 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(peer.wait(watching)["refused"], "updating")
         self.assertFalse(self.maintain("release")["draining"])
 
+    def restart(self):
+        self.stop(self.service)
+        self.service.shutdown()
+        self.service.server_close()
+        self.start()
+        peer = self.peer()
+        return peer, {r["tab"]: r for r in peer.hello()["catalog"]["tabs"]}
+
+    def test_forced_update_keeps_each_tab(self):
+        """A forced drain must keep every tab under its ID and holder, never show a private one to its agent, and name what each page lost until somebody uses it."""
+        self.enterContext(patch.object(service, "QUIET_SECONDS", 0))
+        peer = self.peer()
+        peer.hello()
+        owner = {"role": "owner", "peer": "phone"}
+        agent = self.agent(peer)
+        plain, typed, held, private = [self.open(peer, agent) for _ in range(4)]
+        self.assertEqual(peer.wait(self.act(peer, agent, typed, 1, KEY))["outcome"], "done")
+        peer.call("control", tab=held, controller="owner", **{"as": owner})
+        peer.call("control", tab=private, controller="owner", private=True, **{"as": owner})
+        status = self.maintain("status")
+        self.assertEqual((status["unused"], status["holds"]), (False, ["agent", "private", "text"]))
+        self.assertFalse(self.maintain("drain", unused=True)["draining"])
+        leave = self.service.leave
+        texts = self.service.pages[typed]
+        self.service.leave = lambda page: None if page is texts else leave(page)
+        self.assertTrue(self.maintain("drain", unused=True, force=True)["draining"])
+        self.assertEqual(peer.wait(self.act(peer, agent, plain, 1))["refused"], "updating")
+        before = {tab: dict(r) for tab, r in self.service.records.items()}
+
+        saved = json.loads((self.state / "tabs").read_text())
+        self.assertEqual(saved.keys(), before.keys())
+        peer, after = self.restart()
+        self.assertEqual(after.keys(), before.keys())
+        for tab, record in after.items():
+            same = ("peer", "environment", "thread", "controller", "owner", "private")
+            self.assertEqual([record[k] for k in same], [before[tab][k] for k in same])
+        agent = self.agent(peer)
+        inspect = lambda tab: peer.wait(self.act(peer, agent, tab, None, dict(op="inspect")))
+        self.assertEqual(inspect(private)["refused"], "private")
+        note = lambda tab: [e["text"] for e in inspect(tab)["errors"] if e["text"] in service.LOST.values()]
+        self.assertEqual((note(plain), note(held)), ([], []))
+        self.assertEqual(note(typed), [service.LOST["text"]])
+        look = dict(op="sync", rev=1, y=0, frame=0)
+        for tab, lost in ((typed, "text"), (private, "private"), (held, None)):
+            seen = peer.wait(self.act(peer, owner, tab, None, look)).get("lost")
+            self.assertEqual(seen and seen["what"], lost)
+        click = self.act(peer, agent, typed, after[typed]["generation"])
+        self.assertEqual(peer.wait(click)["outcome"], "done")
+        self.assertEqual(note(typed), [])
+
+    def test_restart_while_tabs_come_back(self):
+        """A restart that follows another one at once must not lose the tabs that still load, and text in a frame counts as lost."""
+        peer = self.peer()
+        peer.hello()
+        agent = self.agent(peer)
+        first, second = self.open(peer, agent), self.open(peer, agent)
+        self.service.pages[first].draft = "frame"
+        self.assertTrue(self.maintain("drain", unused=True, force=True)["draining"])
+        self.assertEqual(self.service.pages[first].losing, "text")
+        self.stop(self.service)
+        self.service.shutdown()
+        self.service.server_close()
+        perform = Scripted.perform
+        with patch.object(Scripted, "perform", lambda *a, **k: time.sleep(1) or perform(*a, **k)):
+            self.start()
+            self.peer().hello()
+            self.assertEqual(self.maintain("status")["pendingOpens"], 2)
+            self.assertTrue(self.maintain("drain", unused=True, force=True)["draining"])
+            peer, after = self.restart()
+        self.assertEqual(after.keys(), {first, second})
+
+    def test_late_forced_drain_holds_nothing(self):
+        """A drain whose caller has given up must not close the worker to everybody."""
+        peer = self.peer()
+        peer.hello()
+        self.open(peer, self.agent(peer))
+        with patch.object(service, "FORCE_SECONDS", 0):
+            self.assertFalse(self.maintain("drain", unused=True, force=True)["draining"])
+
+    def test_held_tabs_are_apart_from_what_an_earlier_worker_reads(self):
+        """A worker before this one gives every listed tab to its agent, so a held one must not be on that list. A released drain takes nothing."""
+        self.enterContext(patch.object(service, "QUIET_SECONDS", 0))
+        peer = self.peer()
+        peer.hello()
+        agent = self.agent(peer)
+        plain, held = self.open(peer, agent), self.open(peer, agent)
+        peer.call("control", tab=held, controller="owner", private=True, **{"as": {"role": "owner", "peer": "phone"}})
+        self.assertTrue(self.maintain("drain", unused=True, force=True)["draining"])
+        self.assertFalse(self.maintain("release")["draining"])
+        self.assertIsNone(self.service.pages[held].losing)
+        self.assertTrue(self.maintain("drain", unused=True, force=True)["draining"])
+        self.stop(self.service)
+        kept = json.loads((self.state / "kept").read_text())
+        self.assertEqual([t["tab"] for t in kept["tabs"]], [plain])
+        self.assertEqual([t["tab"] for t in kept["held"]], [held])
+
+    def test_forgotten_control_does_not_hold_an_update(self):
+        """A tab the owner took and left alone must not hold an update, and must come back in their hands."""
+        self.enterContext(patch.object(service, "QUIET_SECONDS", 0.3))
+        peer = self.peer()
+        peer.hello()
+        tab = self.open(peer, self.agent(peer))
+        peer.call("run", peer="host", environment="env", thread="t1", run=None)
+        time.sleep(0.4)
+        peer.call("control", tab=tab, controller="owner", **{"as": {"role": "owner", "peer": "phone"}})
+        self.assertEqual(self.maintain("status")["holds"], ["used"])
+        time.sleep(0.4)
+        self.assertTrue(self.maintain("drain", unused=True)["draining"])
+        _, after = self.restart()
+        self.assertEqual((after[tab]["controller"], after[tab]["owner"]), ("owner", "phone"))
+
     def test_kept_fields(self):
         """An agent must learn only an opaque ID, only the owner in control may use it, and it must end with its tab but survive an update."""
         self.enterContext(patch.object(service, "QUIET_SECONDS", 0))

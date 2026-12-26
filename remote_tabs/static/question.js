@@ -75,3 +75,24 @@ export function showBlocked(count = 0, allow) {
 $('ignore').onclick = () => {
   note.hidden = true
 }
+
+// A restart of Browser brought the page back without everything it held.
+const lost = $('lost')
+let missing
+export function showLost(what) {
+  if (!what || what.since === missing) return
+  missing = what.since
+  const gone = {
+    text: t('The text typed here is gone.', 'Wpisany tu tekst przepadł.'),
+    private: t('Start the sign-in again.', 'Zacznij logowanie od nowa.'),
+    page: t('Something open on it may be gone.', 'Coś, co było na niej otwarte, mogło przepaść.')
+  }
+  lost.querySelector('p').textContent =
+    t('Browser was updated and this page loaded again. ', 'Przeglądarka się zaktualizowała i strona wczytała się od nowa. ') +
+    (gone[what.what] ?? gone.page)
+  $('noted').textContent = 'OK'
+  lost.hidden = false
+}
+$('noted').onclick = () => {
+  lost.hidden = true
+}
