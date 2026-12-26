@@ -189,6 +189,16 @@ class Playback(unittest.TestCase):
         self.browser.content("document.body.scrollTop = 300")
         self.sync(force=True)
         self.assertEqual(self.browser.content("return document.body.scrollTop"), 300)
+        self.load(far, "<div id=host><div id=a></div></div>")
+        self.browser.content("""this.inner = document.getElementById('host').attachShadow({ mode: 'closed' })
+            this.inner.innerHTML = '<section style="overflow:auto;height:400px"><slot></slot></section>'
+            this.inner.firstChild.scrollTop = 300""")
+        self.sync(force=True)
+        self.assertEqual(self.browser.content("return this.inner.firstChild.scrollTop"), 300)
+        self.assertEqual(len(self.load(SPIN + SPINNER, "<div id=a></div>")[0]["played"]), 1)
+        self.browser.content("document.getElementById('a').style.transition = 'all 4s linear allow-discrete'")
+        self.assertEqual(self.sync(force=True)[0]["played"], [])
+        self.assertEqual(self.pixel(70, 70), (22, 128, 108))
         self.load(SPIN + SPINNER, "<div id=a></div>")
         self.browser.content("""const a = document.getElementById('a')
             a.style.transition = 'background-color 30s'
@@ -218,6 +228,10 @@ class Playback(unittest.TestCase):
         self.browser.content("document.getAnimations()[0].currentTime += 60")
         (nudged,) = self.sync(force=True)[0]["played"]
         self.assertNotEqual(nudged["clock"], moved["clock"])
+        self.browser.content("document.getAnimations()[0].playbackRate = 0")
+        self.assertEqual(self.sync(force=True)[0]["played"], [])
+        self.browser.content("document.getAnimations()[0].playbackRate = 1")
+        self.assertEqual(len(self.sync(force=True)[0]["played"]), 1)
         self.browser.content("document.getElementById('a').style.maskImage = 'linear-gradient(90deg,red 50%,transparent 50%)'")
         self.assertEqual(self.sync(wait=500)[0]["played"], [])
 

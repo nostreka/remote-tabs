@@ -167,7 +167,7 @@ function plane({ selector, style, moves }, colour, solid = '') {
   const own = layers ? style.backgroundImage + ',' : ''
   const list = (name, last) => (layers ? style[name] + ',' : '') + last
   // A smoothed corner lets a little through where the box meets its shadow.
-  const around = Array(solid ? 1 : 8).fill(`0 0 0 ${2 * (innerWidth + innerHeight)}px ${colour}`).join()
+  const shadows = Array(solid ? 1 : 8).fill(`0 0 0 ${2 * (innerWidth + innerHeight)}px ${colour}`).join()
   const flat = c => `linear-gradient(${c},${c})`
   return `${selector}{mask-image:none!important;opacity:1!important;${moves ? 'transform:matrix(1,0,0,1,0,0)!important;' : ''}
     background-image:${own}${flat(style.backgroundColor)},${flat(colour)}!important;
@@ -176,7 +176,7 @@ function plane({ selector, style, moves }, colour, solid = '') {
     background-repeat:${list('backgroundRepeat', 'repeat,repeat')}!important;
     background-origin:${list('backgroundOrigin', 'border-box,border-box')}!important;
     background-clip:${layers ? style.backgroundClip + ',' : ''}${style.backgroundClip.split(',').at(-1)},border-box!important;
-    box-shadow:${style.boxShadow === 'none' ? '' : style.boxShadow + ','}${around}!important;
+    box-shadow:${style.boxShadow === 'none' ? '' : style.boxShadow + ','}${shadows}!important;
     ${solid && `border-radius:0!important;filter:${solid}!important`}}`
 }
 const BLACK = 'rgb(0,0,0)',
@@ -207,11 +207,17 @@ function holds(scroller, found) {
   return scroller.scrollLeft < 0 || found.some(b => b.right + x >= scroller.scrollWidth - 1 || b.bottom + y >= scroller.scrollHeight - 1)
 }
 
+// The element that holds this one on the page, also in a closed shadow root.
+function around(el) {
+  const node = el.flattenedTreeParentNode
+  return node?.nodeType === 1 ? node : null
+}
+
 // Do the work for one element. If something scrolled after all, put it back in
 // the same task and never measure this element again.
 function unmoved(el, work) {
   const places = []
-  for (let n = el.parentElement; n; n = n.parentElement)
+  for (let n = around(el); n; n = around(n))
     if (n.scrollTop || n.scrollLeft) places.push([n, n.scrollTop, n.scrollLeft])
   const result = work()
   root.getBoundingClientRect()
@@ -260,7 +266,7 @@ function candidate(anim, all) {
   const found = boxes(el)
   if (holds(root, found)) return null
   let clip = [0, 0, innerWidth, innerHeight]
-  for (let n = el; n && n !== document.documentElement; n = n.parentElement) {
+  for (let n = el; n && n !== document.documentElement; n = around(n)) {
     const s = n === el ? style : getComputedStyle(n)
     if (['fixed', 'sticky'].includes(s.position)) return null
     if (n === el) continue
@@ -279,7 +285,7 @@ function candidate(anim, all) {
     duration, delay, endDelay, Number.isFinite(iterations) ? iterations : null, iterationStart,
     DIRECTIONS.indexOf(timing.direction), anim.playbackRate, 0,
   ]
-  if (!(duration > 0) || !numbers.every(n => n === null || Number.isFinite(n))) return null
+  if (!(duration > 0) || !anim.playbackRate || !numbers.every(n => n === null || Number.isFinite(n))) return null
   // The picture is opaque. An opacity that stays the same goes with the keyframes.
   const opacity = frames.some(f => f.opacity !== undefined) ? null : Number(style.opacity)
   return { el, anim, frames, moves, opacity, style, clip, numbers, selector: path(el) }
@@ -386,7 +392,12 @@ function mask(items) {
     if (store.mask) utils.removeSheetUsingURIString(store.mask, utils.USER_SHEET)
     store.mask = uri
   }
+  const before = store.masked
   store.masked = new Set(items.map(i => i.el))
+  // The page can have given an element a transition that also takes a mask.
+  for (const el of before)
+    if (!store.masked.has(el) && getComputedStyle(el).transitionBehavior.includes('allow-discrete'))
+      for (const a of el.getAnimations()) if (a.transitionProperty === 'mask-image') a.cancel()
 }
 
 function played(node) {

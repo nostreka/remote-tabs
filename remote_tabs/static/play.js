@@ -43,7 +43,7 @@ export function read({ id, box, origin, clip, timing, clock, keyframes }) {
   const [duration, delay, endDelay, iterations, iterationStart, direction, rate, time] = timing
   // The clock runs for as long as the page is open.
   if (!numbers([duration, delay, endDelay, iterations ?? 0, iterationStart, direction, rate, time], 8, 1e12)) fail()
-  if (duration <= 0 || (iterations ?? 0) < 0 || iterationStart < 0 || !DIRECTIONS[direction]) fail()
+  if (duration <= 0 || !rate || (iterations ?? 0) < 0 || iterationStart < 0 || !DIRECTIONS[direction]) fail()
   if (keyframes.length < 2 || keyframes.length > 32 || !keyframes.every(f => Array.isArray(f) && f.length === 4)) fail()
   const frames = keyframes.map(([offset, curve, opacity, ops], i) => {
     if (!numbers([offset], 1) || offset < (keyframes[i - 1]?.[0] ?? 0) || offset > 1) fail()
