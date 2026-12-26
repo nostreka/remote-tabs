@@ -627,7 +627,7 @@ async function perform(q, foreground, draft) {
     if (q.op === 'attach') q.room = asked = surface.room
     response = await exchange(q, lag, current)
     if (!response) return
-    const { r, images, parts, ms, bytes, delivery } = response
+    const { r, images, parts, ms, bytes } = response
     if (q.op === 'attach' || r.reset) reconnects = 0
     if (q.op !== 'strip') {
       ask(r.dialog)
@@ -722,7 +722,7 @@ async function perform(q, foreground, draft) {
     }
     if (r.frame && (r.reset || r.frame > surface.frame)) {
       const resize = r.height !== surface.height
-      if (!surface.draw(q, r, images, parts, delivery)) {
+      if (!surface.draw(q, r, images, parts)) {
         askFrame()
         if (!draft?.rich) return
       }
