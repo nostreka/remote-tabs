@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // The native scroller owns motion. A verified viewport, document strips and
 // sticky surfaces all use the same CSS coordinate system, including half pixels.
+import { Player } from './play.js'
 import { decode, fastLink, setShape, simulatedRTT } from './transport.js'
 
 export const $ = id => document.getElementById(id)
@@ -51,6 +52,7 @@ export class Surface {
     this.pins = new Map()
     this.under = []
     this.archive = new Map()
+    this.player = new Player($('played'))
     this.clear()
     this.fit()
     new ResizeObserver(() => this.fit()).observe($('stage'))
@@ -64,6 +66,7 @@ export class Surface {
     for (const pin of this.pins.values()) dispose(pin.image)
     this.pins.clear()
     $('pins').replaceChildren()
+    this.player.clear()
     this.frame = 0
     this.rev = 0
     this.scene = null
@@ -376,10 +379,9 @@ export class Surface {
       this.fit()
     }
     if (r.base === 'frame' && this.frame !== (r.on ?? q.frame)) return false
-    if (r.under) {
-      this.backdrop(r, images)
-      images = images.slice(0, r.patches.length)
-    }
+    const layers = images.slice(r.patches.length + (r.under?.length || 0))
+    if (r.under) this.backdrop(r, images)
+    images = images.slice(0, r.patches.length)
     if (Array.isArray(r.base)) {
       const tiles = r.base.map(id => [...this.strips].find(([, tile]) => tile.id === id))
       if (tiles.some(tile => !tile)) return false
@@ -416,6 +418,7 @@ export class Surface {
       this.correction = { bases: [r.strip], parts: [] }
     }
     this.updatePins(r, images)
+    this.player.show(r.played || [], layers, r.y)
     this.coverage()
     return true
   }

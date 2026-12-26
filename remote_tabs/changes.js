@@ -21,6 +21,9 @@ function hook() {
   // Milliseconds between two looks at a page that just did something, how long
   // that lasts, and between two looks at a quiet one.
   const SOON = 50, LIVELY = 2000, QUIET = 250
+  // The compositor moves transform and opacity without a paint. Follow what
+  // the viewer does not play by itself about once per frame.
+  const MOVING = 16
   // The current window of each tab, or frame from another site, that lives
   // here, and the last difference between its counters.
   const roots = new Map()
@@ -29,6 +32,55 @@ function hook() {
   let pace = 0
   let lively = 0
   const embedded = win => win.browsingContext.parentWindowContext?.isInProcess
+  // Animations the viewers play, and the counters after the host's last look.
+  const plays = new WeakMap()
+  const followed = new WeakSet()
+  function running(win) {
+    const found = []
+    for (const context of win.browsingContext.getAllBrowsingContextsInSubtree()) {
+      // Only a frame in this process has one.
+      const document = context.docShell?.domWindow?.document
+      if (!document) continue
+      for (const tree of [document, ...document.getConnectedShadowRoots()])
+        for (const a of tree.getAnimations()) if (a.playState === 'running') found.push(a)
+    }
+    return found
+  }
+  const same = ({ anim, startTime, rate }) =>
+    anim.playState === 'running' && anim.startTime === startTime && anim.playbackRate === rate
+  const count = ({ windowUtils: u }) =>
+    [u.animationTriggeredRestyles, u.restyleGeneration, u.framesReflowed, u.framesConstructed]
+  // Reading a page where the compositor moves something repaints it once. No
+  // more than that has happened if only animations got a new style.
+  function echo(win) {
+    const play = plays.get(win)
+    if (!play) return false
+    const now = count(win)
+    const [moved, styled, ...laidOut] = now.map((n, i) => n - play.seen[i])
+    play.seen = now
+    return moved > 0 && moved === styled && !laidOut.some(Boolean) &&
+      play.list.every(same) && running(win).length === play.list.length
+  }
+  // Shared with the scripts of the host in this process.
+  Cu.getGlobalForObject(Services).remoteTabs = {
+    running,
+    play(win, list) {
+      if (!list.length) return plays.delete(win)
+      list = list.map(anim => ({ anim, startTime: anim.startTime, rate: anim.playbackRate }))
+      plays.set(win, { list, seen: count(win) })
+      // The end of an animation does not always cause a paint.
+      for (const { anim } of list) {
+        if (followed.has(anim)) continue
+        followed.add(anim)
+        for (const name of ['finish', 'cancel']) anim.addEventListener(name, () => win.docShell && tell(win))
+      }
+    },
+    moving(win) {
+      const played = new Set(plays.get(win)?.list.map(({ anim }) => anim))
+      return running(win).some(a => a.isRunningOnCompositor && !played.has(a))
+    },
+  }
+  const { moving } = Cu.getGlobalForObject(Services).remoteTabs
   function tell(win) {
     while (embedded(win)) win = win.parent
     Services.cpmm.sendAsyncMessage('RemoteTabs:Painted', { context: win.browsingContext.id })
@@ -39,33 +91,35 @@ function hook() {
   }
   function stir() {
     lively = Date.now() + LIVELY
-    if (pace !== SOON) wait(SOON)
+    if (!pace || pace > SOON) wait(SOON)
   }
 
   // Firefox reports no paint when only a canvas changes. It still sends the
   // new picture on, in a transaction without a paint.
   function check(root, { win, seen }) {
-    if (Cu.isDeadWrapper(win) || !win.docShell) return roots.delete(root), false
-    if (!win.browsingContext.isActive) return false
+    if (Cu.isDeadWrapper(win) || !win.docShell) return roots.delete(root), Infinity
+    if (!win.browsingContext.isActive) return Infinity
     const { lastTransactionId, paintCount } = win.windowUtils
     if (lastTransactionId - paintCount !== seen) {
       roots.set(root, { win, seen: lastTransactionId - paintCount })
       lively = Date.now() + LIVELY
       tell(win)
     }
-    return true
+    if (!moving(win)) return SOON
+    tell(win)
+    return MOVING
   }
   function look() {
-    let active = false
+    let next = Infinity
     for (const [root, state] of roots) {
       try {
-        active = check(root, state) || active
+        next = Math.min(next, check(root, state))
       } catch {
         // A document that is just going away must not end this for the others.
       }
     }
     // Nobody looks at a hidden tab until it is shown again.
-    if (active) wait(Date.now() < lively ? SOON : QUIET)
+    if (next < Infinity) wait(next === SOON && Date.now() >= lively ? QUIET : next)
     else pace = 0
   }
   function appear(win) {
@@ -77,6 +131,7 @@ function hook() {
     known.add(root)
     // The root outlives its documents. Ask each event for the current one.
     root.addEventListener('MozAfterPaint', ({ target }) => {
+      if (echo(target)) return
       tell(target)
       stir()
     }, true)

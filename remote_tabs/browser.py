@@ -94,8 +94,9 @@ def preferences(base, port):
         "signon.rememberSignons": False,
         "browser.formfill.enable": False,
         "dom.disable_open_during_load": True,
-        # Paint every animation frame in the page, where it can be noticed.
-        "layers.offmainthreadcomposition.async-animations": False,
+        # Transform and opacity move without a paint, so a paint means that
+        # something else changed. changes.js follows what no viewer plays.
+        "layers.offmainthreadcomposition.async-animations": True,
         "dom.popup_allowed_events": "",
         "browser.link.open_newwindow": 1,
         "browser.link.open_newwindow.restriction": 0,
