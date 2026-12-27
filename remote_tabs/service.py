@@ -11,6 +11,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import select
 import signal
 import socket
@@ -257,6 +258,16 @@ def origin(url):
     return f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}"
 
 
+def development(dev):
+    # Only the local, authenticated broker can create this listener and its proof.
+    host = dev["origin"]
+    if not re.fullmatch(r"http://nostreka-[0-9a-f-]{36}\.localhost:[1-9][0-9]{0,4}", host):
+        raise ValueError()
+    if not urlsplit(host).port or not re.fullmatch(r"[\w-]{43}", dev["proof"], re.ASCII):
+        raise ValueError()
+    return address(host + "/" + dev["path"].lstrip("/"), host)
+
+
 class View(Page):
     """What one viewer has seen of a page, and how soon it may see the next change."""
 
@@ -301,6 +312,7 @@ class SharedPage(Page):
     def __init__(self, scope):
         super().__init__(scope)
         self.viewers = {}
+        self.dev_origin = self.dev_proof = None
         self.download_since = 0
         self.downloads = {}
         self.touched = time.monotonic()
@@ -388,6 +400,7 @@ class SharedPage(Page):
             view.tab.rev = self.tab.rev
             self.viewers[key] = view
         view = self.viewers[key]
+        view.dev_origin = view.tab.gecko.dev_origin = self.dev_origin
         # A page that opened again has another Firefox tab.
         view.handle, view.id, view.scope = self.handle, self.id, self.scope
         return view
@@ -511,6 +524,11 @@ class Service(Home):
         )
         self.shown(page)
         page.tab = Tab(self.browser, self.encoder)
+        if page.dev_proof:
+            page.tab.gecko.dev_origin = page.dev_origin
+            self.browser.chrome(
+                "w.remoteTabDevServers.set(tab, ...arguments)", page.dev_origin, page.dev_proof
+            )
         if page.layout:
             # The page opens again in a new Firefox tab, as big as before.
             self.browser.layouts[page.id] = page.layout
@@ -539,8 +557,30 @@ class Service(Home):
         record["version"] = self.revision
         return record
 
+    def release_dev(self, tab, notify=True):
+        page = self.pages[tab]
+        if page.dev_proof:
+            page.dev_proof = None
+            if notify and self.broker:
+                self.broker.send({"devClosed": page.dev_origin})
+            self.urgent.append(Job(Nobody, None, "release dev", tab, page=page))
+            self.guard.notify_all()
+
+    def revoke_listener(self, job):
+        # A later listener could reuse this loopback port. Drop Firefox's
+        # exception even if the owner keeps the disconnected document open.
+        with self.lock:
+            if self.browser and not self.stopping:
+                try:
+                    self.browser.window("w.remoteTabDevServers.remove(arguments[0])", job.page.dev_origin)
+                except (BrowserError, ConnectionError, TimeoutError):
+                    self.firefox_stopped()
+        with self.guard:
+            self.active = None
+
     def forget(self, tab):
         if self.records.pop(tab, None):
+            self.release_dev(tab)
             self.pages.pop(tab, None)
             self.uploads.forget(tab)
             self.revision += 1
@@ -558,6 +598,8 @@ class Service(Home):
 
     def remember(self, tab, url=None):
         # Keep what it takes to open this tab again after it expires.
+        if self.pages[tab].dev_origin:
+            return  # The private listener exists only for this live tab.
         record = self.records[tab]
         url = url or self.addresses.get(tab, {}).get("url")
         # A window without an address has nothing to open again.
@@ -668,6 +710,8 @@ class Service(Home):
         tabs, held = [], []
         returning = {job.tab for job in self.returning}
         for tab, record in self.records.items():
+            if self.pages[tab].dev_origin:
+                continue
             if record["state"] != "live" and tab not in returning and tab not in self.addresses:
                 continue  # Its page never arrived.
             page = self.pages[tab]
@@ -860,6 +904,8 @@ class Service(Home):
             if self.stopping:
                 raise ConnectionError("stopping")
             previous, self.broker = self.broker, conn
+            for tab in self.pages:
+                self.release_dev(tab, notify=False)
             self.runs.clear()
             self.uploads.clear()
             self.let_go(lambda *_: True)
@@ -876,6 +922,7 @@ class Service(Home):
             worker=self.worker,
             lastId=self.last_id,
             uploads=True,
+            devServers=True,
             clickModifiers=True,
             canvasInput=True,
             signIn=True,
@@ -895,6 +942,8 @@ class Service(Home):
         with self.guard:
             if self.broker is conn:
                 self.broker = None
+                for tab in self.pages:
+                    self.release_dev(tab, notify=False)
                 self.runs.clear()
                 self.uploads.clear()
                 self.let_go(lambda *_: True)
@@ -1040,7 +1089,12 @@ class Service(Home):
         if who["role"] != "executor":
             raise ValueError()
         url = q.get("url")
-        if url is not None:
+        dev = q.get("dev")
+        if dev is not None:
+            if url is not None or not isinstance(dev, dict) or not isinstance(dev.get("path"), str):
+                raise ValueError()
+            url = development(dev)
+        elif url is not None:
             address(url)
         entry, duplicate = self.enter(rid, q, "open")
         if duplicate:
@@ -1053,7 +1107,10 @@ class Service(Home):
         if reason:
             self.settle(entry, "refused", reason)
             return {"refused": reason, "outcome": "refused"}, None
-        job = self.reserve(conn, rid, who, entry, binding(who), self.scope, url)
+        job = self.reserve(conn, rid, who, entry, binding(who), "thread" if dev else self.scope, url)
+        if dev:
+            page = self.pages[job.tab]
+            page.dev_origin, page.dev_proof = dev["origin"], dev["proof"]
         if not url:
             self.settle(entry, "done")
             return self.finish(job, {"empty": True}), None
@@ -1186,7 +1243,9 @@ class Service(Home):
             command(sight(inner), None)
         elif op not in ("inspect", "snapshot"):
             # The size can still change before this runs.
-            wait = command(inner, None).get("wait")
+            page = self.pages.get(tab)
+            dev = page.dev_origin if page and page.dev_proof else None
+            wait = command(inner, None, dev_origin=dev).get("wait")
         # File contents arrive in many pieces. They never wait for Firefox or
         # hold up a tab, and only their start and end are operations.
         content = op == "upload" and inner["step"] == "data"
@@ -1350,6 +1409,8 @@ class Service(Home):
         page.person = changes.get("owner") or page.person
         page.acted = time.monotonic()
         record.update(changes, generation=record["generation"] + 1)
+        if record["private"]:
+            self.release_dev(tab)
         self.touch(record)
         self.remember(tab)
 
@@ -1457,7 +1518,7 @@ class Service(Home):
             return duplicate, None
         job = Job(conn, rid, "reply", tab, who=who, entry=entry)
         reason = self.deny(who, tab, True, q.get("generation"))
-        if not reason and self.records[tab].get("personal"):
+        if not reason and (self.records[tab].get("personal") or self.pages[tab].dev_origin):
             reason = "protected"  # Agents use the shared session, too.
         if reason:
             self.settle(entry, "refused", reason)
@@ -1499,6 +1560,12 @@ class Service(Home):
         # No device waits for this. The person's own page must not wait for others.
         return Job(Nobody, None, "renew", tab, who=dict(role="owner", peer=None), q=q)
 
+    def op_dev_closed(self, conn, rid, q):
+        for tab, page in self.pages.items():
+            if page.dev_origin and page.dev_origin == q["origin"]:
+                self.release_dev(tab, notify=False)
+        return {}, None
+
     def op_catalog(self, conn, rid, q):
         return {"catalog": self.catalog()}, None
 
@@ -1523,6 +1590,7 @@ class Service(Home):
         "run": op_run,
         "disconnect": op_disconnect,
         "open": op_open,
+        "devClosed": op_dev_closed,
         "personal": op_personal,
         "invite": op_invite,
         "reopen": op_reopen,
@@ -2023,6 +2091,7 @@ class Service(Home):
         # The drag whose move ran last.
         moved = None
         chores = {"recheck": self.recheck, "sleep": self.sleep, "let go": self.cancel}
+        chores["release dev"] = self.revoke_listener
         while True:
             if self.loading and time.monotonic() >= look_at:
                 if job := self.arrived():
@@ -2673,6 +2742,8 @@ class Service(Home):
                     changes["state"] = "live"
                 if "url" in meta:
                     changes["origin"] = origin(meta["url"])
+                    if page.dev_origin and changes["origin"] and changes["origin"] != page.dev_origin:
+                        self.release_dev(job.tab)
                 if isinstance(meta.get("title"), str):
                     changes["title"] = meta["title"]
                 changes["edited"] = bool(job.page.draft)

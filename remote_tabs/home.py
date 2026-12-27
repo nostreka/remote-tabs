@@ -115,6 +115,8 @@ def open_tab(browser, owner, scope, languages, zone):
 
 
 class Page:
+    dev_origin = None
+
     def __init__(self, scope):
         self.scope = scope
         self.handle = None
@@ -433,7 +435,7 @@ class Home(socketserver.ThreadingUnixStreamServer):
                 q = {k: v for k, v in q.items() if k not in ("strips", "chain")}
                 q.update({"frame": 0} if "frame" in q else {})
             layout = self.browser and self.browser.layouts.get(page.id)
-            q = command(q, layout.size if layout else (WIDTH, HEIGHT))
+            q = command(q, layout.size if layout else (WIDTH, HEIGHT), dev_origin=page.dev_origin)
             if private_input:
                 q["privateInput"] = True
             elif op == "insert" and "length" in q:

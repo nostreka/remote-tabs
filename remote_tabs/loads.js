@@ -6,6 +6,52 @@ const { EventDispatcher } = ChromeUtils.importESModule(
 const loads = new Map()
 let serial = 0
 
+// Only the broker's listener, for this tab and container. Other requests
+// keep Firefox's public HTTPS proxy, including requests from other tabs.
+const devServers = new Map()
+const local = uri => ["http", "ws"].includes(uri.scheme) &&
+  /^nostreka-[0-9a-f-]{36}\.localhost$/.test(uri.asciiHost)
+function routeFor(channel) {
+  const uri = channel.URI
+  if (!local(uri)) return
+  const route = devServers.get(uri.hostPort)
+  const info = channel.loadInfo
+  if (route?.browser.isConnected &&
+      info.targetBrowsingContext?.top === route.browser.browsingContext &&
+      info.originAttributes.userContextId === route.container) return route
+}
+const proxies = Cc["@mozilla.org/network/protocol-proxy-service;1"].getService(Ci.nsIProtocolProxyService)
+proxies.registerChannelFilter({
+  applyFilter(channel, proxy, callback) {
+    let result = proxy
+    try { if (routeFor(channel)) result = null }
+    finally { callback.onProxyFilterResult(result) }
+  },
+}, 0)
+Services.obs.addObserver(channel => {
+  if (!(channel instanceof Ci.nsIHttpChannel) || !local(channel.URI)) return
+  const route = routeFor(channel)
+  if (!route) return channel.cancel(Cr.NS_ERROR_ABORT)
+  channel.loadFlags |= Ci.nsIRequest.LOAD_BYPASS_CACHE | Ci.nsIRequest.INHIBIT_CACHING
+  channel.setRequestHeader("x-nostreka-preview", route.proof, false)
+}, "http-on-modify-request")
+w.remoteTabDevServers = {
+  remove(origin) { devServers.delete(new URL(origin).host) },
+  set(browser, origin, proof) {
+    const host = new URL(origin).host
+    const container = browser.browsingContext.originAttributes.userContextId
+    if (!container || devServers.has(host)) throw Error("Invalid development tab")
+    devServers.set(host, { browser, container, proof })
+  },
+}
+w.gBrowser.addTabsProgressListener({
+  onLocationChange(browser, progress, request, uri) {
+    if (!progress.isTopLevel || !uri || uri.spec === "about:blank") return
+    for (const [host, route] of devServers)
+      if (route.browser === browser && (!local(uri) || uri.hostPort !== host)) devServers.delete(host)
+  },
+})
+
 // Logins that the service typed, by tab: the document, the origin it may send
 // the login to, and what became of it. "sent" can be the word of the page. "out"
 // is what Firefox itself saw.
@@ -64,6 +110,8 @@ EventDispatcher.on("page-load", (_, e) => {
 })
 
 w.gBrowser.tabContainer.addEventListener("TabClose", ({ target }) => {
+  for (const [host, route] of devServers)
+    if (route.browser === target.linkedBrowser) devServers.delete(host)
   for (const [id, load] of loads) if (load.browser === target.linkedBrowser) loads.delete(id)
   fills.delete(target.linkedBrowser)
 })
