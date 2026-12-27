@@ -429,6 +429,7 @@ class Job:
         self.dispatched_generation = None
         self.created = time.monotonic()
         self.started = None
+        self.restoring = False
         # How long this job may wait for its page to change, in milliseconds.
         self.wait = fields.get("wait")
         # Paints counted before the last look at the page.
@@ -498,7 +499,7 @@ class Service(Home):
             same = {k: item[k] for k in same if k in item}
             own = dict(item["personal"]) if item["peer"] == PERSONAL else {}
             person = own.pop("person", None)
-            self.reserve(
+            job = self.reserve(
                 Nobody, None, {"role": "owner", "peer": None}, {}, binding(item), item["partition"],
                 None if own else item["url"], generation=item["generation"] + 1, **same, **own,
             )
@@ -508,7 +509,11 @@ class Service(Home):
             page.layout = item["size"]
             page.fields = item["fields"]
             page.lost = item["lost"]
-            page.touched -= QUIET_SECONDS
+            # Monotonic time is local to this boot. Older workers saved no timestamp.
+            last = item.get("lastUsed")
+            if type(last) in (float, int) and 0 < last <= time.time():
+                page.touched -= time.time() - last
+                job.restoring = True
             page.acted -= QUIET_SECONDS
             self.remember(item["tab"], item["url"])
         self.returning, self.jobs = self.jobs, self.returning
@@ -585,13 +590,36 @@ class Service(Home):
             self.uploads.forget(tab)
             self.revision += 1
 
-    def catalog(self):
+    def can_close_unused(self, tab, record, now, *, settling=False):
+        # Recheck under the same guard as dismiss(). The owner may be looking
+        # at a stale list. A settling thread already holds its own run binding.
+        return (
+            record["state"] == "live"
+            and record["controller"] == "executor"
+            and not record.get("personal")
+            and not record["private"]
+            and not record["edited"]
+            and not self.draining
+            and tab != self.active
+            and tab not in self.loading
+            and tab not in self.uploads.open
+            and not any(j.tab == tab for j in self.jobs)
+            and not any(j.tab == tab for j in self.waiting)
+            and (settling or binding(record) not in self.runs
+                 and now - self.pages[tab].touched >= QUIET_SECONDS)
+        )
+
+    def catalog(self, *, cleanup=False):
         now = time.monotonic()
+        tabs = []
+        for tab, record in self.records.items():
+            row = dict(record, idle=round(now - self.pages[tab].touched))
+            if cleanup and self.can_close_unused(tab, record, now):
+                row["canCloseUnused"] = True
+            tabs.append(row)
         return {
             "revision": self.revision,
-            "tabs": [
-                dict(r, idle=round(now - self.pages[tab].touched)) for tab, r in self.records.items()
-            ],
+            "tabs": tabs,
             # Closed on purpose. Any other tab that is missing got lost.
             "closed": list(self.closed),
         }
@@ -708,6 +736,7 @@ class Service(Home):
         # the first of them loads. A crash never brings back an older list.
         same = ("tab", "partition", "origin", "title", "generation", "opener", "replaces", "returned")
         tabs, held = [], []
+        epoch = time.time() - time.monotonic()
         returning = {job.tab for job in self.returning}
         for tab, record in self.records.items():
             if self.pages[tab].dev_origin:
@@ -731,6 +760,7 @@ class Service(Home):
                 thread=thread,
                 **own,
                 url=self.addresses.get(tab, {}).get("url"),
+                lastUsed=epoch + page.touched,
                 size=layout and layout.size,
                 pinned=bool(layout and layout.pinned),
                 fields=page.fields,
@@ -933,6 +963,7 @@ class Service(Home):
             keptFields=True,
             returns=True,
             personalTabs=True,
+            closeUnused=True,
             fill=True,
             admission="held" if self.draining else "open",
             catalog=self.catalog(),
@@ -1407,7 +1438,7 @@ class Service(Home):
         # A tab that the page opened earlier may not be listed yet.
         page.holders.append((now, holding(record)))
         page.person = changes.get("owner") or page.person
-        page.acted = time.monotonic()
+        page.touched = page.acted = time.monotonic()
         record.update(changes, generation=record["generation"] + 1)
         if record["private"]:
             self.release_dev(tab)
@@ -1453,7 +1484,7 @@ class Service(Home):
     def op_close(self, conn, rid, q):
         who = caller(q)
         tab = name(q["tab"], 64)
-        entry, duplicate = self.enter(rid, q, "close", tab)
+        entry, duplicate = self.enter(rid, q, q["op"], tab)
         if duplicate:
             return duplicate, None
         # Any owner device may close a page, even a private one, from a current view.
@@ -1468,6 +1499,11 @@ class Service(Home):
             reason = "controller"
         else:
             reason = None
+        if not reason and q["op"] == "closeUnused":
+            if q.get("generation") != record["generation"] or not self.can_close_unused(
+                tab, record, time.monotonic(), settling=who["role"] == "executor"
+            ):
+                reason = "protected"
         job = Job(conn, rid, "close", tab, who=who, entry=entry)
         if reason:
             self.settle(entry, "refused", reason)
@@ -1567,7 +1603,7 @@ class Service(Home):
         return {}, None
 
     def op_catalog(self, conn, rid, q):
-        return {"catalog": self.catalog()}, None
+        return {"catalog": self.catalog(cleanup=q.get("closeUnused") is True)}, None
 
     def op_outcome(self, conn, rid, q):
         if "ref" in q:
@@ -1598,6 +1634,7 @@ class Service(Home):
         "fill": op_fill,
         "control": op_control,
         "close": op_close,
+        "closeUnused": op_close,
         "settings": op_settings,
         "stay": op_stay,
         "signins": op_signins,
@@ -2708,7 +2745,8 @@ class Service(Home):
         with self.guard:
             self.active = None
             now = time.monotonic()
-            job.page.touched = now
+            if not job.restoring:
+                job.page.touched = now
             if not passive(job):
                 job.page.acted = now
             job.page.recheck = None
