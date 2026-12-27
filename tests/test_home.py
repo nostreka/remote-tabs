@@ -7,6 +7,7 @@ import io
 import itertools
 import json
 import os
+import re
 import secrets
 import socket
 import tempfile
@@ -582,6 +583,42 @@ class HomeTest(unittest.TestCase):
                 self.assertTrue(home.failed)
             finally:
                 home.shutdown()
+
+    def test_firefox_on_demand(self):
+        """Firefox must run only for tabs, keep sign-ins that end with it, and prove a new build before anybody needs it."""
+
+        def wait(done):
+            deadline = time.monotonic() + 10
+            while not done() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(done())
+
+        def status(home):
+            return home.maintenance({"action": "status"})
+
+        with self.broker() as (home, *_):
+            self.assertTrue(home.browser.running())
+        with patch("remote_tabs.home.RELEASE_SECONDS", 0), self.broker() as (home, call, agent, command):
+            self.assertIsNone(home.browser)
+            self.assertRegex(home.hello()["browser"]["version"], r"^[0-9.]+$")
+            self.assertIsNone(status(home)["webgl"])
+            who = {"as": agent("host", "a")}
+            tab = call("open", url=self.url, **who)["tab"]
+            first = home.browser
+            self.assertIsNotNone(status(home)["webgl"])
+            first.content("document.cookie = 'session=kept'")
+            time.sleep(1)
+            self.assertIs(home.browser, first)
+            call("close", tab=tab, generation=1, **who)
+            wait(lambda: not home.browser)
+            wait(lambda: not first.running())
+            call("open", url=self.url, **who)
+            self.assertIsNot(home.browser, first)
+            self.assertIn("session=kept", home.browser.content("return document.cookie"))
+        ini = self.state / "profile/compatibility.ini"
+        ini.write_text(re.sub("LastVersion=.*", "LastVersion=150.0_20260101000000/20260101000000", ini.read_text()))
+        with self.broker() as (home, *_):
+            self.assertTrue(home.browser.running())
 
     def test_private_login(self):
         """Only the private holder may edit login fields, with no value echoed or replayed after handback."""

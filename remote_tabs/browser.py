@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 """A dedicated Firefox process with a private Marionette connection."""
 
+import configparser
 import contextlib
 import ctypes
 import json
@@ -13,6 +14,7 @@ import struct
 import subprocess
 import tempfile
 import time
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -204,6 +206,30 @@ def gl_environment(base, driver):
     }
 
 
+def executable(binary):
+    exe = shutil.which(binary)
+    if not exe:
+        raise FileNotFoundError("Firefox executable not found")
+    return Path(exe).absolute()
+
+
+def build(binary):
+    """The version and build of a Firefox that is not running, or None if it does not say."""
+    ini = configparser.ConfigParser(interpolation=None)
+    with contextlib.suppress(OSError, ValueError, KeyError, configparser.Error):
+        ini.read_string((executable(binary).resolve().parent / "application.ini").read_text())
+        return ini["App"]["Version"], ini["App"]["BuildID"]
+    return None
+
+
+def has_opened(state, version, number):
+    """Whether exactly this Firefox was the last one to open the kept profile."""
+    with contextlib.suppress(OSError):
+        lines = (state / "profile" / "compatibility.ini").read_text().splitlines()
+        return any(line.startswith(f"LastVersion={version}_{number}/") for line in lines)
+    return False
+
+
 def parent_of(pid):
     return int(Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[1])
 
@@ -299,6 +325,8 @@ class Browser:
         os.mkfifo(pipe, 0o600)
         # Holding both ends keeps the pipe open whatever Firefox does.
         self.changes = os.open(pipe, os.O_RDWR | os.O_NONBLOCK)
+        # A thread can still wait for it when Firefox has quit.
+        weakref.finalize(self, os.close, self.changes)
         if not self.chrome((HERE / "changes.js").read_text(), str(pipe)):
             raise BrowserError("changes")
         # Where the EGL driver says whether it works. None without a GPU process.
@@ -481,6 +509,24 @@ class Browser:
         self.switch("chrome")
         return self._execute(chrome_script(0, script), args, async_)
 
+    def session(self):
+        """The cookies that end with this Firefox. None if they are too many for one message."""
+        return self.window(
+            """const cookies = Services.cookies.sessionCookies.map(c => [c.host, c.path, c.name, c.value,
+                c.isSecure, c.isHttpOnly, c.originAttributes, c.sameSite, c.schemeMap, c.isPartitioned])
+            return JSON.stringify(cookies).length < 4000000 ? cookies : null"""
+        )
+
+    def resume(self, cookies):
+        self.window(
+            """for (const [host, path, name, value, secure, httpOnly, origin, ...rest] of arguments[0])
+                try {
+                    Services.cookies.add(host, path, name, value, secure, httpOnly, true, Number.MAX_SAFE_INTEGER,
+                        origin, ...rest)
+                } catch {}""",
+            cookies,
+        )
+
     def dialog(self):
         """What the page asks, if it waits for an answer."""
         return self.chrome("return w.remoteTabDialogs.current(tab)") if self.asking.exists() else None
@@ -536,9 +582,7 @@ class Browser:
 
 @contextlib.contextmanager
 def firefox(binary="firefox", *, state=None, downloads=False):
-    exe = shutil.which(binary)
-    if not exe:
-        raise FileNotFoundError("Firefox executable not found")
+    exe = executable(binary)
     with gateway() as proxy, tempfile.TemporaryDirectory(prefix="remote-tabs-") as directory:
         base = Path(directory)
         profile = (state or base) / "profile"
@@ -597,7 +641,7 @@ def firefox(binary="firefox", *, state=None, downloads=False):
         }
         process = subprocess.Popen(
             [
-                str(Path(exe).absolute()),
+                str(exe),
                 "-headless",
                 "-no-remote",
                 "-profile",

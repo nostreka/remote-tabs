@@ -435,7 +435,7 @@ class Nobody:
 
 
 class Service(Home):
-    def __init__(self, state, browser):
+    def __init__(self, state, launch, *, version=None):
         # Guards the catalog, ledger and queues. Never held during Gecko work
         # or a socket write. Lock order: browser lock, then this guard.
         self.guard = threading.Condition()
@@ -479,7 +479,7 @@ class Service(Home):
         self.address_file = state / "tabs"
         self.addresses = load_addresses(self.address_file)
         self.uploads = Uploads(state)
-        super().__init__(state, browser, Broker)
+        super().__init__(state, launch, Broker, version=version)
         for item in kept:
             same = ("tab", "origin", "title", "opener", "replaces", "returned", "controller", "owner", "private")
             same = {k: item[k] for k in same if k in item}
@@ -499,7 +499,6 @@ class Service(Home):
             page.acted -= QUIET_SECONDS
             self.remember(item["tab"], item["url"])
         self.returning, self.jobs = self.jobs, self.returning
-        threading.Thread(target=self.listen, daemon=True).start()
         threading.Thread(target=self.gecko_loop, daemon=True).start()
         threading.Thread(target=self.close_unused, daemon=True).start()
 
@@ -520,6 +519,18 @@ class Service(Home):
 
     def terminate(self):
         os.kill(os.getpid(), signal.SIGTERM)
+
+    def wake(self):
+        if not self.browser:
+            super().wake()
+            threading.Thread(target=self.listen, args=(self.browser,), daemon=True).start()
+
+    def in_use(self):
+        # Even a tab without a page counts. Its viewers remember documents by
+        # numbers that another Firefox would give out again.
+        with self.guard:
+            work = self.records, self.jobs, self.urgent, self.loading, self.waiting, self.uploads.open
+            return any(work) or self.active is not None or self.news
 
     # Catalog and ledger, always under the guard.
 
@@ -603,7 +614,7 @@ class Service(Home):
                 return False
             pages = [(tab, page) for tab, page in self.pages.items() if page.handle]
         try:
-            if self.browser.news.exists():
+            if self.browser and self.browser.news.exists():
                 return False  # A page opened a tab that is not listed yet.
             for tab, page in pages:
                 url = self.leave(page)
@@ -869,7 +880,7 @@ class Service(Home):
             canvasInput=True,
             signIn=True,
             views=True,
-            browser={"version": self.browser.version, "platform": self.browser.platform},
+            browser=self.about,
             settings=self.settings(),
             keptSignIns=True,
             keptFields=True,
@@ -970,7 +981,7 @@ class Service(Home):
                 unused=not reasons,
                 holds=sorted(reasons) or ["page"] * (self.stuck and bool(live)),
                 night=self.night,
-                webgl=self.browser.webgl,
+                webgl=self.can_draw(),
             )
         if "id" in q:
             reply["id"] = q["id"]
@@ -1535,7 +1546,7 @@ class Service(Home):
         # tabs are already in the background. Never hold the catalog guard
         # while calling the driver, including during wake-up.
         with self.lock:
-            if self.stopping or self.failed:
+            if self.stopping or self.failed or not self.browser:
                 return
             try:
                 Gecko(self.browser).active(visible)
@@ -1548,6 +1559,9 @@ class Service(Home):
         """Learn when the next night begins, once the last one has."""
         with self.lock:
             if self.stopping or self.failed or self.night and time.time() < self.night:
+                return
+            if not self.browser:
+                self.night = None
                 return
             chosen = self.locale["timeZone"]
             for zone in dict.fromkeys((chosen, None)):
@@ -1744,15 +1758,15 @@ class Service(Home):
                 best, rank = job, order
         return best
 
-    def listen(self):
+    def listen(self, browser):
         # Firefox writes a byte per paint. Wake the Gecko thread for watched pages.
-        while not self.stopping:
-            if select.select([self.browser.changes], [], [], 1)[0]:
+        while not self.stopping and self.browser is browser:
+            if select.select([browser.changes], [], [], 1)[0]:
                 with contextlib.suppress(BlockingIOError):
-                    os.read(self.browser.changes, 65536)
+                    os.read(browser.changes, 65536)
                 with self.guard:
                     self.painted = True
-                    self.news = self.browser.news.exists()
+                    self.news = browser.news.exists()
                     if self.waiting or self.news:
                         self.guard.notify_all()
 
@@ -1772,7 +1786,7 @@ class Service(Home):
             if self.stopping or self.failed:
                 return None
             try:
-                counts = self.browser.window("return w.remoteTabPaints()") if painted else {}
+                counts = self.browser.window("return w.remoteTabPaints()") if painted and self.browser else {}
             except (BrowserError, ConnectionError, TimeoutError):
                 counts = {}
         now = time.monotonic()
@@ -1878,6 +1892,8 @@ class Service(Home):
     def adopt(self):
         """List the tabs that pages opened and drop those they closed. The caller holds the lock."""
         self.news = False
+        if not self.browser:
+            return
         news = self.browser.window("return w.remoteTabWindows.take()")
         with self.guard:
             known = {page.id: tab for tab, page in self.pages.items() if page.handle}
@@ -2372,6 +2388,7 @@ class Service(Home):
             try:
                 if self.stopping or self.failed:
                     raise BrowserError("stopping")
+                self.wake()
                 if op != "signins" and not self.sign_out(site, closed):
                     raise BrowserError("signout")
                 sites = self.browser.window("w.remoteTabSignIns.list(arguments[0])", async_=True)
@@ -2475,6 +2492,7 @@ class Service(Home):
                     self.shown(None)
                     if page.key[0] == PERSONAL:
                         with contextlib.suppress(BrowserError):  # The next close tries again.
+                            self.wake()
                             self.clear_storage()
                     meta, data = {"closed": True}, b""
                 elif job.q["op"] == "download":
@@ -2490,7 +2508,7 @@ class Service(Home):
                     if job.control:
                         middle = job.q.get("button") == "middle"
                         job.page.behind = time.monotonic() + BEHIND_SECONDS if middle else 0
-                    if job.wait is not None:
+                    if job.wait is not None and page.handle:
                         seen = self.paints(page)
                     if job.page.filled and job.q["op"] not in ("fill", *NAVIGATION):
                         select_tab(self.browser, page.handle, page.id, focus=False)
@@ -2540,7 +2558,7 @@ class Service(Home):
                     meta, data = reply
                     read = job.q["op"] in ("inspect", "snapshot") and "refused" not in meta
                     if job.who["role"] == "executor" and read:
-                        if not self.browser.webgl:
+                        if self.can_draw() is False:
                             # An agent reads these like messages of the page's console.
                             now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
                             meta.setdefault("errors", []).append({"level": "warn", "text": NO_WEBGL, "timestamp": now})
@@ -2584,6 +2602,10 @@ class Service(Home):
                     meta["refused"] = "expired"
                     gone = True
                 outcome = "unknown"
+                if reason == "start":
+                    outcome = "refused"
+                    if job.kind == "renew":
+                        page.asleep = job.q["url"]  # Its next use tries again.
             except (TypeError, ValueError, KeyError, AttributeError):
                 meta, data = {"refused": "request"}, b""
                 outcome = "unknown" if page.tab and page.tab.acted else "refused"
@@ -2594,12 +2616,12 @@ class Service(Home):
                 gone = True
                 self.firefox_stopped()
             finally:
-                if not self.failed and self.browser.news.exists():
+                if self.browser and not self.failed and self.browser.news.exists():
                     # In time for this reply.
                     with contextlib.suppress(BrowserError):
                         self.adopt()
                 page.used = time.monotonic()
-                if self.browser.shared.used:
+                if self.browser and self.browser.shared.used:
                     self.scratch_at = page.used
         if isinstance(page, View):
             known, page.asked = page.asked, {k: meta[k] for k in ("dialog", "picker", "passkey", "blocked") if k in meta}
