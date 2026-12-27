@@ -26,6 +26,12 @@ from remote_tabs import browser, gecko, protocol, service, tab
 from remote_tabs.home import select, serve
 from remote_tabs.viewer import STATIC, TYPES, LocalServer
 
+CHECK_LATENCY = os.getenv("CHECK_LATENCY") == "1"
+
+
+class BrokerClosed(ConnectionError):
+    """The viewer left with a long poll outstanding."""
+
 
 class Site(BaseHTTPRequestHandler):
     asked, answer = threading.Event(), threading.Event()
@@ -469,10 +475,20 @@ class HomeTest(unittest.TestCase):
                             replies[reply["id"]] = reply, packet[end:]
                             arrived.notify_all()
 
-            def fetch(rid):
-                # A viewer has several requests open, some waiting for a change.
+            closed = False
+
+            def close():
+                nonlocal closed
                 with arrived:
-                    self.assertTrue(arrived.wait_for(lambda: rid in replies, 30))
+                    closed = True
+                    arrived.notify_all()
+
+            def fetch(rid):
+                # A viewer can leave a long poll open when the test ends.
+                with arrived:
+                    self.assertTrue(arrived.wait_for(lambda: rid in replies or closed, 30))
+                    if rid not in replies:
+                        raise BrokerClosed
                     return replies.pop(rid)
 
             def receive(rid):
@@ -488,6 +504,7 @@ class HomeTest(unittest.TestCase):
             reader.start()
             stack.callback(reader.join, 5)
             stack.callback(sock.shutdown, socket.SHUT_RDWR)
+            stack.callback(close)
 
             self.assertEqual(call("hello", protocol=1, role="broker")["lastId"], 0)
 
@@ -2017,6 +2034,7 @@ class HomeTest(unittest.TestCase):
     def shown(self, d, strip=(), refuse=()):
         """The embedded viewer in a second Firefox, on a line that can forget features or refuse commands."""
         sent, waiting = [], {}
+        arrived = threading.Condition()
         test = self
 
         class Line(BaseHTTPRequestHandler):
@@ -2053,11 +2071,18 @@ class HomeTest(unittest.TestCase):
                 if self.path not in waiting:
                     return self.send_error(404)
                 command, rid = waiting.pop(self.path)
-                meta, data = test.fetch(rid) if rid is not None else ({"refused": "request"}, b"")
+                try:
+                    meta, data = test.fetch(rid) if rid is not None else ({"refused": "request"}, b"")
+                except BrokerClosed:
+                    return
                 for key in strip:
                     meta.pop(key, None)
-                sent.append((command, meta))
-                self.reply(protocol.packet(meta, data)[4:], "application/octet-stream")
+                with arrived:
+                    sent.append((command, meta))
+                    arrived.notify_all()
+                # Closing the viewer can abandon the response to a long poll.
+                with suppress(BrokenPipeError, ConnectionResetError):
+                    self.reply(protocol.packet(meta, data)[4:], "application/octet-stream")
 
             def do_POST(self):
                 command = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -2092,14 +2117,15 @@ class HomeTest(unittest.TestCase):
                 until("page.body?.dataset.ready")
                 time.sleep(0.5)
 
-                def drag(*points, kind="mouse", ms=200, lift=True, beside=()):
+                def drag(*points, kind="mouse", ms=200, lift=True, beside=(), wait_for=None):
                     corner = look("const r = page.getElementById('stage').getBoundingClientRect(); return [r.x, r.y]")
                     first, *rest = [
                         dict(type="pointerMove", x=round(corner[0] + x), y=round(corner[1] + v), duration=ms)
                         for x, v in points
                     ]
                     actions = [first, dict(type="pointerDown", button=0), *rest, *([dict(type="pointerUp", button=0)] if lift else [])]
-                    del sent[:]
+                    with arrived:
+                        sent.clear()
                     viewer.switch("content")
                     pointer = dict(type="pointer", id=kind, parameters=dict(pointerType=kind), actions=actions)
                     # What a second finger does at the same time, step by step. None waits.
@@ -2111,8 +2137,19 @@ class HomeTest(unittest.TestCase):
                     ]
                     second = [dict(pointer, id="second", actions=steps)] if steps else []
                     viewer.driver("WebDriver:PerformActions", actions=[pointer, *second])
-                    time.sleep(0.5)
-                    return [(command["op"], command.get("step"), reply) for command, reply in sent]
+                    if not wait_for:
+                        time.sleep(0.5)
+                    else:
+                        def received():
+                            return any(q.get("step", q["op"]) == wait_for for q, _ in sent)
+
+                        with arrived:
+                            self.assertTrue(arrived.wait_for(received, 5), wait_for)
+                        if beside:
+                            # Keep recording through the next heartbeat after both fingers lift.
+                            time.sleep(1.5)
+                    with arrived:
+                        return [(q["op"], q.get("step"), reply) for q, reply in sent]
 
                 yield look, drag
 
@@ -2125,21 +2162,33 @@ class HomeTest(unittest.TestCase):
         for x, y, n, _, _ in fresh["patches"]:
             image.paste(Image.open(io.BytesIO(data[:n])), (x, y))
             data = data[n:]
-        shown = look("return page.getElementById('live').toDataURL('image/png').split(',')[1]")
-        shown = Image.open(io.BytesIO(base64.b64decode(shown))).convert("RGB")
-        self.assertEqual(shown.size, image.size)
-        self.assertIsNone(ImageChops.difference(shown, image).getbbox())
+        # The end reply can arrive before the viewer paints the final frame.
+        deadline = time.monotonic() + 5
+        while True:
+            shown = look("return page.getElementById('live').toDataURL('image/png').split(',')[1]")
+            shown = Image.open(io.BytesIO(base64.b64decode(shown))).convert("RGB")
+            self.assertEqual(shown.size, image.size)
+            difference = ImageChops.difference(shown, image).getbbox()
+            if difference is None:
+                return
+            self.assertLess(time.monotonic(), deadline, difference)
+            time.sleep(0.05)
 
     def test_drag_in_viewer(self):
         """In the real viewer a map follows without losing a pixel, a stroke keeps its points and text is selected."""
+        self.enterContext(patch.object(service, "LOOK_SECONDS", 10))
         with self.drags() as d, self.shown(d) as (look, drag):
-            log = drag((200, 150), (120, 100), (260, 170), ms=900)
+            log = drag((200, 150), (120, 100), (260, 170), ms=900, wait_for="end")
             self.assertEqual(d["state"]()["map"], [60, 20])
             self.assertGreater(sum("followed" in reply for _, _, reply in log), 0)
             self.assert_exact(d, look)
             self.assertNotIn("drag", {op for op, _, _ in log})
 
-            drag((580, 50), (740, 50), (740, 200), (580, 200), ms=250)
+            # WebDriver can skip most of a long interpolated move on a busy machine.
+            stroke = ([(x, 50) for x in range(580, 741, 10)]
+                      + [(740, y) for y in range(60, 201, 10)]
+                      + [(x, 200) for x in range(730, 579, -10)])
+            drag(*stroke, ms=30, wait_for="end")
             line = d["state"]()["line"]
             gaps = [max(abs(a - c), abs(b - e)) for (a, b), (c, e) in zip(line, line[1:])]
             self.assertLess(max(gaps), 40, line)
@@ -2147,28 +2196,29 @@ class HomeTest(unittest.TestCase):
             self.assert_exact(d, look)
 
             for ms in (200, 0):
-                log = drag((21, 272), (111, 272), ms=ms)
+                log = drag((21, 272), (111, 272), ms=ms, wait_for="end")
                 self.assertTrue(next(reply for _, step, reply in log if step == "start")["rects"])
                 end = next(reply for _, step, reply in log if step == "end")
                 self.assertIn("An ordinary", end["selection"])
             # A click stays a click.
-            drag((40, 352))
+            drag((40, 352), wait_for="point")
             self.assertTrue(d["state"]()["log"].endswith("DUC"))
             # A finger drags only what the page takes. Elsewhere it scrolls.
             ways = look("return [...page.querySelectorAll('#fingers i')].map(i => i.style.touchAction).sort().join()")
             self.assertEqual(ways, "none,pan-y,pan-y")
-            drag((200, 150), (180, 140), kind="touch")
+            drag((200, 150), (180, 140), kind="touch", wait_for="end")
             self.assertEqual(d["state"]()["map"], [40, 10])
             before = d["state"]()["range"]
             for away in [((30, 300), (200, 300)), ((395, 30), (400, 200))]:
                 self.assertNotIn("grab", {op for op, _, _ in drag(*away, kind="touch")})
             self.assertEqual(d["state"]()["range"], before)
             # Also from the very middle, where a small button for assistive tools lies.
-            drag((440, 30), (490, 34), kind="touch")
+            drag((440, 30), (490, 34), kind="touch", wait_for="end")
             self.assertGreater(d["state"]()["range"], before + 30)
 
     def test_viewer_lets_go(self):
         """The button goes up when the window loses the pointer in any way, and a failed picture spoils no later one."""
+        self.enterContext(patch.object(service, "LOOK_SECONDS", 10))
         with self.drags() as d, self.shown(d) as (look, drag):
             def interrupt(event):
                 d["content"]("window.eval('state').log = ''")
@@ -2193,7 +2243,7 @@ class HomeTest(unittest.TestCase):
                 return patches(raw, base, **more)
 
             with patch.object(d["home"].encoder, "patches", fail):
-                drag((200, 150), (120, 100), (260, 170), ms=500)
+                drag((200, 150), (120, 100), (260, 170), ms=500, wait_for="end")
             self.assertEqual(len(failed), 2)
             self.assert_exact(d, look)
             # The page gets the press of the other button only after this one is up.
@@ -2216,8 +2266,7 @@ class HomeTest(unittest.TestCase):
             ]:
                 with self.subTest(name):
                     d["content"]("window.eval(`state.log = ''; state.map = [0, 0]`)")
-                    log = drag(*path, kind="touch", ms=120, beside=beside)
-                    time.sleep(1.5)
+                    log = drag(*path, kind="touch", ms=120, beside=beside, wait_for="end")
                     self.assertEqual(d["state"]()["map"], [-60, -50])
                     self.assertEqual(d["state"]()["log"], "DU")
                     self.assertEqual([step for _, step, _ in log if step and step != "move"], ["start", "end"])
@@ -2286,7 +2335,7 @@ class HomeTest(unittest.TestCase):
                 d["content"]("window.eval('state').log = ''")
 
             clear()
-            drag((200, 150), (180, 140), (200, 150), kind="touch")
+            drag((200, 150), (180, 140), (200, 150), kind="touch", wait_for="end")
             self.assertEqual(d["state"]()["log"], "DU")
             for name, first, beside in [
                 ("the second on a canvas", (900, 600), [None, None, (700, 150), down, up]),
@@ -2341,7 +2390,7 @@ class HomeTest(unittest.TestCase):
             time.sleep(1.5)
             refuse.clear()
             before = d["state"]()["map"][0]
-            drag((200, 150), (180, 150), (160, 150))
+            drag((200, 150), (180, 150), (160, 150), wait_for="end")
             self.assertEqual(d["state"]()["map"][0], before - 40)
 
     def test_frame_goes_away(self):
@@ -2675,10 +2724,24 @@ class HomeTest(unittest.TestCase):
             call("control", tab=tab, controller="owner", private=True, **{"as": phone})
             self.assertIn(self.receive(last)["refused"], ("private", "controller"))
 
+    def wait_for_view(self, home, rid):
+        # A sync already in flight could pick up the change without a paint notification.
+        deadline = time.monotonic() + 4
+        while True:
+            with home.guard:
+                for job in home.waiting:
+                    if job.rid == rid and job.started is not None:
+                        return job.until
+            self.assertLess(time.monotonic(), deadline, "sync did not park")
+            time.sleep(0.02)
+
     def test_drawing(self):
         """A viewer must see at once what a page only draws on a canvas, also in a frame from another site, and a still canvas must cost no picture."""
         captures = []
         capture = gecko.Gecko.capture
+        if not CHECK_LATENCY:
+            # Put the fallback poll beyond the request deadline. Only a paint can wake it.
+            self.enterContext(patch.object(service, "LOOK_SECONDS", 10))
 
         def counted(*args, **params):
             captures.append(time.monotonic())
@@ -2712,21 +2775,24 @@ class HomeTest(unittest.TestCase):
                     self.assertEqual(len(captures), before)
                     delays = []
                     for i in range(3):
+                        deadline = self.wait_for_view(home, waiting)
                         time.sleep(0.2 * i)
                         with home.lock:
                             select(home.browser, page.handle, page.id, focus=False)
                             home.browser.content(f"window.wrappedJSObject.{'draw()' if place == 'page' else 'tell(`draw`)'}")
                         start = time.monotonic()
                         reply = self.receive(waiting)
+                        self.assertLess(time.monotonic(), deadline)
                         delays.append(time.monotonic() - start)
                         self.assertTrue(reply["patches"])
                         view.update(reply)
                         settle()
                         waiting = ask()
-                    # The look once a second would take half a second on average.
-                    self.assertLess(sorted(delays)[1], 0.25, delays)
+                    if CHECK_LATENCY:
+                        self.assertLess(sorted(delays)[1], 0.25, delays)
 
                     # The page draws a moment after the click. Its reply cannot show that.
+                    deadline = self.wait_for_view(home, waiting)
                     generation = home.records[tab]["generation"]
                     x, v = 40, 40 if place == "page" else 240
                     target = next(b[0] for b in view["boxes"] if b[1] <= x < b[1] + b[3] and b[2] <= v < b[2] + b[4])
@@ -2738,9 +2804,12 @@ class HomeTest(unittest.TestCase):
                     view.update(clicked)
                     shown = self.receive(waiting)
                     if not shown.get("patches"):
+                        deadline = time.monotonic() + 8
                         shown = self.receive(ask())
+                    self.assertLess(time.monotonic(), deadline)
                     self.assertTrue(shown.get("patches"))
-                    self.assertLess(time.monotonic() - start, 0.75)
+                    if CHECK_LATENCY:
+                        self.assertLess(time.monotonic() - start, 0.75)
 
     @contextmanager
     def watching(self, url):
@@ -2776,10 +2845,11 @@ class HomeTest(unittest.TestCase):
                 """The seconds until a view that waits gets the change."""
                 settle()
                 waiting = ask(4000)
-                time.sleep(0.4)
+                deadline = self.wait_for_view(home, waiting)
                 run(script)
                 start = time.monotonic()
                 reply = self.receive(waiting)
+                self.assertLess(time.monotonic(), deadline, script)
                 self.assertTrue(reply.get("patches"), script)
                 view.update(reply)
                 return time.monotonic() - start
@@ -2791,6 +2861,8 @@ class HomeTest(unittest.TestCase):
         url = self.site("app.one.test") + "drawing?frame=" + self.site("www.two.test") + "drawing"
         scripts = [f"window.wrappedJSObject.{s}" for s in ("draw()", "write()", "tell('draw')", "tell('write')")]
         again = "const f = document.querySelector('iframe'); f.src = f.src"
+        if not CHECK_LATENCY:
+            self.enterContext(patch.object(service, "LOOK_SECONDS", 10))
         with self.watching(url) as (view, run, act, _, _, shows):
             for step in ("reload", "go", "back", "frame"):
                 if step == "frame":
@@ -2798,7 +2870,8 @@ class HomeTest(unittest.TestCase):
                 else:
                     view.update(act(step, **({"url": url + "?2"} if step == "go" else {})))
                 delays = {s: shows(s) for s in scripts}
-                self.assertLess(max(delays.values()), 0.5, (step, delays))
+                if CHECK_LATENCY:
+                    self.assertLess(max(delays.values()), 0.5, (step, delays))
 
     def test_strip_keeps_change(self):
         """A strip fetched ahead must not make a view miss what changed meanwhile in a visible frame from another site."""

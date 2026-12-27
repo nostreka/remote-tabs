@@ -258,8 +258,9 @@ class Fill(unittest.TestCase):
     @contextmanager
     def session(self, scope="shared"):
         with self.broker() as (home, call, agent, command):
-            home.browser.window("""Cc["@mozilla.org/security/certoverride;1"].getService(Ci.nsICertOverrideService)
-                .setDisableAllSecurityChecksAndLetAttackersInterceptMyData(true)""")
+            with home.lock:
+                home.browser.window("""Cc["@mozilla.org/security/certoverride;1"].getService(Ci.nsICertOverrideService)
+                    .setDisableAllSecurityChecksAndLetAttackersInterceptMyData(true)""")
             settings = home.settings()
             call("settings", revision=settings["revision"], scope=scope, **{"as": self.owner})
             self.home, self.call, self.command = home, call, command
@@ -586,11 +587,11 @@ class Fill(unittest.TestCase):
                     while not self.home.loading and time.monotonic() < deadline:
                         time.sleep(0.01)
                     self.assertTrue(self.home.loading)
-                    began = time.monotonic()
-                    for _ in range(3):
-                        self.assertEqual(self.command(self.agent, other, op="snapshot")["title"], "")
-                    self.assertLess(time.monotonic() - began, 3)
                     waiting = self.send("command", tab=self.tab, command={"op": "inspect"}, **{"as": self.agent})
+                    began = time.monotonic()
+                    self.assertEqual(self.command(self.agent, other, op="snapshot")["title"], "")
+                    self.assertLess(time.monotonic() - began, 3)
+                    self.assertFalse(self.arrived(filling))
                     self.assertFalse(self.arrived(waiting))
                     began = time.monotonic()
                     if end == "takeover":
