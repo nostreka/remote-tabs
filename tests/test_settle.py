@@ -7,6 +7,8 @@ import threading
 import time
 import unittest
 from contextlib import ExitStack, contextmanager
+from multiprocessing import parent_process
+from multiprocessing.util import Finalize
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -181,17 +183,20 @@ class Settle(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.end_shared()
+        # The pool runs a separate unittest suite for each method. Direct runs
+        # and isolated retries still close the viewer at the end of the suite.
+        if parent_process() is None:
+            cls.end_shared()
 
     @classmethod
     def end_shared(cls):
         if cls.shared:
-            (_, stack), cls.shared = cls.shared, None
-            stack.close()
+            (_, close), cls.shared = cls.shared, None
+            close()
 
     @contextmanager
     def viewer_firefox(self):
-        """One Firefox shows the viewer of every test. After a failure the next test gets a new one."""
+        """One viewer per worker. After a failure the next test gets a new one."""
         cls = type(self)
         if not cls.shared:
             prefs = browser.preferences
@@ -199,7 +204,8 @@ class Settle(unittest.TestCase):
             with ExitStack() as stack:
                 with patch.object(browser, "preferences", lambda base, port: prefs(base, port) | more):
                     firefox = stack.enter_context(browser.firefox(os.getenv("FIREFOX", "firefox")))
-                cls.shared = firefox, stack.pop_all()
+                # Pool workers can exit without running atexit callbacks.
+                cls.shared = firefox, Finalize(None, stack.pop_all().close, exitpriority=0)
         firefox = cls.shared[0]
         try:
             yield firefox
