@@ -157,6 +157,11 @@ PAGES = {
     "/insecure": f"<form method=post action=http://app.one.test/>{USER}{SECRET}<button>Go</button></form>",
     "/letter": "<form method=post><input type=email name=email><button>Subscribe</button></form>",
     "/frame": "<iframe src=/plain style='width:600px;height:400px'></iframe>",
+    "/key": """<button>Continue</button><script>
+      document.querySelector('button').onclick = () => navigator.credentials.get({ publicKey: {
+        challenge: new Uint8Array([1, 2, 255]), rpId: 'two.test',
+        allowCredentials: [{type: 'public-key', id: new Uint8Array([7, 8])}]
+      }}).then(c => parent.postMessage(c.id, '*'), e => parent.postMessage(e.name, '*'))</script>""",
     "/button": f"""<form method=post action=/check>{USER}{SECRET}
       <button formaction="https://www.two.test/in">Sign in</button></form>""",
     # Two ways to sign in, far apart. Only one of them is in view.
@@ -302,6 +307,47 @@ class Fill(unittest.TestCase):
         for value in values or (NAME, PASSWORD, CODE):
             self.assertNotIn(value, json.dumps(reply, ensure_ascii=False))
             self.assertNotIn(value, "".join(self.left()))
+
+    def test_passkey_in_frame(self):
+        """Only a frame with permission to use a security key may ask the holder's device."""
+        def act(op, **q):
+            return self.command(self.owner, self.tab, 2, op=op, **q)
+
+        def reported(key):
+            # Both the request to the browser and the frame's postMessage are asynchronous.
+            deadline = time.monotonic() + 5
+            while not (value := act("inspect").get(key)) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(value, key)
+            return value
+
+        with self.session():
+            site = self.site("www.two.test").rstrip("/")
+            for allowed in (False, True):
+                permission = f'allow="publickey-credentials-get {site}"' if allowed else ""
+                page = f'''<script>onmessage = e => document.title = e.data</script>
+                    <iframe {permission} src="{site}/key"></iframe>'''
+                with self.subTest(allowed=allowed), patch.dict(PAGES, {"/login": page}):
+                    self.open("/login")
+                    self.call("control", tab=self.tab, controller="owner", private=True, **{"as": self.owner})
+                    scene = act("inspect")
+                    button = next(c for c in scene["controls"] if c["name"] == "Continue")
+                    point = {k: button[k] for k in ("x", "v", "id")}
+                    clicked = act("point", rev=scene["rev"], y=0, frame=0, metadataOnly=True, **point)
+                    self.assertNotIn("refused", clicked)
+                    if not allowed:
+                        self.assertEqual(reported("title"), "NotAllowedError")
+                        self.assertNotIn("passkey", act("inspect"))
+                        continue
+                    asked = reported("passkey")
+                    self.assertEqual(asked["url"], site + "/key")
+                    self.assertTrue(asked["clicked"])
+                    self.assertEqual(asked["options"]["rpId"], "two.test")
+                    self.assertEqual(asked["options"]["allowCredentials"][0]["id"], "Bwg")
+                    response = dict(clientDataJSON="e30", authenticatorData="AAE", signature="CQ")
+                    answer = dict(id="Bwg", rawId="Bwg", type="public-key", response=response)
+                    self.assertNotIn("refused", act("passkey", id=asked["id"], credential=answer))
+                    self.assertEqual(reported("title"), "Bwg")
 
     def test_kinds_of_sites(self):
         """A login must arrive once and as typed on every kind of page that is supported, and the reply must name what the page wants next."""
