@@ -1287,6 +1287,91 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(set(tabs), {third, other})
         self.assertNotIn("replaces", tabs[third])
 
+    def test_restore_preserves_idle_until_real_use(self):
+        peer = self.peer()
+        peer.hello()
+        tab = self.open(peer, self.agent(peer))
+        peer.call("run", peer="host", environment="env", thread="t1", run=None)
+        with self.service.guard:
+            page = self.service.pages[tab]
+            page.touched = page.acted = time.monotonic() - 14100
+        # Two consecutive updates must not buy the tab another four hours.
+        for _ in range(2):
+            self.assertTrue(self.maintain("drain", unused=True, force=True)["draining"])
+            peer, _ = self.restart()
+            self.maintain("release")
+            for _ in range(100):
+                row, = peer.call("catalog", closeUnused=True)["catalog"]["tabs"]
+                if row["state"] == "live":
+                    break
+                time.sleep(0.01)
+            self.assertEqual((row["tab"], row["state"]), (tab, "live"))
+            self.assertGreaterEqual(row["idle"], 14100)
+            self.assertTrue(row["canCloseUnused"])
+        peer.wait(self.act(peer, self.agent(peer), tab, None, {"op": "inspect"}))
+        row, = peer.call("catalog")["catalog"]["tabs"]
+        self.assertLess(row["idle"], 10)
+
+    def test_restore_from_worker_without_last_use(self):
+        peer = self.peer()
+        peer.hello()
+        tab = self.open(peer, self.agent(peer))
+        peer.call("run", peer="host", environment="env", thread="t1", run=None)
+        self.assertTrue(self.maintain("drain", unused=True, force=True)["draining"])
+
+        def older_format():
+            path = self.state / "kept"
+            saved = json.loads(path.read_text())
+            del saved["tabs"][0]["lastUsed"]
+            path.write_text(json.dumps(saved))
+
+        peer, tabs = self.restart(older_format)
+        self.assertIn(tab, tabs)
+        self.assertLess(tabs[tab]["idle"], 10)
+        self.maintain("release")
+        self.assertEqual(peer.wait(self.act(peer, self.agent(peer), tab, None, {"op": "inspect"}))["tab"], tab)
+
+    def test_close_unused_rechecks_the_current_page(self):
+        peer = self.peer()
+        self.assertTrue(peer.hello()["closeUnused"])
+        agent = self.agent(peer)
+        owner = {"role": "owner", "peer": "phone"}
+        old, edit, held, recent, settled = [self.open(peer, agent) for _ in range(5)]
+        personal = self.personal(peer, owner)["tab"]
+        close = lambda tab, who=owner, generation=1: peer.call(
+            "closeUnused", tab=tab, generation=generation, **{"as": who}
+        )
+
+        def eligible():
+            rows = peer.call("catalog", closeUnused=True)["catalog"]["tabs"]
+            return {r["tab"] for r in rows if r.get("canCloseUnused")}
+
+        with self.service.guard:
+            for t in (old, edit, held, personal):
+                self.service.pages[t].touched -= 601
+        self.assertFalse(eligible())  # Still working.
+        self.assertEqual(close(old)["refused"], "protected")
+        end = dict(peer="host", environment="env", thread="t1", run=None)
+        peer.call("run", **end)
+        self.assertEqual(eligible(), {old, edit, held})
+        self.assertFalse(any("canCloseUnused" in row for row in peer.call("catalog")["catalog"]["tabs"]))
+        self.assertEqual(close(recent)["refused"], "protected")
+        self.assertEqual(close(personal)["refused"], "protected")
+        peer.call("control", tab=held, controller="owner", **{"as": owner})
+        self.assertEqual(close(held)["refused"], "controller")
+        self.assertEqual(close(held, generation=2)["refused"], "protected")
+        agent = self.agent(peer)
+        peer.wait(self.act(peer, agent, edit, 1, KEY))
+        self.assertEqual(close(edit, agent)["refused"], "protected")
+        self.assertTrue(close(settled, agent)["closed"])  # No wait on settlement.
+        peer.call("run", **end)
+        with self.service.guard:
+            self.service.pages[edit].touched -= 601
+        self.assertEqual(eligible(), {old})
+        self.assertEqual(close(edit)["refused"], "protected")
+        self.assertTrue(close(old)["closed"])
+        self.assertFalse(eligible())
+
     def test_unused_tabs_close(self):
         """A forgotten page must not hold back updates forever, and a page still in use must survive."""
         self.stop(self.service)
