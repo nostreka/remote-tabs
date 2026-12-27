@@ -7,6 +7,8 @@ import threading
 import time
 import unittest
 from contextlib import ExitStack, contextmanager
+from multiprocessing import parent_process
+from multiprocessing.util import Finalize
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -176,6 +178,44 @@ class Settle(unittest.TestCase):
         getattr(test_kept.KeptFields, name) for name in ("start", "control", "page", "settle")
     )
     owner = {"role": "owner", "peer": "phone"}
+    # The Firefox that shows the viewer, and what ends it.
+    shared = None
+
+    @classmethod
+    def tearDownClass(cls):
+        # The pool runs a separate unittest suite for each method. Direct runs
+        # and isolated retries still close the viewer at the end of the suite.
+        if parent_process() is None:
+            cls.end_shared()
+
+    @classmethod
+    def end_shared(cls):
+        if cls.shared:
+            (_, close), cls.shared = cls.shared, None
+            close()
+
+    @contextmanager
+    def viewer_firefox(self):
+        """One viewer per worker. After a failure the next test gets a new one."""
+        cls = type(self)
+        if not cls.shared:
+            prefs = browser.preferences
+            more = {"network.http.max-persistent-connections-per-server": 40}
+            with ExitStack() as stack:
+                with patch.object(browser, "preferences", lambda base, port: prefs(base, port) | more):
+                    firefox = stack.enter_context(browser.firefox(os.getenv("FIREFOX", "firefox")))
+                # Pool workers can exit without running atexit callbacks.
+                cls.shared = firefox, Finalize(None, stack.pop_all().close, exitpriority=0)
+        firefox = cls.shared[0]
+        try:
+            yield firefox
+            # Nothing stays pressed, and the viewer is gone before its site and broker.
+            firefox.driver("WebDriver:SwitchToFrame", id=None)
+            firefox.driver("WebDriver:ReleaseActions")
+            firefox.navigate("go", "about:blank")
+        except BaseException:
+            cls.end_shared()
+            raise
 
     def setUp(self):
         with patch.object(test_home, "Site", Site):
@@ -221,10 +261,7 @@ class Settle(unittest.TestCase):
             self.start(*parts, "page")
             self.control(private=private)
             stack.enter_context(patch.object(Site, "relay", staticmethod(relay)))
-            prefs = browser.preferences
-            more = {"network.http.max-persistent-connections-per-server": 40}
-            with patch.object(browser, "preferences", lambda base, port: prefs(base, port) | more):
-                firefox = stack.enter_context(browser.firefox(os.getenv("FIREFOX", "firefox")))
+            firefox = stack.enter_context(self.viewer_firefox())
             firefox.navigate("go", self.url + "parent")
 
             def until(done, seconds=10):

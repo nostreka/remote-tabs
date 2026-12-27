@@ -54,7 +54,9 @@ def main():
 
     failed = []
     with ProcessPoolExecutor(jobs) as pool:
-        futures = {pool.submit(run, name): name for name in names}
+        # Settle keeps a viewer until the worker exits. Start it after the other browsers.
+        order = sorted(names, key=lambda name: name.startswith("test_settle."))
+        futures = {pool.submit(run, name): name for name in order}
         for future in as_completed(futures):
             result = future.result()
             ran, skipped = ran + result[0], skipped + result[1]
