@@ -79,6 +79,7 @@ The tests need Pillow with WebP support and the `openssl` command. For optional 
 
 ```sh
 make test
+make test-latency
 make bench
 ```
 
@@ -86,7 +87,9 @@ make bench
 
 The WebGL tests need `libegl1`, `libgles2` and Linux 7.0, and are skipped without them. On an older, throwaway machine `WEBGL_WITHOUT_LOCK=1` runs `tests/test_webgl.py` with an unlocked Mesa, to try a new Firefox. The lock itself is in `tests/test_confine.py`.
 
-Set `FIREFOX=/path/to/firefox` for either Make target if needed. `make bench` runs the bundled fixture through the host without an external site. It reports elapsed time and encoded response bytes for the first screen, hover, click, prefetch, scroll correction and stationary polling. It excludes browser startup, network time and client display. Compare builds on the same machine and Firefox version.
+Set `FIREFOX=/path/to/firefox` for any Make target if needed. `make test` checks that changes wake a waiting viewer before the fallback poll and that large forms can be searched and time out safely. Run `make test-latency` on an idle machine to check the elapsed time budgets for those same cases with the normal polling interval.
+
+`make bench` runs the bundled fixture through the host without an external site. It reports elapsed time and encoded response bytes for the first screen, hover, click, prefetch, scroll correction and stationary polling. It excludes browser startup, network time and client display. Compare builds on the same machine and Firefox version.
 
 ## Boundaries
 
