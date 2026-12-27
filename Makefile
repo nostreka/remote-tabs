@@ -22,7 +22,7 @@ remote_tabs/libconfine.so: remote_tabs/confine.c Makefile
 	$(CC) $(CFLAGS) -std=gnu11 -fPIC -shared $< -o $@ -ldl
 
 test: $(LIBRARIES)
-	python3 -m unittest discover -s tests -v
+	python3 tests/run.py
 
 test-latency: $(LIBRARIES)
 	PYTHONPATH=tests CHECK_LATENCY=1 python3 -m unittest -v \
