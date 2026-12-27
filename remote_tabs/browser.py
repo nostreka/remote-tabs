@@ -551,6 +551,10 @@ def firefox(binary="firefox", *, state=None, downloads=False):
                 "browser.download.always_ask_before_handling_new_types": False,
                 "browser.download.useDownloadDir": True,
                 "browser.download.alwaysOpenPanel": False,
+                # passkeys.js asks Gecko whether an embedded login may use
+                # WebAuthn. Expose that policy without changing its rules.
+                "dom.security.permissionsPolicy.webidl.enabled": True,
+                "dom.security.featurePolicy.webidl.enabled": True,  # Firefox 153 ESR
                 # Open links and windows as tabs. The service decides which one
                 # to show. Without it nobody would see them.
                 "browser.link.open_newwindow": 3,
