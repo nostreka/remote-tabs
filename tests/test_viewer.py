@@ -63,13 +63,14 @@ class Viewer(unittest.TestCase):
                 this.mouse('mouseup',x,y,0)
             }
         """)
-        self.wait("document.body.dataset.ready")
+        # Visiting the sample starts the second Firefox and loads its page.
+        self.wait("document.body.dataset.ready", seconds=browser.LOAD_SECONDS)
         viewer.content("this.el('delay').click()")
 
-    def wait(self, expr):
+    def wait(self, expr, seconds=10):
         start = time.monotonic()
         while not self.viewer.content("return " + expr):
-            if time.monotonic() - start > 10:
+            if time.monotonic() - start > seconds:
                 self.fail(f"Timed out waiting for {expr}")
             time.sleep(0.03)
 

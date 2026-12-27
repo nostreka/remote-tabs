@@ -595,6 +595,11 @@ class ServiceTest(unittest.TestCase):
         self.peer().hello()
         self.assertEqual(self.service.calls, ["grab", "let go"])
 
+    def wait_for_calls(self, count):
+        late = time.monotonic() + 3
+        while len(self.service.calls) < count and time.monotonic() < late:
+            time.sleep(0.01)
+
     def test_drag_in_flight(self):
         """Whatever ends a drag while Firefox still works on its press must count once Firefox is done."""
         press = dict(op="grab", step="start", rev=1, x=5, v=5, y=0, endX=9, endY=9)
@@ -622,9 +627,7 @@ class ServiceTest(unittest.TestCase):
                     peer.hello(wait=False)
                 time.sleep(0.2)
                 gate.set()
-                late = time.monotonic() + 3
-                while len(self.service.calls) < len(expected) and time.monotonic() < late:
-                    time.sleep(0.01)
+                self.wait_for_calls(len(expected))
                 self.assertEqual(self.service.calls, expected)
                 self.assertIsNone(self.service.pages[tab].held)
 
@@ -656,7 +659,7 @@ class ServiceTest(unittest.TestCase):
                 for waiting in self.service.waiting:
                     waiting.look_at = time.monotonic()
             gate.set()
-            time.sleep(0.2)
+            self.wait_for_calls(len(order))
             self.assertEqual(self.service.calls[:3], order)
 
     def test_input_first(self):
@@ -920,14 +923,6 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(peer.wait(watching)["refused"], "updating")
         self.assertFalse(self.maintain("release")["draining"])
 
-    def restart(self):
-        self.stop(self.service)
-        self.service.shutdown()
-        self.service.server_close()
-        self.start()
-        peer = self.peer()
-        return peer, {r["tab"]: r for r in peer.hello()["catalog"]["tabs"]}
-
     def test_forced_update_keeps_each_tab(self):
         """A forced drain must keep every tab under its ID and holder, never show a private one to its agent, and name what each page lost until somebody uses it."""
         self.enterContext(patch.object(service, "QUIET_SECONDS", 0))
@@ -1073,12 +1068,8 @@ class ServiceTest(unittest.TestCase):
 
         peer.call("run", peer="host", environment="env", thread="t1", run=None)
         self.assertTrue(self.maintain("drain", unused=True)["draining"])
-        self.stop(self.service)
-        self.service.shutdown()
-        self.service.server_close()
-        self.start()
-        peer = self.peer()
-        generation = peer.hello()["catalog"]["tabs"][0]["generation"]
+        peer, tabs = self.restart()
+        generation = tabs[tab]["generation"]
         self.assertNotIn("Street", str(peer.call("catalog")))
         peer.call("control", tab=tab, controller="owner", **{"as": owner})
         self.assertTrue(act(owner, tab, generation + 1, dict(op="reveal", kept=newer[0]))["found"])
@@ -1098,15 +1089,6 @@ class ServiceTest(unittest.TestCase):
             look = lambda kept: self.act(peer, owner, opened["tab"], opened["generation"] + 1, dict(op="reveal", kept=kept))
             return opened["tab"], lambda kept: peer.wait(look(kept))["found"]
 
-        def restart():
-            self.stop(self.service)
-            self.service.shutdown()
-            self.service.server_close()
-            self.start()
-            peer = self.peer()
-            peer.hello()
-            return peer
-
         self.stop(self.service)
         with patch.object(service, "UNUSED_SECONDS", 0.6):
             self.start()
@@ -1124,7 +1106,7 @@ class ServiceTest(unittest.TestCase):
             tab, found = again(peer, expired)
             self.assertEqual((found(kept), found(gone)), (True, False))
             self.assertNotIn("Street", str(peer.call("catalog")))
-        peer = restart()
+        peer, _ = self.restart()
         tab, found = again(peer, tab)
         self.assertTrue(found(kept))
 
@@ -1133,7 +1115,7 @@ class ServiceTest(unittest.TestCase):
         saved = json.loads(path.read_text())
         old = {k: v for k, v in saved[tab].items() if k != "fields"}
         path.write_text(json.dumps({tab: old, "bad": dict(old, fields=[1])}))
-        peer = restart()
+        peer, _ = self.restart()
         self.assertEqual(peer.call("reopen", tab="bad", **{"as": owner})["refused"], "expired")
         _, found = again(peer, tab)
         self.assertFalse(found(kept))
@@ -1257,15 +1239,6 @@ class ServiceTest(unittest.TestCase):
         self.enterContext(patch.object(service, "QUIET_SECONDS", 0))
         owner = {"role": "owner", "peer": "phone"}
 
-        def restart(meanwhile=lambda: None):
-            self.stop(self.service)
-            self.service.shutdown()
-            self.service.server_close()
-            meanwhile()
-            self.start()
-            peer = self.peer()
-            return peer, {t["tab"]: t for t in peer.hello()["catalog"]["tabs"]}
-
         def again(peer, lost):
             replies = [peer.call("reopen", tab=lost, **{"as": owner}) for _ in range(2)]
             records = [reply["record"] for reply in replies]
@@ -1278,10 +1251,10 @@ class ServiceTest(unittest.TestCase):
         agent = self.agent(peer)
         first = peer.call("open", url="https://example.org/", **{"as": agent})
         self.assertNotIn("replaces", first["record"])
-        peer, tabs = restart()
+        peer, tabs = self.restart()
         self.assertEqual(tabs, {})
         second = again(peer, first["tab"])
-        peer, _ = restart()
+        peer, _ = self.restart()
         third = again(peer, second)
         agent = self.agent(peer)
         other = self.open(peer, agent)
@@ -1290,7 +1263,7 @@ class ServiceTest(unittest.TestCase):
         finish = dict(peer="host", environment="env", thread="t1", run=None)
         peer.call("run", **finish)
         self.assertTrue(self.maintain("drain", unused=True)["draining"])
-        peer, tabs = restart()
+        peer, tabs = self.restart()
         self.assertEqual(tabs[third]["replaces"], second)
         self.assertNotIn("replaces", tabs[other])
         # The person's app may ask again after the update.
@@ -1307,7 +1280,7 @@ class ServiceTest(unittest.TestCase):
             self.assertEqual([tab.pop("replaces", None) for tab in saved["tabs"]], [second, None])
             path.write_text(json.dumps(saved))
 
-        _, tabs = restart(older)
+        _, tabs = self.restart(older)
         self.assertEqual(set(tabs), {third, other})
         self.assertNotIn("replaces", tabs[third])
 
