@@ -15,7 +15,7 @@ import threading
 import time
 from pathlib import Path
 
-from .browser import WIDE, BrowserError, firefox
+from .browser import WIDE, BrowserError, build, executable, firefox, has_opened
 from .host import send
 from .pixels import Encoder
 from .protocol import DPR, HEIGHT, MAX_COMMAND, WIDTH, command, json_bytes
@@ -23,6 +23,8 @@ from .tab import Tab
 
 SCOPES = ("thread", "shared")
 IDLE_SECONDS = 8
+# Firefox quits once no tab has needed it for this long.
+RELEASE_SECONDS = 5 * 60
 # Stands in for the host of a page that belongs to a person and not to a thread.
 # No Connect peer has such an ID.
 PERSONAL = "@personal"
@@ -113,6 +115,8 @@ def open_tab(browser, owner, scope, languages, zone):
 
 
 class Page:
+    dev_origin = None
+
     def __init__(self, scope):
         self.scope = scope
         self.handle = None
@@ -160,10 +164,17 @@ class Page:
 class Home(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
 
-    def __init__(self, state, browser, handler=None):
-        self.browser = browser
-        browser.switch("content")
-        self.start = browser.driver("WebDriver:GetWindowHandles")[0]
+    def __init__(self, state, launch, handler=None, *, version=None):
+        # Firefox runs only while a tab needs it. launch() starts one, and
+        # browser is None while there is none. Both change under the lock.
+        self.launch = launch
+        self.browser = self.start = None
+        self.firefox = contextlib.ExitStack()
+        self.about = {"version": version, "platform": "linux"}
+        self.webgl = None
+        self.needed_at = 0
+        # Sign-ins that Firefox would forget when it quits. Never stored.
+        self.cookies = []
         self.pages = {}
         self.stopping = False
         self.failed = False
@@ -187,6 +198,55 @@ class Home(socketserver.ThreadingUnixStreamServer):
         tmp.write_text(json.dumps({"scope": scope, "revision": revision, **locale}))
         tmp.replace(self.preference)
         self.scope, self.scope_revision, self.locale = scope, revision, locale
+
+    def wake(self):
+        """Start Firefox unless it runs. The caller holds the lock."""
+        if self.browser:
+            return
+        try:
+            with contextlib.ExitStack() as stack:
+                browser = stack.enter_context(self.launch())
+                browser.switch("content")
+                start = browser.driver("WebDriver:GetWindowHandles")[0]
+                if self.cookies:
+                    browser.resume(self.cookies)
+                self.firefox = stack.pop_all()
+        except (OSError, ValueError, BrowserError) as exc:
+            # Nothing reached a page. The next one tries again.
+            raise BrowserError("start") from exc
+        self.about = {"version": browser.version, "platform": browser.platform}
+        self.needed_at = time.monotonic()
+        self.browser, self.start = browser, start
+
+    def in_use(self):
+        """Whether a tab needs Firefox. The caller holds the lock."""
+        return any(page.handle for page in self.pages.values())
+
+    def quit(self):
+        """Quit Firefox if it runs. The caller holds the lock."""
+        self.browser = self.scratch_at = None
+        self.firefox.close()
+
+    def retire(self):
+        # Firefox can take a minute to save its data. Tabs that open meanwhile wait.
+        with self.lock:
+            if self.stopping or self.failed or not self.browser or self.in_use():
+                return
+            try:
+                cookies = self.browser.session()
+            except BrowserError:
+                return
+            except (ConnectionError, TimeoutError):
+                return self.firefox_stopped()
+            if cookies is not None:
+                self.cookies = cookies
+                self.quit()
+
+    def can_draw(self):
+        """Whether pages can use WebGL. None until a Firefox has run."""
+        if browser := self.browser:
+            self.webgl = browser.webgl
+        return self.webgl
 
     def stop(self):
         # Called with the browser lock held, so no Gecko operation is running.
@@ -233,7 +293,7 @@ class Home(socketserver.ThreadingUnixStreamServer):
         try:
             # A quiet worker may see only health checks for hours. Detect
             # shutdown without waiting for a driver command to encounter EOF.
-            if not self.browser.running():
+            if self.browser and not self.browser.running():
                 self.firefox_stopped()
                 return
             now = time.monotonic()
@@ -243,6 +303,11 @@ class Home(socketserver.ThreadingUnixStreamServer):
                 self.scratch_at = None
             for page in list(self.pages.values()):
                 page.trim(now)
+            if not self.browser or self.in_use():
+                self.needed_at = now
+            elif now - self.needed_at > RELEASE_SECONDS:
+                self.needed_at = now
+                threading.Thread(target=self.retire, daemon=True).start()
         finally:
             self.lock.release()
 
@@ -288,7 +353,7 @@ class Home(socketserver.ThreadingUnixStreamServer):
         """Whether a command was made for another shape of the page."""
         if q.get("op") == "grab" and q["step"] != "start":
             return False  # A held button must go up whatever the page looks like now.
-        layout = self.browser.layouts.get(page.id)
+        layout = self.browser and self.browser.layouts.get(page.id)
         return bool(layout) and q.get("shape", layout.shape) != layout.shape
 
     def adapt(self, page, q):
@@ -369,8 +434,8 @@ class Home(socketserver.ThreadingUnixStreamServer):
                     return {"refused": "moved"}, b""
                 q = {k: v for k, v in q.items() if k not in ("strips", "chain")}
                 q.update({"frame": 0} if "frame" in q else {})
-            layout = self.browser.layouts.get(page.id)
-            q = command(q, layout.size if layout else (WIDTH, HEIGHT))
+            layout = self.browser and self.browser.layouts.get(page.id)
+            q = command(q, layout.size if layout else (WIDTH, HEIGHT), dev_origin=page.dev_origin)
             if private_input:
                 q["privateInput"] = True
             elif op == "insert" and "length" in q:
@@ -379,7 +444,6 @@ class Home(socketserver.ThreadingUnixStreamServer):
                 q["metadataOnly"] = True
         if op == "sample":
             raise ValueError()
-        self.browser.show_cards(private_input)
         if not page.handle:
             if op == "inspect":
                 return dict(
@@ -389,9 +453,12 @@ class Home(socketserver.ThreadingUnixStreamServer):
                 return {"empty": True}, b""
             if op != "go":
                 return {"refused": "expired"}, b""
-            self.create(page, key)
-        else:
+            self.wake()
+        self.browser.show_cards(private_input)
+        if page.handle:
             select(self.browser, page.handle, page.id, focus=focus)
+        else:
+            self.create(page, key)
         layout = self.browser.layout
         self.encoder.fit(layout.size[0] * layout.size[2], layout.size[1] * layout.size[2])
         if op == "attach":
@@ -480,12 +547,24 @@ def serve(state, binary, *, service=False):
         from .service import Service as server
     with (state / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with firefox(binary, state=state, downloads=service) as browser, server(state, browser) as home:
+        executable(binary)  # Fail now and not at the first tab.
+        known = build(binary)
+        launch = lambda: firefox(binary, state=state, downloads=service)
+        with server(state, launch, version=known and known[0]) as home:
             try:
+                if not known or not has_opened(state, *known):
+                    # A supervisor that tries an update has to see whether this
+                    # Firefox works with the profile.
+                    with home.lock:
+                        home.wake()
                 yield home
             finally:
                 with home.lock:
-                    home.stop()
+                    try:
+                        home.stop()
+                        home.server_close()
+                    finally:
+                        home.quit()
 
 
 def main():

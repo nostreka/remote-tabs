@@ -32,10 +32,12 @@ PASSKEY_ERRORS = (
 SHORTCUTS = set("abdefghijklmnopqrstuwyz0123456789")
 
 
-def address(url):
+def address(url, dev_origin=None):
     if not isinstance(url, str) or len(url) > 4096 or any(ord(c) < 33 or c == "\\" for c in url):
         raise ValueError("invalid address")
     target = urlsplit(url)
+    if dev_origin and target.scheme == "http" and "http://" + target.netloc == dev_origin:
+        return url
     if (
         target.scheme != "https"
         or not target.hostname
@@ -66,7 +68,7 @@ def fitted(width, height, density=2):
     return w, min(max(h, MIN_HEIGHT), MAX_HEIGHT), density
 
 
-def command(d, size=(WIDTH, HEIGHT)):
+def command(d, size=(WIDTH, HEIGHT), *, dev_origin=None):
     """Check a command. Without a size, coordinates may reach the limits of any tab."""
     width, height = size[:2] if size else (MAX_WIDTH, MAX_HEIGHT)
 
@@ -117,7 +119,7 @@ def command(d, size=(WIDTH, HEIGHT)):
         if d.get("play") is True:
             q["play"] = True
         if op == "go":
-            q["url"] = address(d["url"])
+            q["url"] = address(d["url"], dev_origin) if dev_origin else address(d["url"])
         if d.get("thread") is True:
             q["thread"] = True
         return q

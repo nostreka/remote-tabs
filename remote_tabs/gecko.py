@@ -78,6 +78,7 @@ def geometry(state, child, frame):
 class Gecko:
     def __init__(self, browser):
         self.b = browser
+        self.dev_origin = None
         self.routes = {}
         self.points = {}
         self.pointer = None
@@ -261,7 +262,10 @@ class Gecko:
         url, rev = document
         if url not in ("about:blank", "about:srcdoc"):
             try:
-                address(url)
+                if self.dev_origin:
+                    address(url, self.dev_origin)
+                else:
+                    address(url)
             except ValueError:
                 return None
         return rev

@@ -12,7 +12,7 @@ import unittest
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from remote_tabs import home, protocol, service
 from remote_tabs.browser import BrowserError, Layout
@@ -99,7 +99,7 @@ class Document:
 class Scripted(Service):
     """Stands in for Gecko. An operation can be held open, or a page can keep loading."""
 
-    def __init__(self, state):
+    def __init__(self, state, lazy=False):
         self.calls = []
         self.containers = []
         self.hold = {}
@@ -109,7 +109,9 @@ class Scripted(Service):
         self.running = threading.Event()
         self.terminated = threading.Event()
         with patch.object(home, "Encoder", Encoder):
-            super().__init__(state, Browser(state))
+            super().__init__(state, lambda: contextlib.nullcontext(Browser(state)))
+        if not lazy:
+            self.wake()
 
     def create(self, page, key):
         self.containers.append(key)
@@ -120,6 +122,7 @@ class Scripted(Service):
         if not page.handle:
             if q["op"] != "go":
                 return {"refused": "expired"}, b""
+            self.wake()
             self.create(page, key)
         self.calls.append(q["op"])
         page.tab.acted = False
@@ -1550,6 +1553,43 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual({k: back[k] for k in own}, own)
         agent = self.agent(peer)
         self.assertEqual(peer.wait(self.act(peer, agent, back["tab"], None, inspect))["refused"], "expired")
+
+    def test_firefox_does_not_start(self):
+        """A failed start must cost neither the worker nor the address of a page, and the next use must try again."""
+        self.stop(self.service)
+        self.service = Scripted(self.state, lazy=True)
+        threading.Thread(target=self.service.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(self.service.server_close)
+        self.addCleanup(self.service.shutdown)
+        self.addCleanup(self.stop, self.service)
+        peer = self.peer()
+        self.assertEqual(peer.hello()["catalog"]["tabs"], [])
+        agent, phone = self.agent(peer), {"role": "owner", "peer": "phone"}
+        blank = peer.call("open", **{"as": agent})["tab"]
+        self.assertEqual(self.maintain("status")["liveTabs"], 1)
+        peer.call("close", tab=blank, generation=1, **{"as": agent})
+        self.assertIsNone(self.service.browser)
+
+        launch = self.service.launch
+        self.service.launch = Mock(side_effect=BrowserError("Firefox did not start"))
+        failed = peer.call("open", url="https://example.org/", **{"as": agent})
+        self.assertEqual((failed["refused"], failed["outcome"]), ("render", "refused"))
+        self.assertFalse(self.service.failed)
+
+        self.service.launch = launch
+        tab = self.personal(peer, phone)["tab"]
+        peer.wait(self.act(peer, phone, tab, 1, {"op": "inspect"}))
+        with self.service.lock:
+            page = self.service.pages[tab]
+            page.handle = page.tab = None
+            page.asleep = "https://example.org/kept"
+            self.service.quit()
+        self.service.launch = Mock(side_effect=OSError())
+        peer.wait(self.act(peer, phone, tab, 1, {"op": "inspect"}))
+        self.assertEqual(page.asleep, "https://example.org/kept")
+        self.service.launch = launch
+        self.assertNotIn("refused", peer.wait(self.act(peer, phone, tab, 1, {"op": "inspect"})))
+        self.assertTrue(page.handle)
 
     def test_personal_sleeps(self):
         """A forgotten personal page must free Firefox but stay in the list and load on its next use. A private one stays."""

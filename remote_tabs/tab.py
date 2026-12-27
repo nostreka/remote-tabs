@@ -152,7 +152,10 @@ class Tab:
         if state["url"].startswith("data:") and state["url"].split("#", 1)[0] == sample():
             state["url"] = ""
         elif state["url"] != "about:blank":  # A window starts without an address.
-            address(state["url"])
+            if self.gecko.dev_origin:
+                address(state["url"], self.gecko.dev_origin)
+            else:
+                address(state["url"])
         if not self.b.layout.size[1] <= state["height"] <= 34_000_000:
             raise BrowserError("dimensions")
         return state
