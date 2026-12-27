@@ -3360,13 +3360,14 @@ class HomeTest(unittest.TestCase):
         with self.broker() as (_, call, agent, command):
             who = agent("host", "a")
             early = call("open", url=self.url + "locale", **{"as": who})["tab"]
+            zone = report(command, who, early)["page"]["tz"]
             polish = dict(languages=["pl", "en-US", "en"], timeZone="Europe/Warsaw")
             for caller, change in (({"as": who}, polish), (owner, {"languages": ["a, b"]})):
                 self.assertEqual(call("settings", revision=0, **change, **caller)["refused"], "request")
             self.assertEqual(call("settings", revision=0, **polish, **owner)["outcome"], "done")
             check(call, command, who, polish["languages"], "pl,en-US;q=0.9,en;q=0.8")
             command(who, early, 1, op="go", url=self.url + "locale-next", metadataOnly=True)
-            self.assertEqual(report(command, who, early)["page"]["tz"], "UTC")
+            self.assertEqual(report(command, who, early)["page"]["tz"], zone)
             changed = call("settings", revision=1, languages=english[0], **owner)
             self.assertEqual(changed["settings"]["timeZone"], "Europe/Warsaw")
         with self.broker() as (_, call, agent, command):
