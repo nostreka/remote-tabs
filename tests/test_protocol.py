@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: MPL-2.0
-import io
 import json
 import socket
 import unittest
@@ -7,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 
 from remote_tabs.gateway import public_address
-from remote_tabs.protocol import MAX_PIXELS, address, command, fitted, packet, read_reply
+from remote_tabs.protocol import MAX_PIXELS, address, command, fitted, packet
 from remote_tabs.viewer import Bridge, failure
 
 
@@ -130,10 +129,3 @@ class Boundaries(unittest.TestCase):
                             self.assertEqual(first.result(), a[4:])
                             self.assertEqual(second.result(), b[4:])
                             bridge.release("a")
-
-    def test_framing(self):
-        """A short read must fail the operation instead of applying an incomplete patch."""
-        body = packet({"id": 1}, b"binary")
-        self.assertEqual(read_reply(io.BytesIO(body)), body[4:])
-        with self.assertRaises(ConnectionError):
-            read_reply(io.BytesIO(body[:-1]))

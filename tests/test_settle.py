@@ -27,12 +27,17 @@ PARENT = """<!doctype html><style>html,body{margin:0;height:100%}iframe{border:0
     frame.onload = () => {
       const { port1, port2 } = new MessageChannel()
       // Nobody can add anything while the application waits.
+      let started
       settle = attempt => {
+        started = performance.now()
         frame.inert = true
         port1.postMessage({ type: 'settle', attempt })
       }
       port1.onmessage = async ({ data }) => {
-        if (data.type === 'settled') frame.inert = !!globalThis.keep
+        if (data.type === 'settled') {
+          globalThis.elapsed = performance.now() - started
+          frame.inert = !!globalThis.keep
+        }
         if (data.type) return said.push(data)
         const command = { ...data.command, n: ++n }
         if (data.bytes) command.data = btoa(String.fromCharCode(...new Uint8Array(data.bytes)))
@@ -242,8 +247,10 @@ class Settle(unittest.TestCase):
                 return [m for m in every if m["type"].startswith("settle")]
 
             def answer(attempt, seconds=10):
-                return until(lambda: next((m["ok"] for m in said() if m.get("attempt") == attempt), None) is not None
-                             and [m for m in said() if m.get("attempt") == attempt], seconds)[0]["ok"]
+                def reply():
+                    return next((m for m in said() if m.get("attempt") == attempt and "ok" in m), None)
+
+                return until(reply, seconds)["ok"]
 
             def settle(attempt, seconds=10):
                 outside("window.wrappedJSObject.settle(arguments[0])", attempt)
@@ -325,6 +332,9 @@ class Settle(unittest.TestCase):
             attempt = 0
             for field, y, x, rows, more, read in fields:
                 for does, before, change, typed, expected in rows:
+                    # Only composition emits a different sequence of events per engine.
+                    if engine != "Chrome" and (not change or change[3] != "compose"):
+                        continue
                     with self.subTest(field=field, does=does):
                         attempt += 1
                         v.click(BUTTON)
@@ -593,20 +603,22 @@ class Settle(unittest.TestCase):
             # The person has moved on to the address bar here. The rest stays behind.
             gate = type_code()
             v.content("document.getElementById('url').focus()")
+            v.until(lambda: v.content("return document.activeElement.id === 'url'"))
             gate.set()
             v.until(lambda: self.page(CODES) == "3")
-            time.sleep(0.3)
             self.assertFalse(v.settle(4))
             self.assertTrue(v.settle(5))
+            self.assertEqual((self.page(CODES), self.page(entered)), ("3", 1))
             # The same if the page does not even move on by itself.
             self.page("document.querySelector('#code input').oninput = null")
             gate = type_code()
             v.content("document.getElementById('url').focus()")
+            v.until(lambda: v.content("return document.activeElement.id === 'url'"))
             gate.set()
             v.until(lambda: self.page(CODES) == "3")
-            time.sleep(0.3)
             self.assertFalse(v.settle(6))
             self.assertTrue(v.settle(7))
+            self.assertEqual((self.page(CODES), self.page(entered)), ("3", 1))
 
     def test_go_on_typing(self):
         """After a failed answer the person must go on in the same field at the same place, unless it is gone or they touch something else."""
@@ -766,10 +778,15 @@ class Settle(unittest.TestCase):
     def test_leaving_page(self):
         """Leaving through the page's question must not wait for the next page, like any navigation."""
         with self.viewer() as v:
-            slow = threading.Event()
+            slow, requested = threading.Event(), threading.Event()
+
+            def block(timeout):
+                requested.set()
+                slow.wait(timeout)
+
             self.addCleanup(slow.set)
             Site.pages["/next"] = STYLE + "<title>Next</title><p>Next</p>"
-            self.enterContext(patch.object(Site, "slow", {"/next": slow}))
+            self.enterContext(patch.object(Site, "slow", {"/next": SimpleNamespace(wait=block)}))
             v.click(PLAIN)
             v.until(lambda: v.content("return !!document.querySelector('#edit.confirmed')"))
             v.press("a")
@@ -779,9 +796,9 @@ class Settle(unittest.TestCase):
             v.until(lambda: v.content("return !document.getElementById('question').hidden"))
             v.content("document.getElementById('accept').click()")
             v.until(lambda: any(q["op"] == "dialog" for q in v.sent))
-            began = time.monotonic()
+            self.assertTrue(requested.wait(5))
             self.assertTrue(v.settle(2))
-            self.assertLess(time.monotonic() - began, 1)
+            self.assertLess(v.outside("return window.wrappedJSObject.elapsed"), 1000)
             slow.set()
             v.until(lambda: self.page("return document.title") == "Next")
 

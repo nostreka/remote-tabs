@@ -12,7 +12,7 @@ ifeq ($(shell uname -sm),Linux x86_64)
 LIBRARIES += remote_tabs/libconfine.so
 endif
 
-.PHONY: all test bench
+.PHONY: all test test-latency bench
 all: $(LIBRARIES)
 
 remote_tabs/libpixels.so: remote_tabs/pixels.c Makefile
@@ -23,6 +23,11 @@ remote_tabs/libconfine.so: remote_tabs/confine.c Makefile
 
 test: $(LIBRARIES)
 	python3 -m unittest discover -s tests -v
+
+test-latency: $(LIBRARIES)
+	PYTHONPATH=tests CHECK_LATENCY=1 python3 -m unittest -v \
+		test_home.HomeTest.test_drawing test_home.HomeTest.test_changes_after_navigation \
+		test_kept.KeptFields.test_many_fields
 
 bench: $(LIBRARIES)
 	python3 -m bench.measure
